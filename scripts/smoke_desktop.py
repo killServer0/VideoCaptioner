@@ -8,8 +8,8 @@ import json
 import os
 import platform
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -130,6 +130,7 @@ def main() -> int:
     _configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", help="Path to dist/VideoCaptioner or an executable")
+    parser.add_argument("--expected-version", default="", help="Fail unless `<cli> --version` reports this version")
     args = parser.parse_args()
 
     bundle = Path(args.bundle).resolve()
@@ -152,7 +153,13 @@ def main() -> int:
         _write_sample_srt(subtitle)
         _create_sample_video(ffmpeg, video)
 
-        _run([str(cli_exe), "--version"], env=env)
+        version_result = subprocess.run(
+            [str(cli_exe), "--version"], env=env, check=True, capture_output=True, text=True
+        )
+        reported = (version_result.stdout or "").strip()
+        print(f"+ {cli_exe.name} --version -> {reported}")
+        if args.expected_version and args.expected_version not in reported:
+            raise RuntimeError(f"Unexpected version: {reported!r} (expected {args.expected_version!r})")
         _run([str(cli_exe), "style"], env=env)
         _run([str(cli_exe), "doctor", "--json"], env=env)
         _run([

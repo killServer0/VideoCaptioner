@@ -530,18 +530,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _get_version() -> str:
-    # Read version without importing config.py (avoids side effects)
-    try:
-        import importlib.metadata
-        return f"videocaptioner {importlib.metadata.version('videocaptioner')}"
-    except Exception:
-        pass
-    # Frozen desktop builds have no package metadata; the build writes the
-    # version into videocaptioner/_version.py instead.
+    # Prefer the version embedded in the package itself: the build (hatch-vcs
+    # for wheels, scripts/build_desktop.py for frozen bundles) writes it to
+    # videocaptioner/_version.py.  importlib.metadata is only a fallback, since
+    # a frozen bundle built from an editable install can carry a stale
+    # hatch-vcs dev version in its dist-info (e.g. 0.0.0.dev545+g...).
     try:
         from videocaptioner._version import __version__ as version
 
-        return f"videocaptioner {version}"
+        if version and version != "0.0.0-dev":
+            return f"videocaptioner {version}"
+    except Exception:
+        pass
+    try:
+        import importlib.metadata
+
+        return f"videocaptioner {importlib.metadata.version('videocaptioner')}"
     except Exception:
         return "videocaptioner (version unknown)"
 
