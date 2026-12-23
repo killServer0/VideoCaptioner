@@ -8,13 +8,25 @@ import json
 import os
 import platform
 import shutil
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
 
 
+def _configure_stdio() -> None:
+    """Windows CI runners default to cp1252; never crash printing commands with CJK args."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    print("+ " + " ".join(str(part) for part in cmd))
+    print("+ " + " ".join(str(part) for part in cmd), flush=True)
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, check=True, text=True)
 
 
@@ -115,6 +127,7 @@ def _duration(ffprobe: Path, media: Path) -> float:
 
 
 def main() -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", help="Path to dist/VideoCaptioner or an executable")
     args = parser.parse_args()
