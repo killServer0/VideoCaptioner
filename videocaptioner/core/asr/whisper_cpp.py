@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 
 from ...config import MODEL_PATH
+from ..utils.console import hidden_startupinfo
 from ..utils.logger import setup_logger
 from ..utils.subprocess_helper import StreamReader
 from .asr_data import ASRData, ASRDataSeg
@@ -155,6 +156,10 @@ class WhisperCppASR(BaseASR):
                     text=True,
                     encoding="utf-8",
                     bufsize=1,
+                    creationflags=(
+                        subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    ),
+                    startupinfo=hidden_startupinfo(),
                 )
 
                 logger.debug(f"Whisper.cpp process started, PID: {self.process.pid}")

@@ -17,6 +17,7 @@ def split_by_llm(
     model: str = "gpt-4o-mini",
     max_word_count_cjk: int = 18,
     max_word_count_english: int = 12,
+    split_type: str = "sentence",
 ) -> List[str]:
     """使用LLM进行文本断句（固定使用句子Segments）
 
@@ -25,13 +26,14 @@ def split_by_llm(
         model: LLM模型名称
         max_word_count_cjk: 中文最大字符数
         max_word_count_english: 英文最大单词数
+        split_type: 分段类型，"sentence"（句子分段，默认）或 "semantic"（语义分段）
 
     Returns:
         断句后的文本列表
     """
     try:
         return _split_with_agent_loop(
-            text, model, max_word_count_cjk, max_word_count_english
+            text, model, max_word_count_cjk, max_word_count_english, split_type
         )
     except Exception as e:
         logger.error(f"Sentence splitting failed: {e}")
@@ -43,9 +45,12 @@ def _split_with_agent_loop(
     model: str,
     max_word_count_cjk: int,
     max_word_count_english: int,
+    split_type: str = "sentence",
 ) -> List[str]:
     """使用agent loop 建立反馈循环进行文本断句，自动验证和修正"""
-    prompt_path = "split/sentence"
+    if split_type not in ("sentence", "semantic"):
+        raise ValueError(f"Invalid split_type: {split_type!r} (expected 'sentence' or 'semantic')")
+    prompt_path = "split/sentence" if split_type == "sentence" else "split/semantic"
     system_prompt = get_prompt(
         prompt_path,
         max_word_count_cjk=max_word_count_cjk,

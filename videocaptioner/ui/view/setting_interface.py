@@ -30,11 +30,16 @@ from videocaptioner.core.constant import (
 from videocaptioner.core.entities import LLMServiceEnum, TranscribeModelEnum, TranslatorServiceEnum
 from videocaptioner.core.llm import check_whisper_connection
 from videocaptioner.core.llm.check_llm import check_llm_connection, get_available_models
+from videocaptioner.core.llm.public_service import (
+    default_usage_store,
+    is_default_public_endpoint,
+)
 from videocaptioner.core.utils.cache import disable_cache, enable_cache
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
+from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
 
 
 class SettingInterface(ScrollArea):
@@ -354,6 +359,14 @@ class SettingInterface(ScrollArea):
                 "default_base": "https://open.bigmodel.cn/api/paas/v4",
                 "default_models": ["glm-4-plus", "glm-4-air-250414", "glm-4-flash"],
             },
+            LLMServiceEnum.PUBLIC: {
+                "prefix": "public",
+                "api_key_cfg": cfg.public_api_key,
+                "api_base_cfg": cfg.public_api_base,
+                "model_cfg": cfg.public_model,
+                "default_base": "https://ddg.bkfeng.top/v1",
+                "default_models": ["gpt-4o-mini"],
+            },
         }
 
         # 创建服务配置映射
@@ -385,11 +398,12 @@ class SettingInterface(ScrollArea):
             )
             setattr(self, f"{prefix}_api_base_card", api_base_card)
 
-            # 设置只读状态：只有 OpenAI、Ollama、LM Studio 可以编辑 Base URL
+            # 设置只读状态：OpenAI、Ollama、LM Studio 以及可覆盖的公益模型可编辑 Base URL
             if service not in [
                 LLMServiceEnum.OPENAI,
                 LLMServiceEnum.OLLAMA,
                 LLMServiceEnum.LM_STUDIO,
+                LLMServiceEnum.PUBLIC,
             ]:
                 api_base_card.lineEdit.setReadOnly(True)
 
@@ -413,6 +427,49 @@ class SettingInterface(ScrollArea):
                 "api_key": api_key_card,
                 "model": model_card,
             }
+
+        # 软件公益模型：今日剩余额度说明 + 每日额度/并发/批量的可调卡片
+        self.public_quota_label = QLabel(self.llmGroup)
+        self.public_quota_label.setStyleSheet("color: #888888; padding: 0 8px;")
+        self.public_daily_limit_card = SpinBoxSettingCard(
+            cfg.public_daily_limit,
+            FIF.HISTORY,
+            self.tr("公益模型每日额度（任务数）"),
+            self.tr("每个任务扣 1 次；0 表示不限制"),
+            minimum=0,
+            maximum=100000,
+            parent=self.llmGroup,
+        )
+        self.public_thread_num_card = SpinBoxSettingCard(
+            cfg.public_thread_num,
+            FIF.SPEED_HIGH,
+            self.tr("公益模型最大并发"),
+            self.tr("仅对软件公益模型生效，实际并发取用户线程数与本值的较小者"),
+            minimum=1,
+            maximum=100,
+            parent=self.llmGroup,
+        )
+        self.public_batch_size_card = SpinBoxSettingCard(
+            cfg.public_batch_size,
+            FIF.ALIGNMENT,
+            self.tr("公益模型最大批量"),
+            self.tr("仅对软件公益模型生效，实际批量取用户批量与本值的较小者"),
+            minimum=1,
+            maximum=100,
+            parent=self.llmGroup,
+        )
+        self.public_extra_cards = [
+            self.public_quota_label,
+            self.public_daily_limit_card,
+            self.public_thread_num_card,
+            self.public_batch_size_card,
+        ]
+        for card in self.public_extra_cards:
+            self.llmGroup.layout().addWidget(card)
+            card.setVisible(False)
+        self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] = (
+            self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] + self.public_extra_cards
+        )
 
         # 创建检查连接卡片
         self.checkLLMConnectionCard = PushSettingCard(
@@ -569,6 +626,16 @@ class SettingInterface(ScrollArea):
         # 初始化转录模型配置卡片的显示状态
         self.__onTranscribeModelChanged(self.transcribeModelCard.comboBox.currentText())
 
+        # 启动前是否询问转录语言
+        self.askLanguageDialogCard = SwitchSettingCard(
+            FIF.LANGUAGE,
+            self.tr("转录前询问源语言"),
+            self.tr("使用 Whisper 系模型点开始时弹出源语言选择对话框（关闭后不再自动询问）"),
+            cfg.ask_language_dialog,
+            self.transcribeGroup,
+        )
+        self.transcribeGroup.layout().addWidget(self.askLanguageDialogCard)
+
         # 初始化翻译服务配置卡片的显示状态
         self.__onTranslatorServiceChanged(
             self.translatorServiceCard.comboBox.currentText()
@@ -645,6 +712,15 @@ class SettingInterface(ScrollArea):
 
         # 检查 LLM 连接
         self.checkLLMConnectionCard.clicked.connect(self.checkLLMConnection)
+        # 公益模型设置变化时刷新额度/并发展示
+        for config_item in (
+            cfg.public_daily_limit,
+            cfg.public_thread_num,
+            cfg.public_batch_size,
+            cfg.public_api_base,
+        ):
+            config_item.valueChanged.connect(lambda *_: self._refresh_public_quota_label())
+        self._refresh_public_quota_label()
 
         # 检查 Whisper 连接
         self.checkWhisperConnectionCard.clicked.connect(self.checkWhisperConnection)
@@ -735,6 +811,18 @@ class SettingInterface(ScrollArea):
 
         # 获取当前选中的服务
         current_service = LLMServiceEnum(self.llmServiceCard.comboBox.currentText())
+
+        # 公益模型：检查连接前先做本地每日额度预检（不消耗额度）
+        if current_service == LLMServiceEnum.PUBLIC:
+            limit = int(cfg.public_daily_limit.value)
+            if default_usage_store().remaining(limit) == 0:
+                InfoBar.warning(
+                    self.tr("公益模型额度已用完"),
+                    self.tr(f"今日 {limit} 次任务额度已用完，请明天再试或配置自己的 API"),
+                    duration=INFOBAR_DURATION_WARNING,
+                    parent=self,
+                )
+                return
 
         # 获取服务配置
         service_config = self.llm_service_configs.get(current_service)
@@ -852,13 +940,35 @@ class SettingInterface(ScrollArea):
                 if not service_config["api_key"].lineEdit.text():
                     service_config["api_key"].lineEdit.setText("lm-studio")
 
-            # 如果是OPENAI服务，显示官方API链接卡片
+        # 如果是OPENAI服务，显示官方API链接卡片
             if current_service == LLMServiceEnum.OPENAI:
                 self.openaiOfficialApiCard.setVisible(True)
+
+            if current_service == LLMServiceEnum.PUBLIC:
+                self._refresh_public_quota_label()
 
         # 更新布局
         self.llmGroup.adjustSize()
         self.expandLayout.update()
+
+    def _refresh_public_quota_label(self):
+        """Update the PUBLIC quota summary shown above its settings."""
+        try:
+            limit = int(cfg.public_daily_limit.value)
+            store = default_usage_store()
+            if limit <= 0:
+                text = self.tr("软件公益模型：每日额度不限（0 = 不限）")
+            else:
+                remaining = store.remaining(limit) or 0
+                used = store.used_today()
+                text = self.tr(
+                    f"软件公益模型：今日剩余 {remaining} / {limit} 次任务（已用 {used} 次，按自然日重置）"
+                )
+            if not is_default_public_endpoint(str(cfg.public_api_base.value)):
+                text += self.tr("（已自定义端点，不占用公益额度）")
+            self.public_quota_label.setText(text)
+        except Exception:
+            self.public_quota_label.setText("")
 
     def __onTranslatorServiceChanged(self, service):
         openai_cards = [

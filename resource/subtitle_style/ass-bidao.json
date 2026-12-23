@@ -1,0 +1,21 @@
+{
+  "name": "毕导科普风",
+  "description": "Restored from v1.3.3 毕导科普风.txt: warm off-white science-popularization style",
+  "mode": "ass",
+  "font_name": "Microsoft YaHei",
+  "font_size": 44,
+  "primary_color": "#f1e8e6",
+  "outline_color": "#060606",
+  "outline_width": 2.2,
+  "bold": true,
+  "spacing": 3.0,
+  "margin_bottom": 32,
+  "secondary": {
+    "font_name": "Microsoft YaHei",
+    "font_size": 28,
+    "color": "#ffffff",
+    "outline_color": "#000000",
+    "outline_width": 2.0,
+    "spacing": 0.2
+  }
+}

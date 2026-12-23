@@ -19,6 +19,10 @@ from videocaptioner.core.llm.context import (
     set_task_context,
     update_stage,
 )
+from videocaptioner.core.llm.public_service import (
+    PublicQuotaExceeded,
+    default_usage_store,
+)
 from videocaptioner.core.optimize.optimize import SubtitleOptimizer
 from videocaptioner.core.split.split import SubtitleSplitter
 from videocaptioner.core.translate.factory import TranslatorFactory
@@ -129,6 +133,9 @@ class SubtitleThread(QThread):
             if self.need_llm(subtitle_config, asr_data):
                 self.progress.emit(2, self.tr("开始验证 LLM 配置..."))
                 subtitle_config = self._setup_llm_config()
+                # 公益模型：一次任务扣 1 次每日额度（超出则抛出 PublicQuotaExceeded）
+                if subtitle_config.is_public_service:
+                    self._consume_public_quota()
 
             # 2. 重新断句（对于字词级字幕）
             if asr_data.is_word_timestamp():
@@ -140,6 +147,7 @@ class SubtitleThread(QThread):
                     model=subtitle_config.llm_model,
                     max_word_count_cjk=subtitle_config.max_word_count_cjk,
                     max_word_count_english=subtitle_config.max_word_count_english,
+                    split_type=subtitle_config.split_type or "sentence",
                 )
                 asr_data = splitter.split_subtitle(asr_data)
                 self.update_all.emit(asr_data.to_json())
@@ -164,7 +172,8 @@ class SubtitleThread(QThread):
                     update_callback=self.callback,
                 )
                 asr_data = optimizer.optimize_subtitle(asr_data)
-                asr_data.remove_punctuation()
+                if subtitle_config.need_remove_punctuation:
+                    asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
 
             # 4. 翻译字幕
@@ -184,7 +193,8 @@ class SubtitleThread(QThread):
                 asr_data = translator.translate_subtitle(asr_data)
 
                 # 移除末尾标点符号
-                asr_data.remove_punctuation()
+                if subtitle_config.need_remove_punctuation:
+                    asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
 
                 # 保存翻译结果(单语、双语)
@@ -253,6 +263,19 @@ class SubtitleThread(QThread):
                 ]
             )
         )
+
+    def _consume_public_quota(self) -> None:
+        """Consume one PUBLIC task unit; raises PublicQuotaExceeded when exhausted."""
+        from videocaptioner.ui.common.config import cfg
+
+        limit = int(cfg.public_daily_limit.value)
+        try:
+            used = default_usage_store().consume(limit)
+        except PublicQuotaExceeded:
+            logger.warning("PUBLIC daily quota exceeded (limit=%s)", limit)
+            raise
+        remaining = max(0, limit - used) if limit > 0 else None
+        logger.info("PUBLIC task consumed: used=%s limit=%s remaining=%s", used, limit, remaining)
 
     def callback(self, result: List[SubtitleProcessData]):
         self.finished_subtitle_length += len(result)

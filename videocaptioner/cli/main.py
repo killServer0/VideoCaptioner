@@ -197,6 +197,21 @@ def _build_subtitle_parser(subparsers) -> None:
     sub = p.add_argument_group("Subtitle options")
     sub.add_argument("--max-cjk", type=int, metavar="N", help="Max characters per line for CJK text (default: 18)")
     sub.add_argument("--max-english", type=int, metavar="N", help="Max words per line for English text (default: 12)")
+    sub.add_argument(
+        "--split-type",
+        choices=["sentence", "semantic"],
+        help="Subtitle re-segmentation strategy: sentence (default) or semantic",
+    )
+    sub.add_argument(
+        "--keep-punctuation",
+        action="store_true",
+        help="Keep trailing punctuation on optimized/translated subtitles",
+    )
+    sub.add_argument(
+        "--llm-service",
+        choices=["public"],
+        help="Use the restored 软件公益模型 provider (default endpoint, daily task quota)",
+    )
     sub.add_argument("--prompt", metavar="TEXT", help="Custom prompt for LLM optimization/translation")
     sub.add_argument("--thread-num", type=int, metavar="N", help="Number of concurrent threads (default: 4)")
     sub.add_argument("--batch-size", type=int, metavar="N", help="Batch size for processing (default: 20)")
@@ -572,6 +587,11 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("subtitle.max_word_count_english", getattr(args, "max_english", None))
     _set("subtitle.thread_num", getattr(args, "thread_num", None))
     _set("subtitle.batch_size", getattr(args, "batch_size", None))
+    _set("subtitle.split_type", getattr(args, "split_type", None))
+    if getattr(args, "keep_punctuation", False):
+        _set("subtitle.remove_punctuation", False)
+    if getattr(args, "llm_service", None):
+        _set("llm.service", getattr(args, "llm_service", None))
 
     # Translate
     _set("translate.service", getattr(args, "translator", None))

@@ -22,6 +22,7 @@ from videocaptioner.config import SETTINGS_PATH, WORK_PATH
 from videocaptioner.core.entities import (
     FasterWhisperModelEnum,
     LLMServiceEnum,
+    SplitTypeEnum,
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
     TranscribeLanguageEnum,
@@ -31,6 +32,14 @@ from videocaptioner.core.entities import (
     VadMethodEnum,
     VideoQualityEnum,
     WhisperModelEnum,
+)
+from videocaptioner.core.llm.public_service import (
+    PUBLIC_API_KEY,
+    PUBLIC_BASE_URL,
+    PUBLIC_BATCH_SIZE,
+    PUBLIC_DAILY_LIMIT,
+    PUBLIC_MODEL,
+    PUBLIC_THREAD_NUM,
 )
 from videocaptioner.core.translate.types import TargetLanguage
 from videocaptioner.core.utils.platform_utils import get_available_transcribe_models
@@ -123,6 +132,20 @@ class Config(QConfig):
     chatglm_api_key = ConfigItem("LLM", "ChatGLM_API_Key", "")
     chatglm_api_base = ConfigItem(
         "LLM", "ChatGLM_API_Base", "https://open.bigmodel.cn/api/paas/v4"
+    )
+
+    # 软件公益模型（v1.3.3 恢复；默认值沿用作者公共端点，可编辑）
+    public_model = ConfigItem("LLM", "Public_Model", PUBLIC_MODEL)
+    public_api_key = ConfigItem("LLM", "Public_API_Key", PUBLIC_API_KEY)
+    public_api_base = ConfigItem("LLM", "Public_API_Base", PUBLIC_BASE_URL)
+    public_daily_limit = ConfigItem(
+        "LLM", "Public_DailyLimit", PUBLIC_DAILY_LIMIT, RangeValidator(0, 100000)
+    )
+    public_thread_num = ConfigItem(
+        "LLM", "Public_ThreadNum", PUBLIC_THREAD_NUM, RangeValidator(1, 100)
+    )
+    public_batch_size = ConfigItem(
+        "LLM", "Public_BatchSize", PUBLIC_BATCH_SIZE, RangeValidator(1, 100)
     )
 
     # ------------------- 翻译配置 -------------------
@@ -224,6 +247,16 @@ class Config(QConfig):
     need_optimize = ConfigItem("Subtitle", "NeedOptimize", False, BoolValidator())
     need_translate = ConfigItem("Subtitle", "NeedTranslate", False, BoolValidator())
     need_split = ConfigItem("Subtitle", "NeedSplit", False, BoolValidator())
+    split_type = OptionsConfigItem(
+        "Subtitle",
+        "SplitType",
+        SplitTypeEnum.SENTENCE,
+        OptionsValidator(SplitTypeEnum),
+        EnumSerializer(SplitTypeEnum),
+    )
+    needs_remove_punctuation = ConfigItem(
+        "Subtitle", "NeedsRemovePunctuation", True, BoolValidator()
+    )
     target_language = OptionsConfigItem(
         "Subtitle",
         "TargetLanguage",
@@ -322,6 +355,15 @@ class Config(QConfig):
     # ------------------- 更新配置 -------------------
     checkUpdateAtStartUp = ConfigItem(
         "Update", "CheckUpdateAtStartUp", True, BoolValidator()
+    )
+
+    # ------------------- 转录启动设置 -------------------
+    # 启动转录前是否弹出源语言选择对话框（仅 Whisper 系模型）
+    ask_language_dialog = ConfigItem(
+        "Transcribe",
+        "AskLanguageDialog",
+        True,
+        BoolValidator(),
     )
 
     # ------------------- 缓存配置 -------------------

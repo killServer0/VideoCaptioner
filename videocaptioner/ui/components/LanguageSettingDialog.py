@@ -1,5 +1,6 @@
 from PyQt5.QtWidgets import QVBoxLayout
 from qfluentwidgets import (
+    CheckBox,
     ComboBox,
     InfoBar,
     InfoBarPosition,
@@ -70,6 +71,10 @@ class LanguageSettingDialog(MessageBoxBase):
         self.language_card.hBoxLayout.addSpacing(16)
 
         layout.addWidget(self.language_card)
+        # 「不再询问」：勾选后下次点开始不再自动弹本对话框，可在设置里重新打开
+        self.ask_again_checkbox = CheckBox(self.tr("以后不再自动询问（可在设置中重新开启）"), self)
+        self.ask_again_checkbox.setChecked(False)
+        layout.addWidget(self.ask_again_checkbox)
         layout.addStretch(1)
 
         self.viewLayout.addLayout(layout)
@@ -85,6 +90,8 @@ class LanguageSettingDialog(MessageBoxBase):
             if lang.value == selected_text:
                 cfg.set(cfg.transcribe_language, lang)
                 break
+        if self.ask_again_checkbox.isChecked():
+            cfg.set(cfg.ask_language_dialog, False)
 
         self.accept()
         InfoBar.success(

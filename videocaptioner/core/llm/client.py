@@ -74,6 +74,13 @@ def get_llm_client() -> OpenAI:
     return _global_client
 
 
+def reset_llm_client() -> None:
+    """Drop the cached client so new endpoint/key settings take effect."""
+    global _global_client
+    with _client_lock:
+        _global_client = None
+
+
 def before_sleep_log(retry_state: RetryCallState) -> None:
     logger.warning(
         "Rate Limit Error, sleeping and retrying... Please lower your thread concurrency or use better OpenAI API."

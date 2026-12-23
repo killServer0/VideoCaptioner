@@ -1,0 +1,21 @@
+{
+  "name": "番剧可爱风",
+  "description": "Restored from v1.3.3 番剧可爱风.txt: warm off-white text with orange outline",
+  "mode": "ass",
+  "font_name": "Microsoft YaHei",
+  "font_size": 46,
+  "primary_color": "#f1e8e6",
+  "outline_color": "#f59709",
+  "outline_width": 2.6,
+  "bold": true,
+  "spacing": 2.6,
+  "margin_bottom": 20,
+  "secondary": {
+    "font_name": "Microsoft YaHei",
+    "font_size": 26,
+    "color": "#ffffff",
+    "outline_color": "#f59709",
+    "outline_width": 2.0,
+    "spacing": 0.0
+  }
+}
