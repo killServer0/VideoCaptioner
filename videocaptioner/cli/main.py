@@ -535,6 +535,14 @@ def _get_version() -> str:
         import importlib.metadata
         return f"videocaptioner {importlib.metadata.version('videocaptioner')}"
     except Exception:
+        pass
+    # Frozen desktop builds have no package metadata; the build writes the
+    # version into videocaptioner/_version.py instead.
+    try:
+        from videocaptioner._version import __version__ as version
+
+        return f"videocaptioner {version}"
+    except Exception:
         return "videocaptioner (version unknown)"
 
 

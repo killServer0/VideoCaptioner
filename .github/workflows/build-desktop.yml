@@ -6,6 +6,8 @@ on:
       - "videocaptioner/**"
       - "resource/**"
       - "scripts/build_desktop.py"
+      - "scripts/build_installer.py"
+      - "scripts/installer.iss"
       - "scripts/smoke_desktop.py"
       - "VideoCaptioner.spec"
       - "pyproject.toml"
@@ -15,6 +17,7 @@ on:
     branches:
       - master
       - main
+      - "feat/**"
     tags:
       - "v*"
   workflow_dispatch:
@@ -26,19 +29,16 @@ concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Fork release version used for installer builds on manual/push runs.
+  # Tag builds derive the version from the tag name (e.g. v1.4.2-r1 -> 1.4.2-r1).
+  DEFAULT_BUILD_VERSION: "1.4.2-r1"
+
 jobs:
-  desktop:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-          - name: macOS Intel
-            os: macos-15-intel
+  windows-installer:
+    name: Windows x64 installer (Setup.exe)
+    runs-on: windows-latest
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v6
@@ -56,21 +56,56 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Build desktop bundle
-        run: uv run --with pyinstaller --with static-ffmpeg python scripts/build_desktop.py --clean
+      - name: Install build tools (PyInstaller, static-ffmpeg, pefile, Inno Setup 6)
+        shell: pwsh
+        run: |
+          uv pip install --python .venv\Scripts\python.exe pyinstaller static-ffmpeg pefile
+          choco install innosetup -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after installation" }
+          Write-Host "ISCC: $iscc"
 
-      - name: Smoke test packaged app
+      - name: Resolve build version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $ver = $env:GITHUB_REF.Substring('refs/tags/v'.Length)
+          } else {
+            $ver = $env:DEFAULT_BUILD_VERSION
+          }
+          Write-Host "Build version: $ver"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build desktop bundle (PyInstaller onedir, ffmpeg embedded with fallbacks)
+        shell: pwsh
+        run: |
+          uv run python scripts/build_desktop.py --clean --version "${{ steps.version.outputs.version }}"
+        env:
+          # release -> static-ffmpeg -> system PATH are tried automatically if a source fails.
+          VIDEOCAPTIONER_FFMPEG_SOURCE: release
+
+      - name: Smoke test packaged app (CLI checks, bundled ffmpeg, windowed GUI)
+        shell: pwsh
         run: uv run python scripts/smoke_desktop.py dist/VideoCaptioner
 
-      - name: Upload desktop artifact
+      - name: Build single-file installer (Inno Setup 6, lzma2/max solid)
+        shell: pwsh
+        run: |
+          uv run python scripts/build_installer.py --version "${{ steps.version.outputs.version }}" --skip-bundle
+
+      - name: Upload portable zip + Setup.exe as artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: desktop-${{ runner.os }}
-          path: artifacts/*.zip
+          name: desktop-windows
+          path: |
+            artifacts/*.zip
+            artifacts/VideoCaptioner-Setup-win64-*.exe
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload to GitHub Release
+      - name: Upload to GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
@@ -79,4 +114,46 @@ jobs:
           TAG="${GITHUB_REF#refs/tags/}"
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "$TAG" --generate-notes
-          gh release upload "$TAG" artifacts/*.zip --clobber
+          gh release upload "$TAG" artifacts/VideoCaptioner-Setup-win64-*.exe artifacts/*.zip --clobber
+
+  macos-bundle:
+    name: macOS Intel bundle (zip only)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "latest"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Resolve build version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="$DEFAULT_BUILD_VERSION"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Build desktop bundle
+        run: uv run --with pyinstaller --with static-ffmpeg python scripts/build_desktop.py --clean --version "${{ steps.version.outputs.version }}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-macos
+          path: artifacts/*.zip
+          if-no-files-found: error
+          retention-days: 14
