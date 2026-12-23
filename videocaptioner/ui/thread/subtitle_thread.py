@@ -132,8 +132,11 @@ class SubtitleThread(QThread):
             # 验证 LLM 配置
             if self.need_llm(subtitle_config, asr_data):
                 self.progress.emit(2, self.tr("开始验证 LLM 配置..."))
+                # 公益模型：先本地预检额度（已用完时不再发送连接探测请求），
+                # 验证通过后再扣 1 次每日额度（超出则抛出 PublicQuotaExceeded）。
+                if subtitle_config.is_public_service:
+                    self._preflight_public_quota()
                 subtitle_config = self._setup_llm_config()
-                # 公益模型：一次任务扣 1 次每日额度（超出则抛出 PublicQuotaExceeded）
                 if subtitle_config.is_public_service:
                     self._consume_public_quota()
 
@@ -277,6 +280,15 @@ class SubtitleThread(QThread):
         remaining = max(0, limit - used) if limit > 0 else None
         logger.info("PUBLIC task consumed: used=%s limit=%s remaining=%s", used, limit, remaining)
 
+    def _preflight_public_quota(self) -> None:
+        """Raise PublicQuotaExceeded if no PUBLIC quota is left today (no LLM request sent)."""
+        from videocaptioner.core.llm.public_service import quota_exhausted_message
+        from videocaptioner.ui.common.config import cfg
+
+        limit = int(cfg.public_daily_limit.value)
+        if default_usage_store().remaining(limit) == 0:
+            raise PublicQuotaExceeded(quota_exhausted_message(limit))
+
     def callback(self, result: List[SubtitleProcessData]):
         self.finished_subtitle_length += len(result)
         # 简单计算当前进度（0-100%）
@@ -355,6 +367,17 @@ class RetranslateThread(QThread):
                     raise Exception("LLM API 未配置，请检查 LLM 配置")
                 os.environ["OPENAI_BASE_URL"] = config.base_url
                 os.environ["OPENAI_API_KEY"] = config.api_key
+                # 公益模型：重新翻译同样计 1 次任务额度（超限则不再调用 LLM）
+                if config.is_public_service:
+                    from videocaptioner.ui.common.config import cfg
+
+                    limit = int(cfg.public_daily_limit.value)
+                    try:
+                        used = default_usage_store().consume(limit)
+                    except PublicQuotaExceeded:
+                        logger.warning("PUBLIC daily quota exceeded (limit=%s) for retranslation", limit)
+                        raise
+                    logger.info("PUBLIC retranslation task consumed: used=%s limit=%s", used, limit)
 
             # 构建仅含选中行的 ASRData
             asr_data = ASRData.from_json(self.selected_data)

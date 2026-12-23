@@ -160,17 +160,13 @@ def run(args: Namespace, config: dict) -> int:
     # PUBLIC provider's task quota / concurrency caps (CLI: llm.service=public).
     split_type = get(config, "subtitle.split_type", "sentence")
     remove_punctuation = bool(get(config, "subtitle.remove_punctuation", True))
-    is_public_llm = bool(get(config, "llm._public_effective", False)) and (
-        need_optimize
-        or need_split
-        or (need_translate and translator_service == "llm")
-    )
-    if is_public_llm:
-        from videocaptioner.core.llm.public_service import (
-            PublicQuotaExceeded,
-            default_usage_store,
-            effective_public_limits,
-        )
+    public_effective = bool(get(config, "llm._public_effective", False))
+
+    def _apply_public_limits() -> None:
+        """Clamp concurrency/batch to the configured PUBLIC caps (idempotent)."""
+        nonlocal thread_num, batch_size, public_limit
+        from videocaptioner.core.llm.public_service import effective_public_limits
+
         public_limit = int(get(config, "llm.public_daily_limit", 30))
         thread_num, batch_size = effective_public_limits(
             thread_num,
@@ -178,6 +174,15 @@ def run(args: Namespace, config: dict) -> int:
             int(get(config, "llm.public_thread_num", 5)),
             int(get(config, "llm.public_batch_size", 10)),
         )
+
+    # Splitting only runs for word-level input, so count it only when it will really
+    # call the LLM (avoids charging quota for a no-op split on sentence-level SRTs).
+    is_public_llm = public_effective and (
+        need_optimize or (need_translate and translator_service == "llm")
+    )
+    public_limit = int(get(config, "llm.public_daily_limit", 30))
+    if is_public_llm:
+        _apply_public_limits()
         if verbose:
             output.info(
                 f"PUBLIC service: daily limit {public_limit or 'unlimited'}, threads {thread_num}, batch {batch_size}"
@@ -220,8 +225,18 @@ def run(args: Namespace, config: dict) -> int:
             progress.update(pct)
 
     try:
+        if not is_public_llm and public_effective and need_split and asr_data.is_word_timestamp():
+            # Sentence-level input with --llm-service public: split may still need the
+            # LLM only when the input is word-level; decide after loading it.
+            is_public_llm = True
+            _apply_public_limits()
         if is_public_llm:
             # One CLI task consumes one unit; fails early when the quota is used up.
+            from videocaptioner.core.llm.public_service import (
+                PublicQuotaExceeded,
+                default_usage_store,
+            )
+
             try:
                 default_usage_store().consume(public_limit)
             except PublicQuotaExceeded as exc:
