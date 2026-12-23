@@ -5,7 +5,7 @@ from datetime import datetime
 import requests
 from PyQt5.QtCore import QObject, QVersionNumber, pyqtSignal
 
-from videocaptioner.config import VERSION, FORK_RELEASES_URL
+from videocaptioner.config import FORK_RELEASES_URL, VERSION
 from videocaptioner.core.utils.cache import get_version_state_cache
 from videocaptioner.core.utils.logger import setup_logger
 

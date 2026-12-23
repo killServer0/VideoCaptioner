@@ -17,6 +17,8 @@ from typing import Any, Callable, Iterator, Optional
 _IS_WINDOWS = os.name == "nt"
 _INSTALLED = False
 _ORIGINAL_INIT: Optional[Callable[..., Any]] = None
+# Last kwargs actually applied by the process-wide default (used by tests).
+LAST_APPLIED_KWARGS: dict[str, Any] = {}
 
 # Flags that explicitly ask Windows to create a visible/new console or to
 # detach the child from the parent's console; we never override those.
@@ -124,6 +126,8 @@ def install_hidden_subprocess_defaults() -> None:
 
     def _hidden_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
         _apply_hidden_defaults(kwargs)
+        LAST_APPLIED_KWARGS.clear()
+        LAST_APPLIED_KWARGS.update(kwargs)
         original_init(self, *args, **kwargs)
 
     subprocess.Popen.__init__ = _hidden_init  # type: ignore[method-assign]
@@ -149,3 +153,4 @@ def reset_hidden_subprocess_defaults() -> None:
         subprocess.Popen.__init__ = _ORIGINAL_INIT  # type: ignore[method-assign]
         _INSTALLED = False
         _ORIGINAL_INIT = None
+    LAST_APPLIED_KWARGS.clear()
