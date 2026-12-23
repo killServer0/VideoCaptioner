@@ -5,7 +5,7 @@ from datetime import datetime
 import requests
 from PyQt5.QtCore import QObject, QVersionNumber, pyqtSignal
 
-from videocaptioner.config import VERSION
+from videocaptioner.config import FORK_RELEASES_URL, VERSION
 from videocaptioner.core.utils.cache import get_version_state_cache
 from videocaptioner.core.utils.logger import setup_logger
 
@@ -53,9 +53,13 @@ class VersionChecker(QObject):
             # }
 
             self.latest_version = data.get("latest_version", self.current_version)
-            self.update_required = data.get("update_required", False)
+            # Fork policy: upstream announcements are informational only.  Never
+            # let upstream's ``update_required`` disable pages in a fork build.
+            self.update_required = False
             self.update_info = data.get("update_info", "")
-            self.download_url = data.get("download_url", "")
+            # Always send fork users to this fork's own releases page instead of
+            # upstream's download URL.
+            self.download_url = FORK_RELEASES_URL
             self.announcement = data.get("announcement", {})
 
             logger.info("Successfully fetched version info: %s", self.latest_version)

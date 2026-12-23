@@ -1,5 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller build recipe for the VideoCaptioner desktop bundle."""
+"""PyInstaller build recipe for the VideoCaptioner desktop bundle.
+
+Two executables share one ``_internal`` directory:
+
+* ``VideoCaptioner.exe`` -- windowed GUI entry (``console=False``, Windows GUI
+  subsystem): starting the desktop app never opens a console window.
+* ``videocaptioner-cli.exe`` -- console entry for the CLI (``console=True``).
+  (Not ``videocaptioner.exe``: Windows file names are case-insensitive, so it
+  would collide with ``VideoCaptioner.exe`` and overwrite the GUI bootloader.)
+
+Both are collected into ``dist/VideoCaptioner`` (onedir), which the Inno Setup
+installer then packages into a single ``VideoCaptioner-Setup-win64-*.exe``.
+"""
 
 import os
 import sys
@@ -56,6 +68,10 @@ hiddenimports = [
     "PIL.ImageFont",
     "fontTools",
     "fontTools.ttLib",
+    "videocaptioner.gui_entry",
+    "videocaptioner.ui.thread.summary_thread",
+    "videocaptioner.core.analysis.summarizer",
+    "videocaptioner.core.llm.public_service",
 ]
 hiddenimports += collect_submodules("qfluentwidgets")
 
@@ -71,34 +87,60 @@ excludes = [
     "unittest",
 ]
 
-a = Analysis(
-    [str(ROOT / "videocaptioner" / "__main__.py")],
-    pathex=[str(ROOT)],
-    binaries=[],
-    datas=datas,
-    hiddenimports=hiddenimports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=excludes,
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
-    noarchive=False,
-)
+def _analyze(entry: str):
+    """Run one Analysis per executable: each needs its own bootstrap script."""
+    return Analysis(
+        [str(ROOT / "videocaptioner" / entry)],
+        pathex=[str(ROOT)],
+        binaries=[],
+        datas=datas,
+        hiddenimports=hiddenimports,
+        hookspath=[],
+        hooksconfig={},
+        runtime_hooks=[],
+        excludes=excludes,
+        win_no_prefer_redirects=False,
+        win_private_assemblies=False,
+        cipher=block_cipher,
+        noarchive=False,
+    )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
-exe = EXE(
-    pyz,
-    a.scripts,
+# Windowed GUI analysis: Windows GUI subsystem -> no console window at all.
+a_gui = _analyze("gui_entry.py")
+pyz_gui = PYZ(a_gui.pure, a_gui.zipped_data, cipher=block_cipher)
+gui_exe = EXE(
+    pyz_gui,
+    a_gui.scripts,
     [],
     exclude_binaries=True,
     name="VideoCaptioner",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
+# CLI analysis: console subsystem, only shows a console when explicitly run.
+# Name must differ from the GUI exe beyond letter case (Windows is case-insensitive).
+a_cli = _analyze("__main__.py")
+pyz_cli = PYZ(a_cli.pure, a_cli.zipped_data, cipher=block_cipher)
+cli_exe = EXE(
+    pyz_cli,
+    a_cli.scripts,
+    [],
+    exclude_binaries=True,
+    name="videocaptioner-cli",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -107,13 +149,19 @@ exe = EXE(
     entitlements_file=None,
 )
 
+# UPX compression is intentionally disabled to reduce antivirus false positives.
+# Both executables share one _internal directory (identical binaries collapse).
 coll = COLLECT(
-    exe,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
+    gui_exe,
+    a_gui.binaries,
+    a_gui.zipfiles,
+    a_gui.datas,
+    cli_exe,
+    a_cli.binaries,
+    a_cli.zipfiles,
+    a_cli.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="VideoCaptioner",
 )

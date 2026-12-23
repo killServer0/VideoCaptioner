@@ -6,8 +6,9 @@ from pathlib import Path
 
 try:
     from videocaptioner._version import __version__ as _raw_version
-    # Strip dev suffix (e.g. "1.5.0.dev103+g38544177c" → "1.5.0")
-    VERSION = _raw_version.split(".dev")[0]
+    # Keep fork release suffixes such as "1.4.2-r1"; only strip hatch-vcs dev
+    # suffixes (e.g. "1.5.0.dev103+g38544177c" → "1.5.0").
+    VERSION = _raw_version.split(".dev")[0] if ".dev" in _raw_version else _raw_version
 except Exception:
     VERSION = "0.0.0-dev"
 YEAR = 2026
@@ -18,6 +19,10 @@ HELP_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
 GITHUB_REPO_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
 RELEASE_URL = "https://github.com/WEIFENG2333/VideoCaptioner/releases/latest"
 FEEDBACK_URL = "https://github.com/WEIFENG2333/VideoCaptioner/issues"
+
+# Fork release metadata (desktop installer line maintained in killServer0/VideoCaptioner).
+FORK_RELEASES_URL = "https://github.com/killServer0/VideoCaptioner/releases"
+FORK_REPO_URL = "https://github.com/killServer0/VideoCaptioner"
 
 # Detect whether running from source tree or pip-installed
 _PACKAGE_DIR = Path(__file__).parent

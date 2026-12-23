@@ -9,12 +9,24 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 
+def _configure_stdio() -> None:
+    """Windows CI runners default to cp1252; never crash printing commands with CJK args."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    print("+ " + " ".join(str(part) for part in cmd))
+    print("+ " + " ".join(str(part) for part in cmd), flush=True)
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, check=True, text=True)
 
 
@@ -31,6 +43,15 @@ def _find_executable(bundle: Path) -> Path:
         if candidate.exists():
             return candidate
     raise FileNotFoundError(f"VideoCaptioner executable not found under {bundle}")
+
+
+def _find_cli_executable(bundle: Path) -> Path | None:
+    """Console CLI entry shipped next to the windowed GUI executable."""
+    if not bundle.is_dir():
+        return None
+    exe_name = "videocaptioner-cli.exe" if platform.system() == "Windows" else "videocaptioner-cli"
+    candidate = bundle / exe_name
+    return candidate if candidate.exists() else None
 
 
 def _find_bundled_tool(bundle: Path, name: str) -> Path:
@@ -106,12 +127,15 @@ def _duration(ffprobe: Path, media: Path) -> float:
 
 
 def main() -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", help="Path to dist/VideoCaptioner or an executable")
+    parser.add_argument("--expected-version", default="", help="Fail unless `<cli> --version` reports this version")
     args = parser.parse_args()
 
     bundle = Path(args.bundle).resolve()
     exe = _find_executable(bundle)
+    cli_exe = _find_cli_executable(bundle) or exe
     ffmpeg = _find_bundled_tool(bundle, "ffmpeg")
     ffprobe = _find_bundled_tool(bundle, "ffprobe")
 
@@ -129,11 +153,17 @@ def main() -> int:
         _write_sample_srt(subtitle)
         _create_sample_video(ffmpeg, video)
 
-        _run([str(exe), "--version"], env=env)
-        _run([str(exe), "style"], env=env)
-        _run([str(exe), "doctor", "--json"], env=env)
+        version_result = subprocess.run(
+            [str(cli_exe), "--version"], env=env, check=True, capture_output=True, text=True
+        )
+        reported = (version_result.stdout or "").strip()
+        print(f"+ {cli_exe.name} --version -> {reported}")
+        if args.expected_version and args.expected_version not in reported:
+            raise RuntimeError(f"Unexpected version: {reported!r} (expected {args.expected_version!r})")
+        _run([str(cli_exe), "style"], env=env)
+        _run([str(cli_exe), "doctor", "--json"], env=env)
         _run([
-            str(exe),
+            str(cli_exe),
             "synthesize",
             str(video),
             "-s",
@@ -145,7 +175,7 @@ def main() -> int:
             "-q",
         ], env=env)
         _run([
-            str(exe),
+            str(cli_exe),
             "synthesize",
             str(video),
             "-s",
@@ -154,6 +184,8 @@ def main() -> int:
             "hard",
             "--quality",
             "low",
+            "--style",
+            "毕导科普风",
             "-o",
             str(hard_out),
             "-q",
@@ -167,7 +199,20 @@ def main() -> int:
                 raise RuntimeError(f"Output duration is unexpectedly short: {output} ({seconds:.2f}s)")
             print(f"Verified {output.name}: {output.stat().st_size} bytes, {seconds:.2f}s")
 
+        _smoke_gui(exe, env)
+
     return 0
+
+
+def _smoke_gui(exe: Path, env: dict[str, str]) -> None:
+    """Start the windowed GUI, let it show its window, then quit via the smoke timer."""
+    gui_env = dict(env)
+    gui_env["VIDEOCAPTIONER_SMOKE_EXIT_MS"] = "2500"
+    print(f"+ GUI smoke: {exe} (auto-exit after showing the main window)")
+    result = subprocess.run([str(exe)], env=gui_env, timeout=180, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"GUI smoke failed: exit code {result.returncode}\n{result.stderr[-2000:]}")
+    print("Verified windowed GUI: started and exited cleanly (exit 0)")
 
 
 if __name__ == "__main__":

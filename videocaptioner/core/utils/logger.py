@@ -1,5 +1,6 @@
 import logging
 import logging.handlers
+import sys
 from pathlib import Path
 
 from ...config import LOG_LEVEL, LOG_PATH
@@ -41,7 +42,8 @@ def setup_logger(
         level_formatter = LevelSpecificFormatter(default_fmt, datefmt=datefmt)
 
         # 只在console_output为True时添加控制台处理器
-        if console_output:
+        # 无控制台时（windowed 打包的 sys.stdout 为 None）跳过，避免 "NoneStream" 报错
+        if console_output and sys.stdout is not None:
             console_handler = logging.StreamHandler()
             console_handler.setLevel(level)
             console_handler.setFormatter(level_formatter)

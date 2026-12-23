@@ -1,10 +1,11 @@
 """Audio helpers for dubbing timeline assembly."""
 
 import json
-import subprocess
 from pathlib import Path
 
 from pydub import AudioSegment
+
+from videocaptioner.core.utils.console import run_hidden
 
 
 def get_audio_duration_ms(path: str) -> int:
@@ -28,7 +29,7 @@ def change_tempo(input_path: str, output_path: str, factor: float) -> None:
         ",".join(filters),
         output_path,
     ]
-    subprocess.run(cmd, check=True)
+    run_hidden(cmd, check=True)
 
 
 def create_timeline_audio(
@@ -117,7 +118,7 @@ def mux_dubbed_audio(
             "+faststart",
             output_path,
         ]
-    subprocess.run(cmd, check=True)
+    run_hidden(cmd, check=True)
 
 
 def _atempo_filters(factor: float) -> list[str]:
@@ -154,6 +155,6 @@ def _video_has_audio(video_path: str) -> bool:
         "json",
         video_path,
     ]
-    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    result = run_hidden(cmd, check=True, capture_output=True, text=True)
     data = json.loads(result.stdout or "{}")
     return bool(data.get("streams"))

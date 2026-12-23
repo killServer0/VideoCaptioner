@@ -56,6 +56,7 @@ from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.SubtitleSettingDialog import SubtitleSettingDialog
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.subtitle_thread import RetranslateThread, SubtitleThread
+from videocaptioner.ui.thread.summary_thread import SummaryThread
 
 
 class SubtitleTableModel(QAbstractTableModel):
@@ -315,9 +316,13 @@ class SubtitleInterface(QWidget):
 
         # 添加文稿提示按钮
         self.prompt_button = Action(
-            FIF.DOCUMENT, self.tr("Prompt"), triggered=self.show_prompt_dialog
+            FIF.DOCUMENT, self.tr("文稿提示"), triggered=self.show_prompt_dialog
         )
         self.command_bar.addAction(self.prompt_button)
+        self.summary_button = Action(
+            FIF.ROBOT, self.tr("智能摘要"), triggered=self.show_summary_dialog
+        )
+        self.command_bar.addAction(self.summary_button)
 
         # 添加设置按钮
         self.command_bar.addAction(
@@ -426,6 +431,79 @@ class SubtitleInterface(QWidget):
             self.prompt_button.setIcon(green_icon)
         else:
             self.prompt_button.setIcon(FIF.DOCUMENT)
+
+    def show_summary_dialog(self) -> None:
+        """Run the LLM subtitle summarizer asynchronously and show the result dialog."""
+        text = self._collect_current_subtitle_text()
+        if not text.strip():
+            InfoBar.warning(
+                self.tr("警告"),
+                self.tr("请先加载字幕文件"),
+                duration=INFOBAR_DURATION_WARNING,
+                parent=self,
+            )
+            return
+        if getattr(self, "_summary_thread", None) is not None and self._summary_thread.isRunning():
+            InfoBar.info(
+                self.tr("正在分析字幕"),
+                self.tr("智能摘要正在生成，请稍候…"),
+                duration=INFOBAR_DURATION_INFO,
+                parent=self,
+            )
+            return
+        self.status_label.setText(self.tr("正在生成智能摘要…"))
+        self._summary_thread = SummaryThread(text, self)
+        self._summary_thread.finished.connect(self._on_summary_finished)
+        self._summary_thread.error.connect(self._on_summary_error)
+        self._summary_thread.start()
+
+    def _collect_current_subtitle_text(self) -> str:
+        """Plain text of the currently loaded/edited subtitle table (or file)."""
+        model = getattr(self, "model", None)
+        data = getattr(model, "_data", None)
+        if data:
+            parts = []
+            for key in sorted(data.keys(), key=lambda k: int(k) if str(k).isdigit() else str(k)):
+                seg = data[key]
+                text = seg.get("original_subtitle") or seg.get("translated_subtitle") or ""
+                if text:
+                    parts.append(str(text))
+            return "\n".join(parts)
+        if self.subtitle_path:
+            try:
+                return str(ASRData.from_subtitle_file(self.subtitle_path))
+            except Exception:
+                return ""
+        return ""
+
+    def _on_summary_finished(self, result: dict) -> None:
+        self.status_label.setText(self.tr("智能摘要已生成"))
+        dialog = SummaryDialog(result, self)
+        if dialog.exec_():
+            from videocaptioner.core.analysis.summarizer import format_summary_for_prompt
+
+            addition = format_summary_for_prompt(result)
+            if addition:
+                current = cfg.custom_prompt_text.value or ""
+                merged = (current.rstrip() + "\n\n" + addition).strip() if current.strip() else addition
+                cfg.set(cfg.custom_prompt_text, merged)
+                self.custom_prompt_text = merged
+                self._update_prompt_button_style()
+                InfoBar.success(
+                    self.tr("已写入文稿提示"),
+                    self.tr("摘要与术语已追加到文稿提示，可用于优化/翻译"),
+                    duration=INFOBAR_DURATION_SUCCESS,
+                    parent=self,
+                )
+
+    def _on_summary_error(self, message: str) -> None:
+        self.status_label.setText(self.tr("智能摘要失败"))
+        InfoBar.error(
+            self.tr("智能摘要失败"),
+            self.tr(message),
+            duration=INFOBAR_DURATION_ERROR,
+            parent=self,
+        )
 
     def set_task(self, task: SubtitleTask) -> None:
         """设置任务并更新UI"""
@@ -1027,6 +1105,31 @@ class PromptDialog(MessageBoxBase):
         # 在点击确定按钮时保存提示文本到配置
         prompt_text = self.text_edit.toPlainText()
         cfg.set(cfg.custom_prompt_text, prompt_text)
+
+
+class SummaryDialog(MessageBoxBase):
+    """Show the LLM subtitle summary/terms. OK = append to 文稿提示 (custom prompt)."""
+
+    def __init__(self, result: dict, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.result = result
+        self.setup_ui()
+        self.setWindowTitle(self.tr("智能摘要"))
+
+    def setup_ui(self) -> None:
+        from videocaptioner.core.analysis.summarizer import format_summary_for_prompt
+
+        self.titleLabel = BodyLabel(self.tr("视频内容摘要与术语"), self)
+        self.text_edit = TextEdit(self)
+        self.text_edit.setReadOnly(True)
+        self.text_edit.setText(format_summary_for_prompt(self.result) or self.tr("（模型未返回有效摘要）"))
+        self.text_edit.setMinimumWidth(460)
+        self.text_edit.setMinimumHeight(320)
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addWidget(self.text_edit)
+        self.viewLayout.setSpacing(10)
+        self.yesButton.setText(self.tr("写入文稿提示"))
+        self.cancelButton.setText(self.tr("关闭"))
 
 
 if __name__ == "__main__":

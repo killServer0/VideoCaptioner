@@ -111,6 +111,14 @@ class LLMServiceEnum(Enum):
     LM_STUDIO = "LM Studio"
     GEMINI = "Gemini"
     CHATGLM = "ChatGLM"
+    PUBLIC = "软件公益模型"
+
+
+class SplitTypeEnum(Enum):
+    """字幕分段类型（与 v1.3.3 一致）"""
+
+    SEMANTIC = "语义分段"
+    SENTENCE = "句子分段"
 
 
 class TranscribeModelEnum(Enum):
@@ -645,6 +653,12 @@ class SubtitleConfig:
     target_language: Optional["TargetLanguage"] = None
     subtitle_style: Optional[str] = None
     custom_prompt_text: Optional[str] = None
+    # 字幕分割类型（"semantic" / "sentence"）
+    split_type: str = "sentence"
+    # 是否去除字幕末尾标点（v1.3.3 可由用户关闭；CLI 默认开启）
+    need_remove_punctuation: bool = False
+    # 是否使用「软件公益模型」服务（用于额度/并发限制判定）
+    is_public_service: bool = False
 
     def _mask_key(self, key: Optional[str]) -> str:
         """Mask sensitive key for display"""

@@ -94,6 +94,7 @@ class SubtitleSplitter:
         model,
         max_word_count_cjk: int = MAX_WORD_COUNT_CJK,
         max_word_count_english: int = MAX_WORD_COUNT_ENGLISH,
+        split_type: str = "sentence",
     ):
         """初始化分割器
 
@@ -102,11 +103,15 @@ class SubtitleSplitter:
             model: LLM模型名称
             max_word_count_cjk: CJK最大字数
             max_word_count_english: 英文最大单词数
+            split_type: 分段类型（"sentence" 句子分段 / "semantic" 语义分段）
         """
         self.thread_num = thread_num
         self.model = model
         self.max_word_count_cjk = max_word_count_cjk
         self.max_word_count_english = max_word_count_english
+        if split_type not in ("sentence", "semantic"):
+            raise ValueError(f"Invalid split_type: {split_type!r} (expected 'sentence' or 'semantic')")
+        self.split_type = split_type
         self.is_running = True
         self._init_thread_pool()
 
@@ -293,6 +298,7 @@ class SubtitleSplitter:
             model=self.model,
             max_word_count_cjk=self.max_word_count_cjk,
             max_word_count_english=self.max_word_count_english,
+            split_type=self.split_type,
         )
 
         return self._merge_segments_based_on_sentences(segments, sentences)

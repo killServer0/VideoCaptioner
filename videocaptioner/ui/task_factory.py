@@ -7,6 +7,7 @@ from videocaptioner.core.entities import (
     LANGUAGES,
     FullProcessTask,
     LLMServiceEnum,
+    SplitTypeEnum,
     SubtitleConfig,
     SubtitleTask,
     SynthesisConfig,
@@ -20,6 +21,59 @@ from videocaptioner.ui.common.config import cfg
 
 class TaskFactory:
     """任务工厂类，用于创建各种类型的任务"""
+
+    @staticmethod
+    def resolve_llm_settings() -> dict:
+        """Resolve the effective LLM endpoint/key/model and concurrency.
+
+        Restores the v1.3.3 "软件公益模型" provider: its base URL, API key and
+        model come from editable ``public_*`` config items.  When the selected
+        service is PUBLIC *and* still points at the configured public endpoint,
+        the user's thread/batch values are clamped to the PUBLIC caps.
+        """
+        from videocaptioner.core.llm.public_service import (
+            effective_public_limits,
+            is_default_public_endpoint,
+        )
+
+        current_service = cfg.llm_service.value
+        service_table = {
+            LLMServiceEnum.OPENAI: (cfg.openai_api_base, cfg.openai_api_key, cfg.openai_model),
+            LLMServiceEnum.SILICON_CLOUD: (cfg.silicon_cloud_api_base, cfg.silicon_cloud_api_key, cfg.silicon_cloud_model),
+            LLMServiceEnum.DEEPSEEK: (cfg.deepseek_api_base, cfg.deepseek_api_key, cfg.deepseek_model),
+            LLMServiceEnum.OLLAMA: (cfg.ollama_api_base, cfg.ollama_api_key, cfg.ollama_model),
+            LLMServiceEnum.LM_STUDIO: (cfg.lm_studio_api_base, cfg.lm_studio_api_key, cfg.lm_studio_model),
+            LLMServiceEnum.GEMINI: (cfg.gemini_api_base, cfg.gemini_api_key, cfg.gemini_model),
+            LLMServiceEnum.CHATGLM: (cfg.chatglm_api_base, cfg.chatglm_api_key, cfg.chatglm_model),
+            LLMServiceEnum.PUBLIC: (cfg.public_api_base, cfg.public_api_key, cfg.public_model),
+        }
+        pair = service_table.get(current_service)
+        if pair is None:
+            base_url = api_key = llm_model = ""
+            is_public = False
+        else:
+            base_url, api_key, llm_model = (item.value for item in pair)
+            is_public = current_service == LLMServiceEnum.PUBLIC and is_default_public_endpoint(
+                str(base_url)
+            )
+
+        thread_num = int(cfg.thread_num.value)
+        batch_size = int(cfg.batch_size.value)
+        if is_public:
+            thread_num, batch_size = effective_public_limits(
+                thread_num,
+                batch_size,
+                int(cfg.public_thread_num.value),
+                int(cfg.public_batch_size.value),
+            )
+        return {
+            "base_url": base_url,
+            "api_key": api_key,
+            "llm_model": llm_model,
+            "is_public_effective": is_public,
+            "thread_num": thread_num,
+            "batch_size": batch_size,
+        }
 
     @staticmethod
     def get_ass_style(style_name: str) -> str:
@@ -131,40 +185,11 @@ class TaskFactory:
                 Path(file_path).parent / f"【字幕】{output_name}{suffix}.srt"
             )
 
-        # 根据当前选择的LLM服务获取对应的配置
-        current_service = cfg.llm_service.value
-        if current_service == LLMServiceEnum.OPENAI:
-            base_url = cfg.openai_api_base.value
-            api_key = cfg.openai_api_key.value
-            llm_model = cfg.openai_model.value
-        elif current_service == LLMServiceEnum.SILICON_CLOUD:
-            base_url = cfg.silicon_cloud_api_base.value
-            api_key = cfg.silicon_cloud_api_key.value
-            llm_model = cfg.silicon_cloud_model.value
-        elif current_service == LLMServiceEnum.DEEPSEEK:
-            base_url = cfg.deepseek_api_base.value
-            api_key = cfg.deepseek_api_key.value
-            llm_model = cfg.deepseek_model.value
-        elif current_service == LLMServiceEnum.OLLAMA:
-            base_url = cfg.ollama_api_base.value
-            api_key = cfg.ollama_api_key.value
-            llm_model = cfg.ollama_model.value
-        elif current_service == LLMServiceEnum.LM_STUDIO:
-            base_url = cfg.lm_studio_api_base.value
-            api_key = cfg.lm_studio_api_key.value
-            llm_model = cfg.lm_studio_model.value
-        elif current_service == LLMServiceEnum.GEMINI:
-            base_url = cfg.gemini_api_base.value
-            api_key = cfg.gemini_api_key.value
-            llm_model = cfg.gemini_model.value
-        elif current_service == LLMServiceEnum.CHATGLM:
-            base_url = cfg.chatglm_api_base.value
-            api_key = cfg.chatglm_api_key.value
-            llm_model = cfg.chatglm_model.value
-        else:
-            base_url = ""
-            api_key = ""
-            llm_model = ""
+        # 根据当前选择的LLM服务获取对应的配置（含公开公益模型与并发上限）
+        llm = TaskFactory.resolve_llm_settings()
+        base_url = llm["base_url"]
+        api_key = llm["api_key"]
+        llm_model = llm["llm_model"]
 
         config = SubtitleConfig(
             # 翻译配置
@@ -178,8 +203,15 @@ class TaskFactory:
             need_reflect=cfg.need_reflect_translate.value,
             need_translate=cfg.need_translate.value,
             need_optimize=cfg.need_optimize.value,
-            thread_num=cfg.thread_num.value,
-            batch_size=cfg.batch_size.value,
+            thread_num=llm["thread_num"],
+            batch_size=llm["batch_size"],
+            is_public_service=llm["is_public_effective"],
+            split_type=(
+                "semantic"
+                if cfg.split_type.value == SplitTypeEnum.SEMANTIC
+                else "sentence"
+            ),
+            need_remove_punctuation=cfg.needs_remove_punctuation.value,
             # 字幕布局、样式
             subtitle_layout=cfg.subtitle_layout.value,  # Now returns SubtitleLayoutEnum
             subtitle_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value),

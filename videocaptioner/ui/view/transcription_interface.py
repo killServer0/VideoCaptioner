@@ -49,6 +49,7 @@ from videocaptioner.core.entities import (
 from videocaptioner.core.utils.platform_utils import get_available_transcribe_models, open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.components.LanguageSettingDialog import LanguageSettingDialog
 from videocaptioner.ui.components.transcription_setting_card import TranscriptionSettingCard
 from videocaptioner.ui.components.TranscriptionSettingDialog import TranscriptionSettingDialog
 from videocaptioner.ui.task_factory import TaskFactory
@@ -258,6 +259,20 @@ class VideoInfoCard(CardWidget):
 
     def on_start_button_clicked(self):
         """开始转录按钮点击事件"""
+        # Restored v1.3.3 behaviour: ask for source language for Whisper-family
+        # models before starting (unless disabled in the dialog / settings).
+        current_model = cfg.transcribe_model.value
+        if cfg.ask_language_dialog.value and current_model in (
+            TranscribeModelEnum.WHISPER_CPP,
+            TranscribeModelEnum.WHISPER_API,
+            TranscribeModelEnum.FASTER_WHISPER,
+        ):
+            dialog = LanguageSettingDialog(current_model, self.window())
+            if not dialog.exec_():
+                return
+            # The dialog may have changed the language; rebuild the task.
+            if self.task is not None:
+                self.task = None
         self.progress_ring.setValue(0)
         self.progress_ring.show()
         self.start_button.setDisabled(True)

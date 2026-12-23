@@ -66,7 +66,7 @@ def open_file(path):
         if hasattr(os, "startfile"):
             getattr(os, "startfile")(path)
         else:
-            subprocess.Popen(["cmd", "/c", "start", "", path])
+            subprocess.Popen(["explorer", path])
     elif system == "Darwin":  # macOS
         subprocess.Popen(["open", path])
     elif system == "Linux":

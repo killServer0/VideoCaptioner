@@ -156,6 +156,38 @@ def run(args: Namespace, config: dict) -> int:
     if llm_api_base:
         os.environ["OPENAI_BASE_URL"] = llm_api_base
 
+    # Restored options: split type, trailing punctuation removal, and the
+    # PUBLIC provider's task quota / concurrency caps (CLI: llm.service=public).
+    split_type = get(config, "subtitle.split_type", "sentence")
+    remove_punctuation = bool(get(config, "subtitle.remove_punctuation", True))
+    public_effective = bool(get(config, "llm._public_effective", False))
+
+    def _apply_public_limits() -> None:
+        """Clamp concurrency/batch to the configured PUBLIC caps (idempotent)."""
+        nonlocal thread_num, batch_size, public_limit
+        from videocaptioner.core.llm.public_service import effective_public_limits
+
+        public_limit = int(get(config, "llm.public_daily_limit", 30))
+        thread_num, batch_size = effective_public_limits(
+            thread_num,
+            batch_size,
+            int(get(config, "llm.public_thread_num", 5)),
+            int(get(config, "llm.public_batch_size", 10)),
+        )
+
+    # Splitting only runs for word-level input, so count it only when it will really
+    # call the LLM (avoids charging quota for a no-op split on sentence-level SRTs).
+    is_public_llm = public_effective and (
+        need_optimize or (need_translate and translator_service == "llm")
+    )
+    public_limit = int(get(config, "llm.public_daily_limit", 30))
+    if is_public_llm:
+        _apply_public_limits()
+        if verbose:
+            output.info(
+                f"PUBLIC service: daily limit {public_limit or 'unlimited'}, threads {thread_num}, batch {batch_size}"
+            )
+
     # Load custom prompt (only if LLM features are needed)
     custom_prompt = getattr(args, "prompt", None) or ""
     prompt_file = getattr(args, "prompt_file", None)
@@ -193,6 +225,27 @@ def run(args: Namespace, config: dict) -> int:
             progress.update(pct)
 
     try:
+        if not is_public_llm and public_effective and need_split and asr_data.is_word_timestamp():
+            # Sentence-level input with --llm-service public: split may still need the
+            # LLM only when the input is word-level; decide after loading it.
+            is_public_llm = True
+            _apply_public_limits()
+        if is_public_llm:
+            # One CLI task consumes one unit; fails early when the quota is used up.
+            from videocaptioner.core.llm.public_service import (
+                PublicQuotaExceeded,
+                default_usage_store,
+            )
+
+            try:
+                default_usage_store().consume(public_limit)
+            except PublicQuotaExceeded as exc:
+                if progress:
+                    progress.fail(str(exc))
+                else:
+                    output.error(str(exc))
+                return EXIT.USAGE_ERROR
+
         # 1. Split (if word-level timestamps available)
         if need_split and asr_data.is_word_timestamp():
             if progress:
@@ -203,6 +256,7 @@ def run(args: Namespace, config: dict) -> int:
                 model=llm_model,
                 max_word_count_cjk=max_cjk,
                 max_word_count_english=max_english,
+                split_type=split_type,
             )
             asr_data = splitter.split_subtitle(asr_data)
 
@@ -219,7 +273,8 @@ def run(args: Namespace, config: dict) -> int:
                 update_callback=callback,
             )
             asr_data = optimizer.optimize_subtitle(asr_data)
-            asr_data.remove_punctuation()
+            if remove_punctuation:
+                asr_data.remove_punctuation()
 
         # 3. Translate
         if need_translate:
@@ -247,7 +302,8 @@ def run(args: Namespace, config: dict) -> int:
                 update_callback=callback,
             )
             asr_data = translator.translate_subtitle(asr_data)
-            asr_data.remove_punctuation()
+            if remove_punctuation:
+                asr_data.remove_punctuation()
 
         # 4. Save
         from videocaptioner.cli.validators import resolve_layout

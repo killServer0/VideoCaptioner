@@ -8,6 +8,16 @@ import sys
 def main():
     import traceback
 
+    # The GUI must never show a console window: hide any console the current
+    # interpreter may have (python.exe) and make every child process console-less.
+    from videocaptioner.core.utils.console import (
+        hide_own_console_window,
+        install_hidden_subprocess_defaults,
+    )
+
+    hide_own_console_window()
+    install_hidden_subprocess_defaults()
+
     from PyQt5.QtCore import Qt, QTranslator
     from PyQt5.QtWidgets import QApplication
 
@@ -24,12 +34,15 @@ def main():
     from videocaptioner.ui.common.config import cfg
     from videocaptioner.ui.view.main_window import MainWindow
 
-    # Qt platform plugin path
-    lib_folder = "Lib" if platform.system() == "Windows" else "lib"
-    plugin_path = os.path.join(
-        sys.prefix, lib_folder, "site-packages", "PyQt5", "Qt5", "plugins"
-    )
-    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plugin_path
+    # Qt platform plugin path (only needed when running from a normal Python
+    # install; frozen builds ship their own Qt plugins via PyInstaller hooks).
+    if not getattr(sys, "frozen", False):
+        lib_folder = "Lib" if platform.system() == "Windows" else "lib"
+        plugin_path = os.path.join(
+            sys.prefix, lib_folder, "site-packages", "PyQt5", "Qt5", "plugins"
+        )
+        if os.path.isdir(plugin_path):
+            os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plugin_path
 
     # Logger + global exception hook
     logger = setup_logger("VideoCaptioner")
@@ -69,6 +82,15 @@ def main():
 
     w = MainWindow()
     w.show()
+
+    # Smoke-test hook: when VIDEOCAPTIONER_SMOKE_EXIT_MS is set, quit cleanly
+    # after showing the window for a moment (used by packaged GUI checks).
+    smoke_exit_ms = os.environ.get("VIDEOCAPTIONER_SMOKE_EXIT_MS", "").strip()
+    if smoke_exit_ms and smoke_exit_ms.isdigit():
+        from PyQt5.QtCore import QTimer
+
+        QTimer.singleShot(int(smoke_exit_ms), app.quit)
+
     sys.exit(app.exec_())
 
 

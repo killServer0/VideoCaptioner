@@ -34,9 +34,11 @@ from videocaptioner.core.constant import (
 from videocaptioner.core.entities import (
     SupportedAudioFormats,
     SupportedVideoFormats,
+    TranscribeModelEnum,
 )
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.components.DonateDialog import DonateDialog
+from videocaptioner.ui.components.LanguageSettingDialog import LanguageSettingDialog
 from videocaptioner.ui.thread.video_download_thread import VideoDownloadThread
 from videocaptioner.ui.view.log_window import LogWindow
 
@@ -297,7 +299,21 @@ class TaskCreationInterface(QWidget):
             return False
 
     def _process_file(self, file_path):
+        # v1.3.3 behaviour restored: Whisper-family models ask for the source
+        # language before starting, unless the user chose "don't ask again".
+        if self._should_ask_language():
+            dialog = LanguageSettingDialog(cfg.transcribe_model.value, self.window())
+            if not dialog.exec_():
+                return
         self.finished.emit(file_path)
+
+    @staticmethod
+    def _should_ask_language() -> bool:
+        return bool(cfg.ask_language_dialog.value) and cfg.transcribe_model.value in (
+            TranscribeModelEnum.WHISPER_CPP,
+            TranscribeModelEnum.WHISPER_API,
+            TranscribeModelEnum.FASTER_WHISPER,
+        )
 
     def _process_url(self, url):
         # 检测 cookies.txt 文件

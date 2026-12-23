@@ -40,6 +40,13 @@ ENV_MAP: Dict[str, str] = {
     "VIDEOCAPTIONER_LLM_API_KEY": "llm.api_key",
     "VIDEOCAPTIONER_LLM_API_BASE": "llm.api_base",
     "VIDEOCAPTIONER_LLM_MODEL": "llm.model",
+    "VIDEOCAPTIONER_LLM_SERVICE": "llm.service",
+    "VIDEOCAPTIONER_PUBLIC_API_BASE": "llm.public_api_base",
+    "VIDEOCAPTIONER_PUBLIC_API_KEY": "llm.public_api_key",
+    "VIDEOCAPTIONER_PUBLIC_MODEL": "llm.public_model",
+    "VIDEOCAPTIONER_PUBLIC_DAILY_LIMIT": "llm.public_daily_limit",
+    "VIDEOCAPTIONER_PUBLIC_THREAD_NUM": "llm.public_thread_num",
+    "VIDEOCAPTIONER_PUBLIC_BATCH_SIZE": "llm.public_batch_size",
     "VIDEOCAPTIONER_WHISPER_API_KEY": "whisper_api.api_key",
     "VIDEOCAPTIONER_WHISPER_API_BASE": "whisper_api.api_base",
     "VIDEOCAPTIONER_DEEPLX_ENDPOINT": "translate.deeplx_endpoint",
@@ -66,6 +73,14 @@ DEFAULTS: Dict[str, Any] = {
         "api_key": "",
         "api_base": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
+        # "public" selects the restored 软件公益模型 provider (public_* values below).
+        "service": "",
+        "public_api_base": "https://ddg.bkfeng.top/v1",
+        "public_api_key": "please-do-not-use-for-personal-purposes",
+        "public_model": "gpt-4o-mini",
+        "public_daily_limit": 30,
+        "public_thread_num": 5,
+        "public_batch_size": 10,
     },
     "whisper_api": {
         "api_key": "",
@@ -97,6 +112,8 @@ DEFAULTS: Dict[str, Any] = {
         "max_word_count_english": 12,
         "thread_num": 4,
         "batch_size": 20,
+        "split_type": "sentence",
+        "remove_punctuation": True,
     },
     "translate": {
         "service": "bing",
@@ -222,6 +239,10 @@ def build_config(
     # Layer 3: CLI argument overrides
     if cli_overrides:
         config = _deep_merge(config, cli_overrides)
+    # Resolve the restored 软件公益模型 provider (public_* -> api_base/key/model)
+    from videocaptioner.core.llm.public_service import apply_public_service
+
+    apply_public_service(config)
     return config
 
 

@@ -6,6 +6,7 @@ import threading
 from typing import Callable, Optional, Tuple
 
 from ..utils.logger import setup_logger
+from .console import hidden_subprocess_kwargs
 
 logger = setup_logger("subprocess_helper")
 
@@ -130,6 +131,9 @@ def run_process_with_stream_reader(
         "bufsize": 1,  # 行缓冲
     }
     default_kwargs.update(popen_kwargs)
+    # Never flash a console window for child tools (ffmpeg, whisper, ...).
+    for key, value in hidden_subprocess_kwargs().items():
+        default_kwargs.setdefault(key, value)
 
     # 启动进程
     process = subprocess.Popen(cmd, **default_kwargs)
