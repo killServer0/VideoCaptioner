@@ -163,3 +163,21 @@
       4) `platform_utils.open_folder/reveal_in_explorer/open_file` 等“打开资源管理器/默认程序”是给用户看的 Shell 窗口，不是控制台；但里面的 `cmd /c start` 兜底要移除或改为 ShellExecute，避免 cmd 控制台闪现；`explorer.exe` 是 GUI 子系统，不会出控制台。
       5) 安装器安装后的快捷方式只指向 GUI（无控制台）；CLI 的 `videocaptioner.exe`（console=True）不受此约束，但只有用户显式运行才出现窗口。
       6) 验收：以 `pythonw.exe main.py`/打包后的无控制台 GUI 启动，在运行过程中枚举系统顶层窗口与进程，断言没有新增任意 `cmd.exe`/`conhost.exe`/console 窗口；至少覆盖：启动、探测 GPU、ffmpeg/ffprobe 探测与提取、一次内部 ffmpeg 调用、pydub 读取音频、yt-dlp 探测、`subprocess_helper` 路径。用 `GetWindowThreadProcessId`/Win32 可见窗口枚举或等价手段留证据。
+
+---
+
+## 实施结果（2026-12-24，分支 `feat/single-exe-public-llm`，fork PR #2）
+
+实现与本决策日志的差异与新增事实：
+
+1. **CLI 可执行文件名改为 `videocaptioner-cli.exe`**：Windows 文件名大小写不敏感，同目录同时放 `VideoCaptioner.exe`（GUI）与 `videocaptioner.exe`（CLI）会互相覆盖；PyInstaller 先构建 GUI 再构建 CLI 时，CLI 会覆盖 GUI 引导器（实测两个文件的 PE 子系统都变成 3）。因此 CLI 命名为 `videocaptioner-cli.exe`，安装器与文档同步；桌面快捷方式只指向 GUI。
+2. **Inno Setup 压缩级别由 `lzma2/ultra64` 降为 `lzma2/max`**：6.7.3 在压缩两个约 195 MB 的静态 ffmpeg/ffprobe 时以 “Out of memory” 失败（本机 64 GB 内存、47 GB 空闲，非真实 OOM）；`lzma2/max + SolidCompression` 稳定产出约 201 MB 的 Setup.exe，安装/卸载复验通过。
+3. **PyInstaller spec 用两个独立 Analysis + 各自 PYZ/EXE，共用一次 COLLECT**：单个 Analysis 同时放两个入口脚本时，`EXE` 过滤脚本会把入口丢掉（实测 PKG 内只有 bootstrap，运行无输出），必须每个 EXE 一个 Analysis。
+4. **ffmpeg 官方 release zip 已验证**：`ffmpeg-windows-x64.zip` sha256 `0802571ee811215dc26c635ba54eb4080e59c9446fd9b5cf9ca35ad3f0f953ee`，已写入 `scripts/build_desktop.py` 做校验；static-ffmpeg / 系统 PATH / 缓存为后续回退源。
+5. **无控制台窗口验收证据**：Win32 顶层窗口 + Toolhelp32 进程树监视器（`_work/win_monitor.py`，仅本地验证脚本，不入库）：
+   - 负对照（`pythonw.exe` 普通 spawn）：`ConsoleWindowClass`（cmd.exe / ffmpeg.exe）与 conhost 子进程被检测到；
+   - 正对照（安装 `install_hidden_subprocess_defaults()` 或 `run_hidden/popen_hidden`）：无任何可见 console 窗口；
+   - 安装后的 `VideoCaptioner.exe` 运行 14 s（含版本检查网络请求）：无新增 console 窗口、无 cmd/conhost 子进程，窗口仅 `Qt5152QWindowIcon 卡卡字幕助手 -- VideoCaptioner`，退出码 0。
+6. **PUBLIC 配额路径补齐**（Codex review 后）：GUI 主任务在调用 `check_llm_connection` 前先本地预检额度；选中行重译 `RetranslateThread` 也扣 1 次并按上限拒绝；CLI 只在真正执行 LLM（优化 / LLM 翻译 / 词级输入确实要分段）时扣额度，句级 SRT 的无效分割不再扣。回归测试：`tests/test_public_quota_paths.py`。
+7. **版本检查 fork 化**：忽略上游 `update_required`，下载链接固定指向 fork releases；`VERSION` 保留 `-r1` 后缀（不再被 `.dev` 截断逻辑影响）。
+8. **已知限制**：真实公益端点 `ddg.bkfeng.top` 在本构建机 TLS 握手失败，未验证存活；仅以 mock/单元测试覆盖调用路径。安装器/可执行文件未签名，首次运行可能触发 SmartScreen。

@@ -118,6 +118,9 @@ jobs:
 
   macos-bundle:
     name: macOS Intel bundle (zip only)
+    # Intel macOS runners are scarce; keep this job off PR/push runs so it can
+    # never leave a Windows PR pending forever. Trigger it via workflow_dispatch.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
