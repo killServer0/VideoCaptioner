@@ -324,8 +324,10 @@ class TestBrandingAndLinks:
         # GitHub 对话框：取消按钮恢复为「打赏作者」并打开 DonateDialog（单张图片）
         assert "from videocaptioner.ui.components.DonateDialog import DonateDialog" in text
         assert 'w.cancelButton.setText(self.tr("打赏作者"))' in text
+        # r8: MainWindow routes both entry points through donateDialog() -> DonateDialog(self)
         assert "donate_dialog = DonateDialog(self)" in text
         assert "donate_dialog.exec_()" in text
+        assert "def donateDialog(self):" in text and "self.donateDialog()" in text
         assert "FORK_REPO_URL" in text and "UPSTREAM_REPO_URL" in text
         assert "GITHUB_REPO_URL" in text
 

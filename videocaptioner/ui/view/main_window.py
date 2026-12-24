@@ -91,6 +91,11 @@ class MainWindow(FluentWindow):
 
     # ---------------- r7：系统托盘 / 崩溃续跑 ----------------
 
+    def donateDialog(self):
+        """r8：创建打赏弹窗（窗口内可拖动浮层，默认在软件窗口正中）。"""
+        donate_dialog = DonateDialog(self)
+        donate_dialog.exec_()
+
     def _initTray(self):
         """创建系统托盘：关闭窗口只隐藏到托盘，托盘菜单「退出」才真正结束程序。"""
         try:
@@ -264,8 +269,7 @@ class MainWindow(FluentWindow):
             QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL))
         else:
             # 点击「打赏作者」时打开打赏对话框（单张打赏图片）
-            donate_dialog = DonateDialog(self)
-            donate_dialog.exec_()
+            self.donateDialog()
 
     def onNewVersion(self, version, update_required, update_info, download_url):
         """新版本提示"""

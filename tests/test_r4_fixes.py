@@ -98,7 +98,8 @@ class TestDonateRestored:
         text = (ROOT / "videocaptioner" / "ui" / "view" / "task_creation_interface.py").read_text(encoding="utf-8")
         assert 'self.donate_button = HyperlinkButton(url="", text=self.tr("打赏"), parent=self)' in text
         assert "self.donate_button.clicked.connect(self.show_donate_dialog)" in text
-        assert "donate_dialog = DonateDialog(self)" in text
+        # r8: dialog is parented to the software window (not the page) so the overlay covers the whole window
+        assert "donate_dialog = DonateDialog(self.window())" in text
 
 
 # ---------------------------------------------------------------------------

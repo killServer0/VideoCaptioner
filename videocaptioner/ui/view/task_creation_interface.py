@@ -406,8 +406,12 @@ class TaskCreationInterface(QWidget):
             self.log_window.activateWindow()
 
     def show_donate_dialog(self):
-        """显示打赏窗口（单张打赏图片）。"""
-        donate_dialog = DonateDialog(self)
+        """显示打赏窗口（单张打赏图片）。
+
+        传给 DonateDialog 的是主窗口（软件窗口）：浮层铺满整个软件窗口、卡片默认居中，
+        而不是以本页面为父控件导致位置偏移。
+        """
+        donate_dialog = DonateDialog(self.window())
         donate_dialog.exec_()
 
 
