@@ -206,6 +206,42 @@ class TestRunWatchdogExitZeroSemantics:
         assert wd.run_watchdog(1, "exe", poll_seconds=0.01, max_seconds=5) == 0
         assert spawned == []
 
+    def test_own_pid_file_is_cleared_before_relaunch(self, monkeypatch):
+        """r9：重启前清掉 watchdog.pid 里自己的 pid，新 GUI 才能拉起新的看门狗。"""
+        import psutil
+
+        from videocaptioner.core.utils import job_journal as jj
+
+        wd = self.wd
+        jj.begin_job("job-p", jj.KIND_SINGLE, jj.STAGE_TRANSCRIBE, {"file_path": "a"})
+        pid_file = wd.watchdog_pid_path()
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        FakeProc = self._fake_proc_factory(1)
+        monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+        monkeypatch.setattr(psutil, "Process", lambda pid: FakeProc())
+        monkeypatch.setattr(psutil, "process_iter", lambda *a, **k: [])
+        seen = {}
+        monkeypatch.setattr(
+            wd.subprocess,
+            "Popen",
+            lambda argv, **k: (seen.update(pid_file_exists_at_relaunch=pid_file.exists()), type("C", (), {"pid": 4242})())[1],
+        )
+        assert wd.run_watchdog(1, "exe", poll_seconds=0.01, max_seconds=5) == 0
+        assert seen["pid_file_exists_at_relaunch"] is False
+        assert not pid_file.exists()
+
+    def test_unrelated_pid_file_is_not_cleared(self, monkeypatch):
+        from videocaptioner.core.utils import job_journal as jj
+
+        wd = self.wd
+        jj.begin_job("job-q", jj.KIND_SINGLE, jj.STAGE_TRANSCRIBE, {"file_path": "a"})
+        pid_file = wd.watchdog_pid_path()
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text("424242", encoding="utf-8")
+        wd._clear_own_pid_file()
+        assert pid_file.read_text(encoding="utf-8") == "424242"
+
 
 class TestRunWatchdogKillsOrphansBeforeRelaunch:
     @pytest.fixture(autouse=True)

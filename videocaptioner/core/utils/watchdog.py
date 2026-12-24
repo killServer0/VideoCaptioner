@@ -386,6 +386,9 @@ def run_watchdog(
             job_journal.register_restart_attempt()
         except Exception:  # noqa: BLE001
             logger.exception("记录重启尝试失败")
+        # r9：本看门狗即将退出，先把 watchdog.pid 里自己的记录清掉——否则新 GUI 启动时
+        # is_watchdog_running() 可能读到这个即将退出的旧 pid，误以为看门狗还在而不拉起新的。
+        _clear_own_pid_file()
         job = pending[0]
         try:
             cmd = relaunch_command(app_exe, job.id)
@@ -408,3 +411,17 @@ def run_watchdog(
         except Exception:  # noqa: BLE001
             logger.exception("自动重启失败")
             return 1
+
+
+def _clear_own_pid_file() -> None:
+    """r9：重启完成、本看门狗即将退出时，如果 watchdog.pid 里仍写着自己，就把文件清掉。
+
+    否则新 GUI 启动时调用 ``is_watchdog_running()`` 可能读到一个刚退出（Windows 上短暂仍存在于进程表）
+    的旧看门狗 pid，误以为看门狗还在而不再拉起新的——旧看门狗随后退出，新 GUI 就再也没有守护了。
+    """
+    try:
+        path = watchdog_pid_path()
+        if path.exists() and path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        logger.debug("清理看门狗 pid 文件失败", exc_info=True)
