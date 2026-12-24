@@ -197,3 +197,12 @@ class TestBatchConcurrencyAndPromo:
         assert "self.llmGroup.addSettingCard(self.batchConcurrencyCard)" in text
         # 推广链接卡在任何提供商下都不再显示
         assert "self.openaiOfficialApiCard.setVisible(True)" not in text
+
+
+class TestCliFasterWhisperChoice:
+    def test_cli_accepts_faster_whisper_asr(self):
+        text = (ROOT / "videocaptioner" / "cli" / "main.py").read_text(encoding="utf-8")
+        assert '"faster-whisper"]' in text and text.count('"faster-whisper"]') >= 3
+        cmd = (ROOT / "videocaptioner" / "cli" / "commands" / "transcribe.py").read_text(encoding="utf-8")
+        assert 'faster_whisper_model_dir=_default_fw_model_dir()' in cmd
+        assert 'faster_whisper_program=get(config, "transcribe.faster_whisper.program", "")' in cmd
