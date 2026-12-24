@@ -1,14 +1,93 @@
-"""Regression test: settings page cards must be added via SettingCardGroup.addSettingCard
-(ExpandLayout), never via group.layout().addWidget, otherwise cards overlap."""
+"""Regression tests for the settings page layout.
+
+qfluentwidgets' ``SettingCardGroup`` lays its cards out with ``ExpandLayout``
+(``cardLayout``), which only positions widgets added through ``addSettingCard()``.
+A card pushed with ``self.<group>.layout().addWidget(...)`` bypasses that layout
+and is drawn on top of its neighbour (this regressed 转录配置 and the PUBLIC LLM
+group before).  Two guards:
+* static: the settings page must never call ``group.layout().addWidget``;
+* runtime: render the real SettingInterface offscreen and assert the cards in
+  each group stack vertically without overlap.  The runtime probe runs in a
+  fresh subprocess so it is independent of whatever QApplication other test
+  modules created earlier in the same pytest process.
+"""
 from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
+
+_PROBE = textwrap.dedent(
+    r"""
+    import os, sys, tempfile, pathlib
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    root = sys.argv[1]
+    sys.path.insert(0, root)
+    iso = pathlib.Path(tempfile.mkdtemp(prefix="vc_layprobe_"))
+    import videocaptioner.config as C
+    C.APPDATA_PATH = iso
+    C.SETTINGS_PATH = iso / "settings.json"  # never touch the developer's real settings.json
+    from videocaptioner.core.utils.cache import disable_cache
+    disable_cache()
+    from PyQt5.QtWidgets import QApplication, QWidget
+    from PyQt5.QtTest import QTest
+    app = QApplication([])
+    from videocaptioner.ui.view.setting_interface import SettingInterface
+    from videocaptioner.core.entities import LLMServiceEnum
+    host = QWidget()
+    si = SettingInterface(host)
+    si.resize(1000, 900)
+    si.show()
+    QTest.qWait(300)
+    app.processEvents()
+
+    def check(tag):
+        bad = []
+        for gname in ("transcribeGroup", "llmGroup", "saveGroup", "aboutGroup", "translateGroup"):
+            group = getattr(si, gname)
+            direct = [
+                w for w in group.children()
+                if isinstance(w, QWidget) and w.isVisibleTo(group) and w.height() > 0 and w.width() > 100
+            ]
+            rows = sorted((w.geometry().y(), w.geometry().height(), type(w).__name__) for w in direct)
+            for i in range(1, len(rows)):
+                if rows[i][0] < rows[i - 1][0] + rows[i - 1][1]:
+                    bad.append((gname, rows[i - 1], rows[i]))
+        if bad:
+            print("OVERLAP", tag, bad)
+            sys.exit(3)
+
+    check("default")
+    si.llmServiceCard.comboBox.setCurrentText(LLMServiceEnum.PUBLIC.value)
+    QTest.qWait(200)
+    app.processEvents()
+    check("PUBLIC")
+    si.llmServiceCard.comboBox.setCurrentText(LLMServiceEnum.OLD_DAY.value)
+    QTest.qWait(200)
+    app.processEvents()
+    check("OLD_DAY")
+    # The new channel's info card must sit at the bottom of the LLM group, below the fetch-key card.
+    fetch = si.oldDayFetchKeyCard
+    info = si.oldDayInfoCard
+    grp = si.llmGroup
+    assert fetch.isVisibleTo(grp) and info.isVisibleTo(grp), (fetch.isVisibleTo(grp), info.isVisibleTo(grp))
+    tracked = grp.cardLayout._ExpandLayout__widgets
+    assert fetch in tracked and info in tracked
+    # ExpandLayout stacks visible tracked cards in order; the info card must come after the button card.
+    assert tracked.index(info) == tracked.index(fetch) + 1
+    assert info.height() > 300, info.height()
+    # Manual label layout: each label must span the card's inner width (not squeezed to a narrow column).
+    from PyQt5.QtWidgets import QLabel as _QLabel
+    for lab in info.findChildren(_QLabel):
+        assert lab.width() >= info.width() - 40, (lab.text()[:10], lab.width(), info.width())
+    print("probe-ok", tracked.index(fetch), tracked.index(info))
+    """
+)
 
 
 def test_no_direct_layout_insertion_in_settings_page():
@@ -19,49 +98,25 @@ def test_no_direct_layout_insertion_in_settings_page():
     assert offenders == [], f"use addSettingCard instead of {offenders}"
 
 
-@pytest.mark.skipif(os.name != "nt" and os.environ.get("QT_QPA_PLATFORM") != "offscreen", reason="needs Qt offscreen")
-class TestSettingsCardsDoNotOverlap:
-    @pytest.fixture(scope="class")
-    def app(self):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        pytest.importorskip("PyQt5")
-        from PyQt5.QtWidgets import QApplication
+def test_real_settings_page_cards_do_not_overlap():
+    env = dict(os.environ)
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", _PROBE, str(ROOT)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        env=env,
+    )
+    assert proc.returncode == 0, f"layout probe failed ({proc.returncode}):\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+    assert "probe-ok" in proc.stdout
 
-        return QApplication.instance() or QApplication([])
 
-    def test_transcribe_and_llm_cards_do_not_overlap(self, app, tmp_path):
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtTest import QTest
-        from PyQt5.QtWidgets import QWidget
-
-        import videocaptioner.ui.view.setting_interface as si_mod
-        from videocaptioner.core.entities import LLMServiceEnum
-
-        host = QWidget()
-        si = si_mod.SettingInterface(host)
-        si.resize(1000, 900)
-        si.show()
-        QTest.qWait(300)
-        app.processEvents()
-
-        # transcribe: 转录模型 + 转录前询问源语言 must be stacked, not overlapped
-        transcribe = si.transcribeGroup
-        assert si.askLanguageDialogCard in transcribe.cardLayout._ExpandLayout__widgets
-        for card in (si.transcribeModelCard, si.askLanguageDialogCard):
-            assert card in transcribe.cardLayout._ExpandLayout__widgets
-
-        si.llmServiceCard.comboBox.setCurrentText(LLMServiceEnum.PUBLIC.value)
-        QTest.qWait(200)
-        app.processEvents()
-        for group_name in ("transcribeGroup", "llmGroup", "saveGroup", "aboutGroup", "translateGroup"):
-            group = getattr(si, group_name)
-            direct = [
-                w
-                for w in group.children()
-                if isinstance(w, QWidget) and w.isVisibleTo(group) and w.height() > 0 and w.width() > 100
-            ]
-            rows = sorted(((w.geometry().y(), w.geometry().height(), type(w).__name__) for w in direct), key=lambda r: r[0])
-            for i in range(1, len(rows)):
-                prev_bottom = rows[i - 1][0] + rows[i - 1][1]
-                assert rows[i][0] >= prev_bottom, f"{group_name}: {rows[i - 1]} overlaps {rows[i]}"
-        host.close()
+def test_old_day_info_card_is_registered_in_llm_group_via_add_setting_card():
+    text = (ROOT / "videocaptioner" / "ui" / "view" / "setting_interface.py").read_text(encoding="utf-8")
+    assert "self.oldDayInfoCard" in text and "self.oldDayFetchKeyCard" in text
+    assert "OLD_DAY" in text and "旧日专用通道" in text
+    # Registered with addSettingCard (not raw layout)
+    assert "self.llmGroup.addSettingCard(card)" in text

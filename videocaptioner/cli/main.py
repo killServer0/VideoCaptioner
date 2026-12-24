@@ -210,8 +210,12 @@ def _build_subtitle_parser(subparsers) -> None:
     )
     sub.add_argument(
         "--llm-service",
-        choices=["public"],
-        help="Use the restored 软件公益模型 provider (default endpoint, daily task quota)",
+        choices=["public", "old-day"],
+        help=(
+            "LLM provider preset: 'public' = restored 软件公益模型 provider (default endpoint, daily task quota); "
+            "'old-day' = 旧日专用通道, the local DSH Jet Hub OpenAI-compatible gateway "
+            "(http://127.0.0.1:8326/v1, key auto-read from DSH when old_day_api_key is empty)"
+        ),
     )
     sub.add_argument("--prompt", metavar="TEXT", help="Custom prompt for LLM optimization/translation")
     sub.add_argument("--thread-num", type=int, metavar="N", help="Number of concurrent threads (default: 4)")
