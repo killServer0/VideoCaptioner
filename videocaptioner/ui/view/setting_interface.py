@@ -338,11 +338,7 @@ class SettingInterface(ScrollArea):
             cfg.batch_max_concurrent,
             FIF.SPEED_HIGH,
             self.tr("批量处理并发数"),
-            self.tr(
-                "批量处理页同时运行的任务数（1~16）。每个本地 Faster Whisper CUDA 任务约占用 2.5GB+ 显存（large-v3），"
-                "按显存余量设置：8GB 卡建议 1~2，24GB 可试 4~6，48GB（如 RTX PRO 5000 Blackwell）可试 8~16；"
-                "在线 ASR / 纯字幕翻译任务不吃显存，可更高"
-            ),
+            self._batch_concurrency_hint(),  # r9：按当前 Faster Whisper 模型动态显示的显存估算
             minimum=1,
             maximum=16,
             parent=self.llmGroup,
@@ -839,6 +835,12 @@ class SettingInterface(ScrollArea):
             # QObject 绑定方法，否则全局 cfg 信号会调用到已删除的界面对象（崩溃）。
             config_item.valueChanged.connect(self._on_public_setting_changed)
         self._refresh_public_quota_label()
+        # r9：Faster Whisper 模型变化 → 刷新「批量处理并发数」提示里的显存估算
+        try:
+            cfg.faster_whisper_model.valueChanged.connect(self._refresh_batch_concurrency_hint)
+            self._refresh_batch_concurrency_hint()
+        except Exception:  # noqa: BLE001
+            pass
 
         # 检查 Whisper 连接
         self.checkWhisperConnectionCard.clicked.connect(self.checkWhisperConnection)
@@ -1267,6 +1269,32 @@ class SettingInterface(ScrollArea):
         # 更新布局
         self.translate_serviceGroup.adjustSize()
         self.expandLayout.update()
+
+    # ---------------- r9：批量并发提示按所选 Faster Whisper 模型动态显示显存 ----------------
+
+    def _batch_concurrency_hint(self) -> str:
+        """当前提示语：每个本地 Faster Whisper CUDA 任务约占用 XGB 显存(<模型>)。"""
+        try:
+            from videocaptioner.core.asr.vram_estimate import batch_concurrency_hint
+
+            return self.tr(batch_concurrency_hint(cfg.faster_whisper_model.value))
+        except Exception:  # noqa: BLE001
+            try:
+                from videocaptioner.core.asr.vram_estimate import batch_concurrency_hint
+
+                return self.tr(batch_concurrency_hint("large-v3"))
+            except Exception:  # noqa: BLE001
+                return self.tr("批量处理页同时运行的任务数")
+
+    def _refresh_batch_concurrency_hint(self, *_args):
+        """Faster Whisper 模型切换后刷新「批量处理并发数」卡片提示（显存估算 + 括号里的模型名）。"""
+        card = getattr(self, "batchConcurrencyCard", None)
+        if card is None:
+            return
+        try:
+            card.setContent(self._batch_concurrency_hint())
+        except Exception:  # noqa: BLE001
+            pass
 
     def __onTranscribeModelChanged(self, model_name):
         """处理转录模型切换事件"""

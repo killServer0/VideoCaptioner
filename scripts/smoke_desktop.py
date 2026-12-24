@@ -145,6 +145,11 @@ def main() -> int:
         env["PATH"] = os.defpath
         env["VIDEOCAPTIONER_LLM_API_KEY"] = ""
         env["VIDEOCAPTIONER_TTS_API_KEY"] = ""
+        # r9：整套冒烟（CLI + GUI）都使用一次性的隔离用户数据目录，绝不读写真实用户的
+        # settings.json / jobs/journal.json / logs（r7/r8 的 GUI 冒烟曾写进真实 journal）。
+        smoke_profile = tmp_path / "appdata"
+        smoke_profile.mkdir(parents=True, exist_ok=True)
+        env["VIDEOCAPTIONER_APPDATA"] = str(smoke_profile)
 
         video = tmp_path / "sample.mp4"
         subtitle = tmp_path / "sample.srt"
@@ -208,10 +213,14 @@ def _smoke_gui(exe: Path, env: dict[str, str]) -> None:
     """Start the windowed GUI, let it show its window, then quit via the smoke timer."""
     gui_env = dict(env)
     gui_env["VIDEOCAPTIONER_SMOKE_EXIT_MS"] = "2500"
-    print(f"+ GUI smoke: {exe} (auto-exit after showing the main window)")
+    print(f"+ GUI smoke: {exe} (auto-exit after showing the main window, isolated profile)")
     result = subprocess.run([str(exe)], env=gui_env, timeout=180, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"GUI smoke failed: exit code {result.returncode}\n{result.stderr[-2000:]}")
+    journal = Path(gui_env["VIDEOCAPTIONER_APPDATA"]) / "jobs" / "journal.json"
+    if not journal.exists():
+        raise RuntimeError(f"GUI smoke did not use the isolated profile: missing {journal}")
+    print(f"Verified isolated smoke profile: {journal}")
     print("Verified windowed GUI: started and exited cleanly (exit 0)")
 
 

@@ -43,12 +43,14 @@ if _IS_FROZEN:
 
     ROOT_PATH = Path(sys.executable).resolve().parent
     RESOURCE_PATH = Path(getattr(sys, "_MEIPASS")) / "resource"
-    APPDATA_PATH = user_data_path(APP_NAME)
+    # r9：允许用环境变量 VIDEOCAPTIONER_APPDATA 指定独立的用户数据目录——自动化测试/崩溃恢复
+    # 演练时用它把设置、任务日志、看门狗 pid 文件与真实用户数据完全隔离。
+    APPDATA_PATH = Path(os.environ["VIDEOCAPTIONER_APPDATA"]) if os.environ.get("VIDEOCAPTIONER_APPDATA") else user_data_path(APP_NAME)
     WORK_PATH = Path.home() / APP_NAME
 elif _IS_DEV:
     ROOT_PATH = _PROJECT_ROOT
     RESOURCE_PATH = ROOT_PATH / "resource"
-    APPDATA_PATH = ROOT_PATH / "AppData"
+    APPDATA_PATH = Path(os.environ["VIDEOCAPTIONER_APPDATA"]) if os.environ.get("VIDEOCAPTIONER_APPDATA") else ROOT_PATH / "AppData"
     WORK_PATH = ROOT_PATH / "work-dir"
 else:
     # Installed via pip — use platform-appropriate directories
