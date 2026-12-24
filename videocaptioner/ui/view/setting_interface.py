@@ -467,6 +467,9 @@ class SettingInterface(ScrollArea):
             }
 
         # 软件公益模型：今日剩余额度说明 + 每日额度/并发/批量的可调卡片
+        # （这些卡片只创建并登记到 PUBLIC 的 cards 列表，真正的加入布局在 __initLayout
+        #  里通过 addSettingCard 完成；不要直接往 group.layout() 里塞控件，否则会和
+        #  ExpandLayout 的卡片重叠。）
         self.public_quota_label = QLabel(self.llmGroup)
         self.public_quota_label.setStyleSheet("color: #888888; padding: 0 8px;")
         self.public_daily_limit_card = SpinBoxSettingCard(
@@ -503,7 +506,6 @@ class SettingInterface(ScrollArea):
             self.public_batch_size_card,
         ]
         for card in self.public_extra_cards:
-            self.llmGroup.layout().addWidget(card)
             card.setVisible(False)
         self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] = (
             self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] + self.public_extra_cards
@@ -573,6 +575,15 @@ class SettingInterface(ScrollArea):
             FIF.CONNECT,
             self.tr("测试 Whisper API 连接"),
             self.tr("点击测试 API 连接是否正常"),
+            self.transcribeGroup,
+        )
+
+        # 启动转录前是否弹出源语言选择对话框（仅 Whisper 系模型；默认开启，可在本卡片关闭）
+        self.askLanguageDialogCard = SwitchSettingCard(
+            FIF.LANGUAGE,
+            self.tr("转录前询问源语言"),
+            self.tr("使用 Whisper 系模型点开始时弹出源语言选择对话框（关闭后不再自动询问）"),
+            cfg.ask_language_dialog,
             self.transcribeGroup,
         )
 
@@ -664,16 +675,6 @@ class SettingInterface(ScrollArea):
         # 初始化转录模型配置卡片的显示状态
         self.__onTranscribeModelChanged(self.transcribeModelCard.comboBox.currentText())
 
-        # 启动前是否询问转录语言
-        self.askLanguageDialogCard = SwitchSettingCard(
-            FIF.LANGUAGE,
-            self.tr("转录前询问源语言"),
-            self.tr("使用 Whisper 系模型点开始时弹出源语言选择对话框（关闭后不再自动询问）"),
-            cfg.ask_language_dialog,
-            self.transcribeGroup,
-        )
-        self.transcribeGroup.layout().addWidget(self.askLanguageDialogCard)
-
         # 初始化翻译服务配置卡片的显示状态
         self.__onTranslatorServiceChanged(
             self.translatorServiceCard.comboBox.currentText()
@@ -702,6 +703,7 @@ class SettingInterface(ScrollArea):
 
         # 添加转录配置卡片
         self.transcribeGroup.addSettingCard(self.transcribeModelCard)
+        self.transcribeGroup.addSettingCard(self.askLanguageDialogCard)
         # 添加 Whisper API 配置卡片
         self.transcribeGroup.addSettingCard(self.whisperApiBaseCard)
         self.transcribeGroup.addSettingCard(self.whisperApiKeyCard)
