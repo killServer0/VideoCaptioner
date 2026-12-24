@@ -71,21 +71,32 @@ _PROBE = textwrap.dedent(
     QTest.qWait(200)
     app.processEvents()
     check("OLD_DAY")
-    # The new channel's info card must sit at the bottom of the LLM group, below the fetch-key card.
-    fetch = si.oldDayFetchKeyCard
+    # r4: the info card is a collapsible card (header 70px, action button inside the header).
     info = si.oldDayInfoCard
     grp = si.llmGroup
-    assert fetch.isVisibleTo(grp) and info.isVisibleTo(grp), (fetch.isVisibleTo(grp), info.isVisibleTo(grp))
+    assert info.isVisibleTo(grp)
     tracked = grp.cardLayout._ExpandLayout__widgets
-    assert fetch in tracked and info in tracked
-    # ExpandLayout stacks visible tracked cards in order; the info card must come after the button card.
-    assert tracked.index(info) == tracked.index(fetch) + 1
-    assert info.height() > 300, info.height()
-    # Manual label layout: each label must span the card's inner width (not squeezed to a narrow column).
-    from PyQt5.QtWidgets import QLabel as _QLabel
-    for lab in info.findChildren(_QLabel):
+    assert info in tracked
+    assert info.is_expanded is False and info.height() == 70
+    assert si.oldDayFetchButton.isVisibleTo(info)
+    # collapsed by default: body labels hidden
+    assert not any(l.isVisibleTo(info) for l in info._body_widgets)
+    # expand → body labels visible, span the card's inner width, and following card is pushed down without overlap
+    info.setExpanded(True)
+    QTest.qWait(60)
+    app.processEvents()
+    assert info.height() > 300
+    for lab in info._body_widgets:
+        assert lab.isVisibleTo(info), lab.text()[:12]
         assert lab.width() >= info.width() - 40, (lab.text()[:10], lab.width(), info.width())
-    print("probe-ok", tracked.index(fetch), tracked.index(info))
+    check("OLD_DAY expanded")
+    # collapse again → back to 70 and no overlap
+    info.setExpanded(False)
+    QTest.qWait(60)
+    app.processEvents()
+    assert info.height() == 70
+    check("OLD_DAY collapsed again")
+    print("probe-ok", tracked.index(info), info.height())
     """
 )
 
@@ -116,7 +127,7 @@ def test_real_settings_page_cards_do_not_overlap():
 
 def test_old_day_info_card_is_registered_in_llm_group_via_add_setting_card():
     text = (ROOT / "videocaptioner" / "ui" / "view" / "setting_interface.py").read_text(encoding="utf-8")
-    assert "self.oldDayInfoCard" in text and "self.oldDayFetchKeyCard" in text
+    assert "self.oldDayInfoCard" in text and "self.oldDayFetchButton" in text
     assert "OLD_DAY" in text and "旧日专用通道" in text
     # Registered with addSettingCard (not raw layout)
     assert "self.llmGroup.addSettingCard(card)" in text

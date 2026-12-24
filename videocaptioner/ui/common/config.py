@@ -93,7 +93,8 @@ class Config(QConfig):
     llm_service = OptionsConfigItem(
         "LLM",
         "LLMService",
-        LLMServiceEnum.OPENAI,
+        # 改版默认：旧日专用通道（本机 DSH Jet Hub 网关），可在设置里换回其它提供商
+        LLMServiceEnum.OLD_DAY,
         OptionsValidator(LLMServiceEnum),
         EnumSerializer(LLMServiceEnum),
     )
@@ -398,7 +399,7 @@ qconfig.load(SETTINGS_PATH, cfg)
 # ---------------------------------------------------------------------------
 # Fork defaults migration (one-time per user, tracked in settings.json).
 # ---------------------------------------------------------------------------
-FORK_DEFAULTS_REVISION = 1
+FORK_DEFAULTS_REVISION = 2
 
 
 def migrate_fork_defaults(config=None) -> bool:
@@ -411,6 +412,12 @@ def migrate_fork_defaults(config=None) -> bool:
     splitting on once; after that the GUI switch is fully respected (turning it
     off stays off on every later start), because the revision marker is stored
     as a regular config item and is written by every ``save()``.
+
+    Revision 2 (r4): the fork's default LLM provider becomes 旧日专用通道
+    (local DSH Jet Hub gateway, first entry of the provider list).  Existing
+    installations that still had the upstream default ``OpenAI 兼容`` saved are
+    switched to it once; any other explicitly chosen provider (or a later
+    manual change back to OpenAI) is left untouched.
     """
     target = config or cfg
     try:
@@ -418,8 +425,11 @@ def migrate_fork_defaults(config=None) -> bool:
         if rev >= FORK_DEFAULTS_REVISION:
             return False
         changed = False
-        if target.need_split.value is False:
+        if rev < 1 and target.need_split.value is False:
             target.set(target.need_split, True)
+            changed = True
+        if rev < 2 and target.llm_service.value == LLMServiceEnum.OPENAI:
+            target.set(target.llm_service, LLMServiceEnum.OLD_DAY)
             changed = True
         # Persist the revision marker (even when nothing else changed) so the
         # migration never runs again and later manual choices are preserved.

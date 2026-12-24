@@ -154,8 +154,14 @@ class TestGuiIntegration:
             app.processEvents()
 
             grp = si.llmGroup
-            assert si.oldDayFetchKeyCard.isVisibleTo(grp)
-            assert si.oldDayInfoCard.isVisibleTo(grp)
+            info = si.oldDayInfoCard
+            assert info.isVisibleTo(grp)
+            # r4：说明默认折叠，高度只有一张普通卡片那么高；「从本机 DSH 读取」是卡片头部右侧的按钮
+            assert info.is_expanded is False
+            assert info.height() == 70
+            assert si.oldDayFetchButton is info.actionButton()
+            assert si.oldDayFetchButton.isVisibleTo(info)
+            assert not any(lbl.isVisibleTo(info) for lbl in info._body_widgets)
         # 其它提供商的卡片此时应全部隐藏
             for service, conf in si.llm_service_configs.items():
                 if service is not LLMServiceEnum.OLD_DAY:
@@ -169,6 +175,18 @@ class TestGuiIntegration:
             assert "API 请求地址" in info_text and "API Key" in info_text
             assert "复制密钥" in info_text and "openai-gateway" in info_text
             assert "DSH_OPENAI_GATEWAY_API_KEY" in info_text
+
+            # 点箭头展开 → 正文标签可见且高度变大；再点一次折叠回 70px
+            info.arrowButton.clicked.emit()
+            QTest.qWait(30)
+            assert info.is_expanded is True
+            assert info.height() > 300
+            assert all(lbl.isVisibleTo(info) for lbl in info._body_widgets)
+            info.toggle()
+            QTest.qWait(30)
+            assert info.is_expanded is False
+            assert info.height() == 70
+            assert not any(lbl.isVisibleTo(info) for lbl in info._body_widgets)
 
         # 「从本机 DSH 读取」按钮：从环境变量读到密钥并填入配置
             # InfoBar 弹窗是挂在该窗口上的顶层收件箱，窗口销毁后残留的排队事件会影响同进程后续 GUI 测试；
@@ -187,7 +205,7 @@ class TestGuiIntegration:
 
                 # Clicking the actual button triggers the same handler (signal wiring).
                 cfg.set(cfg.old_day_api_key, "")
-                si.oldDayFetchKeyCard.button.click()
+                si.oldDayFetchButton.click()
                 QTest.qWait(50)
                 assert cfg.old_day_api_key.value == "env-gateway-key"
         finally:
@@ -199,8 +217,12 @@ class TestGuiIntegration:
 
     def test_info_card_bottom_of_llm_group(self):
         text = (ROOT / "videocaptioner" / "ui" / "view" / "setting_interface.py").read_text(encoding="utf-8")
-        # registered after checkLLMConnectionCard → bottom of the LLM group
-        i_check = text.index("self.llmGroup.addSettingCard(self.checkLLMConnectionCard)")
-        i_extra = text.index('for card in getattr(self, "oldDayExtraCards", []):')
-        assert i_extra > i_check
-        assert "self.llmGroup.addSettingCard(card)" in text[i_extra : i_extra + 200]
+        # r4：说明折叠进「自动填入网关地址与 API Key」卡片本身，不再单独铺开
+        assert "oldDayExtraCards" not in text
+        assert "oldDayFetchKeyCard" not in text
+        assert "self.oldDayInfoCard = OldDayChannelInfoCard(self.llmGroup)" in text
+        assert "self.oldDayInfoCard.setActionWidget(self.oldDayFetchButton)" in text
+        assert "self.oldDayInfoCard.expandedChanged.connect(self._on_old_day_info_expanded)" in text
+        # 它作为 OLD_DAY 的卡片之一，经 llm_service_configs 循环 addSettingCard 加入布局
+        assert 'self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] + [self.oldDayInfoCard]' in text
+        assert "for card in config[\"cards\"]:" in text and "self.llmGroup.addSettingCard(card)" in text

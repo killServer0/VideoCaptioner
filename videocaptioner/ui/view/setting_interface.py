@@ -11,6 +11,7 @@ from qfluentwidgets import (
     InfoBar,
     OptionsSettingCard,
     PrimaryPushSettingCard,
+    PushButton,
     PushSettingCard,
     RangeSettingCard,
     ScrollArea,
@@ -537,21 +538,20 @@ class SettingInterface(ScrollArea):
             self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] + self.public_extra_cards
         )
 
-        # 旧日专用通道：下方说明卡片（讲清 API 请求地址 / API Key 从哪里获取）+ 一个自动读取按钮。
+        # 旧日专用通道：一张可折叠卡片（默认折叠，只占一张普通卡片的高度）。
+        # 头部标题「自动填入网关地址与 API Key」，右侧是「从本机 DSH 读取」按钮和展开箭头；
+        # 点击头部/箭头一次展开说明（API 请求地址 / API Key 从哪拿），再点一次收起。
         # 和其它卡片一样通过 addSettingCard 加入布局（见 __initLayout），不要直接往 group.layout() 塞。
         self.oldDayInfoCard = OldDayChannelInfoCard(self.llmGroup)
-        self.oldDayFetchKeyCard = PushSettingCard(
-            self.tr("从本机 DSH 读取"),
-            FIF.SYNC,
-            self.tr("自动填入网关地址与 API Key"),
-            self.tr("读取 DSH Jet Hub 网关的地址与本机密钥（环境变量或 api-key 文件）并填入上方"),
-            self.llmGroup,
+        self.oldDayFetchButton = PushButton(self.tr("从本机 DSH 读取"), self.oldDayInfoCard)
+        self.oldDayFetchButton.setIcon(FIF.DOWNLOAD)
+        self.oldDayFetchButton.setToolTip(
+            self.tr("读取 DSH Jet Hub 网关的地址与本机密钥（环境变量或 api-key 文件）并填入上方")
         )
-        self.oldDayExtraCards = [self.oldDayFetchKeyCard, self.oldDayInfoCard]
-        for card in self.oldDayExtraCards:
-            card.setVisible(False)
+        self.oldDayInfoCard.setActionWidget(self.oldDayFetchButton)
+        self.oldDayInfoCard.setVisible(False)
         self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] = (
-            self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] + self.oldDayExtraCards
+            self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] + [self.oldDayInfoCard]
         )
 
         # 创建检查连接卡片
@@ -761,9 +761,6 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
-        # 旧日专用通道的说明卡片放在整个 LLM 组的最下方（选中该通道时显示）
-        for card in getattr(self, "oldDayExtraCards", []):
-            self.llmGroup.addSettingCard(card)
 
         # 将所有组添加到布局
         self.expandLayout.setSpacing(28)
@@ -799,7 +796,9 @@ class SettingInterface(ScrollArea):
         # 检查 LLM 连接
         self.checkLLMConnectionCard.clicked.connect(self.checkLLMConnection)
         # 旧日专用通道：从本机 DSH 读取网关地址与密钥
-        self.oldDayFetchKeyCard.clicked.connect(self.fillOldDayChannelFromDsh)
+        self.oldDayFetchButton.clicked.connect(self.fillOldDayChannelFromDsh)
+        # 旧日专用通道说明折叠/展开后高度变化 → 重排 LLM 组
+        self.oldDayInfoCard.expandedChanged.connect(self._on_old_day_info_expanded)
         # 公益模型设置变化时刷新额度/并发展示
         for config_item in (
             cfg.public_daily_limit,
@@ -1054,6 +1053,12 @@ class SettingInterface(ScrollArea):
         """处理LLM服务切换事件"""
         current_service = LLMServiceEnum(service)
 
+        # 切到别的提供商时把旧日专用通道的说明折叠回去（下次选中时仍从折叠态开始）
+        if current_service != LLMServiceEnum.OLD_DAY and self.oldDayInfoCard.is_expanded:
+            self.oldDayInfoCard.blockSignals(True)
+            self.oldDayInfoCard.collapse()
+            self.oldDayInfoCard.blockSignals(False)
+
         # 隐藏所有卡片
         for config in self.llm_service_configs.values():
             for card in config["cards"]:
@@ -1095,6 +1100,19 @@ class SettingInterface(ScrollArea):
         self.llmGroup.adjustSize()
         self.llmGroup.cardLayout.activate()
         self.expandLayout.update()
+
+    def _on_old_day_info_expanded(self, _expanded: bool):
+        """旧日专用通道说明卡片展开/收起或宽度变化导致高度改变后，重排 LLM 组卡片。"""
+        self._relayout_llm_group()
+
+    def _relayout_llm_group(self):
+        """让 llmGroup 的 ExpandLayout 按当前可见卡片和高度重新摆放，并同步外层滚动区。"""
+        try:
+            self.llmGroup.adjustSize()
+            self.llmGroup.cardLayout.activate()
+            self.expandLayout.update()
+        except Exception:
+            pass
 
     def _on_public_setting_changed(self, *_):
         """公益模型相关配置变化时刷新说明标签。"""

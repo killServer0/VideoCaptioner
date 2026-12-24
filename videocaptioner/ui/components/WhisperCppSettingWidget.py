@@ -179,7 +179,10 @@ class DownloadDialog(MessageBoxBase):
         self.progress_label.show()
         self.download_button.setEnabled(False)
 
-        self.download_thread = FileDownloadThread(model["mirrorLink"], save_path)
+        # 主地址 modelscope 镜像，失败（5xx/超时/错误页）自动回退到 HuggingFace 官方源
+        self.download_thread = FileDownloadThread(
+            model["mirrorLink"], save_path, fallback_urls=[model["downloadLink"]]
+        )
         self.download_thread.progress.connect(self.update_progress)
         self.download_thread.finished.connect(self.download_finished)
         self.download_thread.error.connect(self.download_error)
@@ -474,12 +477,14 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             if download_btn:
                 download_btn.setEnabled(True)
 
-            InfoBar.error(self.tr("下载失败"), str(error), duration=3000, parent=self)
+            InfoBar.error(self.tr("下载失败"), str(error), duration=5000, parent=self)
+            self.progress_label.setText(str(error))
             self.progress_bar.hide()
-            self.progress_label.hide()
 
         self.model_download_thread = FileDownloadThread(
-            model["mirrorLink"], os.path.join(MODEL_PATH, model["value"])
+            model["mirrorLink"],
+            os.path.join(MODEL_PATH, model["value"]),
+            fallback_urls=[model["downloadLink"]],
         )
         self.model_download_thread.progress.connect(_on_model_download_progress)
         self.model_download_thread.finished.connect(_on_model_download_finished)

@@ -76,9 +76,13 @@ class _Item:
 
 
 class _DummyConfig:
-    def __init__(self, need_split=True, revision=0):
+    def __init__(self, need_split=True, revision=0, llm_service=None):
+        from videocaptioner.core.entities import LLMServiceEnum
+
         self.need_split = _Item(need_split)
         self.fork_defaults_revision = _Item(revision)
+        # 新装默认 = 旧日专用通道；老安装里保存的是 OpenAI 兼容
+        self.llm_service = _Item(llm_service or LLMServiceEnum.OLD_DAY)
 
     def set(self, item, value):
         item.value = value
@@ -86,21 +90,44 @@ class _DummyConfig:
 
 class TestMigration:
     def test_old_install_with_split_off_is_enabled_once(self):
+        from videocaptioner.core.entities import LLMServiceEnum
         from videocaptioner.ui.common.config import FORK_DEFAULTS_REVISION, migrate_fork_defaults
 
-        dummy = _DummyConfig(need_split=False, revision=0)
+        dummy = _DummyConfig(need_split=False, revision=0, llm_service=LLMServiceEnum.OPENAI)
         assert migrate_fork_defaults(dummy) is True
         assert dummy.need_split.value is True
+        # 老安装的 OpenAI 兼容默认值也一并迁到新默认通道
+        assert dummy.llm_service.value is LLMServiceEnum.OLD_DAY
         assert dummy.fork_defaults_revision.value == FORK_DEFAULTS_REVISION
 
     def test_migration_runs_only_once(self):
+        from videocaptioner.core.entities import LLMServiceEnum
         from videocaptioner.ui.common.config import migrate_fork_defaults
 
         dummy = _DummyConfig(need_split=False, revision=0)
         assert migrate_fork_defaults(dummy) is True
         dummy.set(dummy.need_split, False)  # user turns it off after migration
+        dummy.set(dummy.llm_service, LLMServiceEnum.OPENAI)  # user picks another provider later
         assert migrate_fork_defaults(dummy) is False
         assert dummy.need_split.value is False
+        assert dummy.llm_service.value is LLMServiceEnum.OPENAI
+
+    def test_explicit_other_provider_is_kept_on_migration(self):
+        from videocaptioner.core.entities import LLMServiceEnum
+        from videocaptioner.ui.common.config import migrate_fork_defaults
+
+        dummy = _DummyConfig(need_split=True, revision=1, llm_service=LLMServiceEnum.DEEPSEEK)
+        migrate_fork_defaults(dummy)
+        assert dummy.llm_service.value is LLMServiceEnum.DEEPSEEK
+
+    def test_new_install_defaults_to_old_day_first(self):
+        from videocaptioner.core.entities import LLMServiceEnum
+        from videocaptioner.ui.common.config import Config
+
+        c = Config()
+        assert c.llm_service.defaultValue is LLMServiceEnum.OLD_DAY
+        assert list(LLMServiceEnum)[0] is LLMServiceEnum.OLD_DAY
+        assert LLMServiceEnum.OLD_DAY.value == "旧日专用通道"
 
     def test_user_can_disable_after_marker(self):
         from videocaptioner.ui.common.config import FORK_DEFAULTS_REVISION, migrate_fork_defaults
@@ -281,18 +308,24 @@ class TestBrandingAndLinks:
         assert c.AUTHOR == "Weifeng"
         assert c.UPSTREAM_REPO_URL == "https://github.com/WEIFENG2333/VideoCaptioner"
 
-    def test_footer_says_by_maintainer_and_has_no_donate_button(self):
+    def test_footer_says_by_maintainer_and_has_restored_donate_button(self):
         text = (VIDEOCAPTIONER / "ui" / "view" / "task_creation_interface.py").read_text(encoding="utf-8")
         assert "By {FORK_MAINTAINER}" in text
         assert "By Weifeng" not in text
-        assert "donate_button" not in text
-        assert "DonateDialog" not in text
-        assert "show_donate_dialog" not in text
+        # r4：恢复打赏按钮（DonateDialog 单图）
+        assert "self.donate_button = HyperlinkButton" in text
+        assert "from videocaptioner.ui.components.DonateDialog import DonateDialog" in text
+        assert "bottom_layout.addWidget(self.donate_button)" in text
+        assert "self.donate_button.clicked.connect(self.show_donate_dialog)" in text
+        assert "def show_donate_dialog(self):" in text
 
-    def test_main_window_has_no_donate_dialog_and_links_fork(self):
+    def test_main_window_links_fork_and_has_donate_dialog(self):
         text = (VIDEOCAPTIONER / "ui" / "view" / "main_window.py").read_text(encoding="utf-8")
-        assert "DonateDialog" not in text
-        assert "支持作者" not in text
+        # GitHub 对话框：取消按钮恢复为「打赏作者」并打开 DonateDialog（单张图片）
+        assert "from videocaptioner.ui.components.DonateDialog import DonateDialog" in text
+        assert 'w.cancelButton.setText(self.tr("打赏作者"))' in text
+        assert "donate_dialog = DonateDialog(self)" in text
+        assert "donate_dialog.exec_()" in text
         assert "FORK_REPO_URL" in text and "UPSTREAM_REPO_URL" in text
         assert "GITHUB_REPO_URL" in text
 
