@@ -26,6 +26,126 @@ logger = setup_logger("watchdog")
 WATCHDOG_CLI_MODULE = "videocaptioner.cli.main"
 WATCHDOG_MAX_SECONDS = 12 * 3600
 
+# r9：GUI 被硬杀（崩溃 / 任务管理器结束进程）时，它启动的 ffmpeg、faster-whisper 等子进程不会随之退出，
+# 会变成孤儿继续写输出文件、占着显存。看门狗在重新拉起 GUI 之前先把这些孤儿清理掉，否则续跑时：
+#   * 转录阶段：孤儿 faster-whisper 仍占着几 GB 显存 → 新进程可能 OOM，且两个进程同时写同一路径；
+#   * 合成阶段：孤儿 ffmpeg 与新拉起的 ffmpeg 同时写同一个输出 mp4 → 输出损坏。
+_ORPHAN_HELPER_NAMES = (
+    "ffmpeg.exe",
+    "ffprobe.exe",
+    "faster-whisper-xxl.exe",
+    "faster-whisper.exe",
+    "whisper-cpp.exe",
+    "whisper-faster.exe",
+    "whisper-faster-xxl.exe",
+    "main.exe",  # whisper.cpp 某些构建名
+)
+
+
+def _is_orphan_helper(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(low == n or low.startswith("faster-whisper") or low.startswith("whisper-") for n in _ORPHAN_HELPER_NAMES)
+
+
+def _collect_worker_descendants(parent_pid: int, tracked: Optional[dict] = None) -> List[int]:
+    """找出（已退出的）GUI 进程留下的 ffmpeg / faster-whisper worker 进程 pid。
+
+    父进程一死，``Process(parent_pid).children()`` 就不能用了，所以有两条来源：
+    1. 看门狗轮询期间记录下来的子进程 ``{pid: create_time}``（tracked）；
+    2. 全量扫描进程表，按 ppid 关系从 parent_pid 向下做 BFS（Windows 上父进程死后子进程的
+       ppid 仍指向原父 pid；孙进程经子进程可达）。命中白名单工具名的才收集。
+    """
+    import psutil
+
+    me = os.getpid()
+    found: dict = {}
+    # 1) 轮询期间见过的直接/间接子进程
+    for pid, created in (tracked or {}).items():
+        if pid == me:
+            continue
+        try:
+            p = psutil.Process(pid)
+            if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if created is not None and abs(p.create_time() - float(created)) > 1.0:
+                continue  # pid 已被复用
+            if _is_orphan_helper(p.name()):
+                found[pid] = p
+        except Exception:  # noqa: BLE001
+            continue
+    # 2) 按 ppid 做 BFS
+    try:
+        table = {}
+        for p in psutil.process_iter(["pid", "ppid", "name", "create_time"]):
+            try:
+                info = p.info
+                if info.get("pid") == me:
+                    continue
+                table.setdefault(info.get("ppid"), []).append(info)
+            except Exception:  # noqa: BLE001
+                continue
+        queue = [parent_pid]
+        seen = {parent_pid, me}
+        while queue:
+            cur = queue.pop(0)
+            for info in table.get(cur, []):
+                pid = info.get("pid")
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                queue.append(pid)
+                if _is_orphan_helper(info.get("name") or "") and pid not in found:
+                    try:
+                        p = psutil.Process(pid)
+                        created = info.get("create_time")
+                        if created is not None and abs(p.create_time() - float(created)) > 1.0:
+                            continue
+                        found[pid] = p
+                    except Exception:  # noqa: BLE001
+                        continue
+    except Exception:  # noqa: BLE001
+        logger.debug("枚举进程表失败", exc_info=True)
+    return list(found.values())
+
+
+def cleanup_orphan_helpers(
+    parent_pid: int, tracked: Optional[dict] = None, wait_seconds: float = 2.0
+) -> List[int]:
+    """终止已崩溃 GUI 留下的 ffmpeg / faster-whisper 等 worker 子进程，返回被清理的 pid 列表。
+
+    只碰白名单里的工具进程；看门狗自己（os.getpid()）绝不会被终止。任何异常只记日志。
+    ``tracked`` 是看门狗轮询时记录的子进程快照 ``{pid: create_time}``。
+    """
+    killed: List[int] = []
+    try:
+        victims = _collect_worker_descendants(parent_pid, tracked)
+    except Exception:  # noqa: BLE001
+        logger.debug("收集孤儿进程失败", exc_info=True)
+        return killed
+    for child in victims:
+        try:
+            logger.info("清理崩溃进程遗留的子进程 pid=%s (%s)", child.pid, child.name())
+            child.terminate()
+            killed.append(child.pid)
+        except Exception:  # noqa: BLE001
+            try:
+                child.kill()
+                killed.append(child.pid)
+            except Exception:  # noqa: BLE001
+                logger.debug("清理孤儿进程失败 pid=%s", getattr(child, "pid", "?"), exc_info=True)
+    if victims:
+        deadline = time.monotonic() + max(0.1, float(wait_seconds))
+        for child in victims:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                child.wait(timeout=remaining)
+            except Exception:  # noqa: BLE001
+                try:
+                    child.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+    return killed
+
 
 def watchdog_pid_path() -> Path:
     from videocaptioner.config import APPDATA_PATH
@@ -203,6 +323,19 @@ def run_watchdog(
         return 0
 
     logger.info("看门狗开始监视 pid=%s（resume=%s）", parent_pid, resume)
+    tracked: dict = {}
+
+    def _remember_children() -> None:
+        """轮询时记录 GUI 的子进程（pid → create_time），父进程死后才能找到它们。"""
+        try:
+            for child in proc.children(recursive=True):
+                try:
+                    tracked[child.pid] = child.create_time()
+                except Exception:  # noqa: BLE001
+                    tracked[child.pid] = None
+        except Exception:  # noqa: BLE001
+            pass
+
     while True:
         if time.monotonic() - started > max_seconds:
             logger.info("看门狗达到最长监视时间，退出")
@@ -212,14 +345,23 @@ def run_watchdog(
         except Exception:  # noqa: BLE001 - 进程不存在等
             alive = False
         if alive:
+            _remember_children()
             time.sleep(poll_seconds)
             continue
+        _remember_children()
         code = _exit_code_of(proc)
         if code is None:
             code = -1
         logger.info("父进程已退出，exit code=%s", code)
         if code == 0:
-            return 0
+            # 退出码 0：只有任务日志也记录为「正常退出」才算正常；否则仍按异常处理（可能崩溃在 0 退出路径上）
+            try:
+                clean = job_journal.was_clean_exit()
+            except Exception:  # noqa: BLE001
+                clean = True
+            if clean:
+                return 0
+            logger.warning("父进程退出码为 0，但任务日志未标记正常退出 → 按异常退出处理")
         if not resume:
             logger.info("--no-resume：不自动重启")
             return 1
@@ -230,6 +372,13 @@ def run_watchdog(
         if not pending:
             logger.info("没有未完成任务，不重启")
             return 0
+        # r9：先清理崩溃 GUI 留下的 ffmpeg / faster-whisper 孤儿，避免与续跑的新进程抢显存 / 抢输出文件
+        try:
+            killed = cleanup_orphan_helpers(parent_pid, tracked)
+            if killed:
+                logger.info("已清理 %d 个崩溃遗留的 worker 子进程：%s", len(killed), killed)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("清理孤儿进程异常（继续重启）：%s", e)
         try:
             if not job_journal.should_auto_restart():
                 logger.warning("最近崩溃重启次数过多，停止自动重启（防止崩溃循环）")
@@ -237,6 +386,9 @@ def run_watchdog(
             job_journal.register_restart_attempt()
         except Exception:  # noqa: BLE001
             logger.exception("记录重启尝试失败")
+        # r9：本看门狗即将退出，先把 watchdog.pid 里自己的记录清掉——否则新 GUI 启动时
+        # is_watchdog_running() 可能读到这个即将退出的旧 pid，误以为看门狗还在而不拉起新的。
+        _clear_own_pid_file()
         job = pending[0]
         try:
             cmd = relaunch_command(app_exe, job.id)
@@ -252,12 +404,24 @@ def run_watchdog(
                 kwargs["start_new_session"] = True
             child = subprocess.Popen(cmd, **kwargs)
             logger.info("已自动重启：%s（续跑任务 %s）", cmd, job.id)
-            try:
-                _write_pid_file(child.pid)
-            except Exception:  # noqa: BLE001
-                pass
-            # 看门狗职责完成：新 GUI 会重新拉起自己的看门狗
+            # 看门狗职责完成：新 GUI 会重新拉起自己的看门狗并写入新的 watchdog.pid
+            # （r9 修复：此前这里把新 GUI 的 pid 写进 watchdog.pid，导致 is_watchdog_running 短暂误判）
+            logger.info("新 GUI 进程 pid=%s 已启动", getattr(child, "pid", "?"))
             return 0
         except Exception:  # noqa: BLE001
             logger.exception("自动重启失败")
             return 1
+
+
+def _clear_own_pid_file() -> None:
+    """r9：重启完成、本看门狗即将退出时，如果 watchdog.pid 里仍写着自己，就把文件清掉。
+
+    否则新 GUI 启动时调用 ``is_watchdog_running()`` 可能读到一个刚退出（Windows 上短暂仍存在于进程表）
+    的旧看门狗 pid，误以为看门狗还在而不再拉起新的——旧看门狗随后退出，新 GUI 就再也没有守护了。
+    """
+    try:
+        path = watchdog_pid_path()
+        if path.exists() and path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        logger.debug("清理看门狗 pid 文件失败", exc_info=True)
