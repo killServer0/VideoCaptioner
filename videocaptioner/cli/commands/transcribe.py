@@ -10,6 +10,16 @@ from videocaptioner.cli.config import get
 from videocaptioner.cli.validators import validate_transcribe
 
 
+def _default_fw_model_dir() -> str:
+    """Faster-Whisper 模型目录：与 GUI 一致（应用数据 models 目录；可用 transcribe.faster_whisper.model_dir 覆盖）。"""
+    try:
+        from videocaptioner.config import MODEL_PATH
+
+        return str(MODEL_PATH)
+    except Exception:
+        return ""
+
+
 def run(args: Namespace, config: dict) -> int:
     from videocaptioner.cli.validators import validate_media_input
 
@@ -103,7 +113,8 @@ def run(args: Namespace, config: dict) -> int:
         use_asr_cache=get(config, "transcribe.use_asr_cache", True),
         # FasterWhisper options
         faster_whisper_model=fw_model_enum,
-        faster_whisper_model_dir=None,
+        faster_whisper_model_dir=_default_fw_model_dir(),
+        faster_whisper_program=get(config, "transcribe.faster_whisper.program", ""),
         faster_whisper_device=get(config, "transcribe.faster_whisper.device", "auto"),
         faster_whisper_vad_filter=get(config, "transcribe.faster_whisper.vad_filter", True),
         faster_whisper_vad_method=vad_enum,

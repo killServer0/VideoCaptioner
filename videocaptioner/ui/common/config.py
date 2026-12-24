@@ -384,6 +384,10 @@ class Config(QConfig):
     cache_enabled = ConfigItem("Cache", "CacheEnabled", True, BoolValidator())
     # v1.3.3 的 ASR 结果缓存开关（只影响 ASR；全局缓存关闭时 ASR 缓存也不生效）
     use_asr_cache = ConfigItem("Transcribe", "UseASRCache", True, BoolValidator())
+    # r5：批量处理页同时运行的任务数（1 = 原来的逐个处理；>1 = 多视频并行）。批量处理页启动时读取。
+    batch_max_concurrent = ConfigItem(
+        "BatchProcess", "MaxConcurrentTasks", 1, RangeValidator(1, 8)
+    )
 
     # ------------------- 改版默认值迁移标记 -------------------
     # 记录本改版的一次性默认值迁移是否已执行（随 settings.json 一起持久化）。
