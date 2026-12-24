@@ -37,6 +37,7 @@ from videocaptioner.core.entities import (
     TranscribeModelEnum,
 )
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.components.DonateDialog import DonateDialog
 from videocaptioner.ui.components.LanguageSettingDialog import LanguageSettingDialog
 from videocaptioner.ui.thread.video_download_thread import VideoDownloadThread
 from videocaptioner.ui.view.log_window import LogWindow
@@ -182,10 +183,24 @@ class TaskCreationInterface(QWidget):
         self.info_label.setAlignment(Qt.AlignCenter)  # type: ignore
         self.info_label.setStyleSheet("font-size: 12px; color: #888888;")
 
+        # 打赏/赞赏按钮（r4 恢复：弹出 DonateDialog，展示单张打赏图片）
+        self.donate_button = HyperlinkButton(url="", text=self.tr("打赏"), parent=self)
+        self.donate_button.setStyleSheet(
+            self.donate_button.styleSheet()
+            + """
+            QPushButton {
+                font-size: 12px;
+                color: #2F8D63;
+                text-decoration: underline;
+            }
+        """
+        )
+
         # 将组件添加到底部布局
         bottom_layout.addStretch()
         bottom_layout.addWidget(self.info_label)
         bottom_layout.addWidget(self.log_button)
+        bottom_layout.addWidget(self.donate_button)
         bottom_layout.addStretch()
 
         self.main_layout.addStretch()
@@ -195,6 +210,7 @@ class TaskCreationInterface(QWidget):
         self.start_button.clicked.connect(self.on_start_clicked)
         self.search_input.textChanged.connect(self.on_search_input_changed)
         self.log_button.clicked.connect(self.show_log_window)
+        self.donate_button.clicked.connect(self.show_donate_dialog)
 
     def setup_values(self):
         self.search_input.setText("")
@@ -388,6 +404,12 @@ class TaskCreationInterface(QWidget):
             self.log_window.show()
         else:
             self.log_window.activateWindow()
+
+    def show_donate_dialog(self):
+        """显示打赏窗口（单张打赏图片）。"""
+        donate_dialog = DonateDialog(self)
+        donate_dialog.exec_()
+
 
 if __name__ == "__main__":
     QApplication.setHighDpiScaleFactorRoundingPolicy(

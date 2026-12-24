@@ -25,10 +25,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r3
-uv run python scripts/build_installer.py --version 1.4.2-r3 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r4
+uv run python scripts/build_installer.py --version 1.4.2-r4 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r3
+uv run python scripts/build_installer.py --version 1.4.2-r4
 ```
 
 Outputs:
@@ -73,7 +73,7 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 The GUI still asks upstream for its latest announcement, but fork builds never
 honour `update_required` (upstream can no longer disable pages) and the
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r3`.
+such as `1.4.2-r4`.
 
 ## CI and releases
 

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -37,12 +38,15 @@ from videocaptioner.core.entities import (
     TranscribeLanguageEnum,
     VadMethodEnum,
 )
-from videocaptioner.core.utils.platform_utils import open_folder
+from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.core.utils.platform_utils import get_subprocess_kwargs, open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
 from videocaptioner.ui.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
 from videocaptioner.ui.thread.file_download_thread import FileDownloadThread
 from videocaptioner.ui.thread.modelscope_download_thread import ModelscopeDownloadThread
+
+logger = setup_logger("faster_whisper")
 
 # 在文件开头添加常量定义
 FASTER_WHISPER_PROGRAMS = [
@@ -161,18 +165,64 @@ class UnzipThread(QThread):
         self.zip_file = zip_file
         self.extract_path = extract_path
 
+    @staticmethod
+    def _extract_commands(zip_file: str, extract_path: str) -> list:
+        """按优先级给出可用的解压命令：7z（PATH 或常见安装目录）→ Windows 自带 bsdtar（libarchive，可解 7z）→ py7zr。"""
+        cmds = []
+        seven = shutil.which("7z") or shutil.which("7za")
+        if not seven:
+            for candidate in (
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip" / "7z.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "7-Zip" / "7z.exe",
+            ):
+                if candidate.is_file():
+                    seven = str(candidate)
+                    break
+        if seven:
+            cmds.append(("7z", [seven, "x", zip_file, f"-o{extract_path}", "-y"]))
+        tar = shutil.which("tar") if os.name == "nt" else None
+        if tar and "bsdtar" in (subprocess.run([tar, "--version"], capture_output=True, text=True, **get_subprocess_kwargs()).stdout or "").lower():
+            cmds.append(("bsdtar", [tar, "-xf", zip_file, "-C", extract_path]))
+        return cmds
+
     def run(self):
+        errors = []
         try:
-            subprocess.run(
-                ["7z", "x", self.zip_file, f"-o{self.extract_path}", "-y"],
-                check=True,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            # 删除压缩包
-            os.remove(self.zip_file)
+            os.makedirs(self.extract_path, exist_ok=True)
+            commands = self._extract_commands(self.zip_file, self.extract_path)
+            ok = False
+            for name, cmd in commands:
+                try:
+                    logger.info(f"解压 {self.zip_file} -> {self.extract_path}（使用 {name}）")
+                    subprocess.run(cmd, check=True, capture_output=True, text=True, **get_subprocess_kwargs())
+                    ok = True
+                    break
+                except Exception as e:
+                    detail = getattr(e, "stderr", "") or str(e)
+                    errors.append(f"{name}: {detail[:200]}")
+                    logger.warning(f"{name} 解压失败: {detail[:300]}")
+            if not ok:
+                # 最后再试 py7zr（若环境里装了）
+                try:
+                    import py7zr
+
+                    with py7zr.SevenZipFile(self.zip_file, mode="r") as z:
+                        z.extractall(path=self.extract_path)
+                    ok = True
+                except Exception as e:
+                    errors.append(f"py7zr: {e}")
+            if not ok:
+                raise RuntimeError("; ".join(errors) or "没有可用的 7z 解压程序")
+            # 删除压缩包（移入回收站，规则二）
+            try:
+                from send2trash import send2trash
+
+                send2trash(self.zip_file)
+            except Exception:
+                pass
             self.finished.emit()
-        except subprocess.CalledProcessError as e:
-            self.error.emit(f"解压失败: {str(e)}")
+        except Exception as e:
+            self.error.emit(f"解压失败（请安装 7-Zip 或更新到 Windows 10 1803+ 自带 tar）：{errors[-1] if errors else e}")
         except Exception as e:
             self.error.emit(str(e))
 
@@ -436,8 +486,12 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         # 直接下载到bin目录
         save_path = os.path.join(BIN_PATH, program["value"])
 
+        # 主地址 r245.2；若 404/网络错误，回退到同仓库的 r194.5（两个文件都在 bkfengg/whisper-cpp 仓库里实测存在）
+        fallbacks = []
+        if "r245.2" in program["downloadLink"]:
+            fallbacks.append(program["downloadLink"].replace("r245.2", "r194.5"))
         self.program_download_thread = FileDownloadThread(
-            program["downloadLink"], save_path
+            program["downloadLink"], save_path, fallback_urls=fallbacks
         )
         self.program_download_thread.progress.connect(
             self._on_program_download_progress
@@ -459,7 +513,7 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             # 检查是否是 CPU 版本的直接下载
             if save_path.endswith(".exe"):
                 # 如果是exe文件,重命名为faster-whisper.exe
-                os.rename(save_path, os.path.join(BIN_PATH, "faster-whisper.exe"))
+                os.replace(save_path, os.path.join(BIN_PATH, "faster-whisper.exe"))
                 self._finish_program_installation()
             else:
                 # GPU 版本需要解压
@@ -467,7 +521,7 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
 
                 # 创建并启动解压线程
                 self.unzip_thread = UnzipThread(save_path, BIN_PATH)
-                self.unzip_thread.finished.connect(self._finish_program_installation)
+                self.unzip_thread.finished.connect(self._normalize_gpu_install)
                 self.unzip_thread.error.connect(self._on_unzip_error)
                 self.unzip_thread.start()
                 return  # 提前返回,等待解压完成
@@ -476,9 +530,59 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             InfoBar.error(self.tr("安装失败"), str(e), duration=3000, parent=self)
             self._cleanup_installation()
 
+    def _normalize_gpu_install(self):
+        """把 GPU 版 7z 解压后的目录规整成运行时能找到的结构。
+
+        官方压缩包（Faster-Whisper-XXL_r245.2_windows.7z）解压后可能多一层顶层目录
+        （如 BIN_PATH/Faster-Whisper-XXL/... 或带版本号的目录名），而
+        check_faster_whisper_exists() / 运行时找的是 BIN_PATH/Faster-Whisper-XXL/faster-whisper-xxl.exe。
+        这里：找到 faster-whisper-xxl.exe 所在目录 → 若不在 BIN_PATH/Faster-Whisper-XXL，就把它
+        （及其同级文件）移动到该位置；已经就位则不变。最后删掉残留的 .7z。
+        """
+        try:
+            target_dir = Path(BIN_PATH) / "Faster-Whisper-XXL"
+            exe_name = "faster-whisper-xxl.exe"
+            found = None
+            if (target_dir / exe_name).is_file():
+                found = target_dir
+            else:
+                for p in Path(BIN_PATH).rglob(exe_name):
+                    if p.is_file():
+                        found = p.parent
+                        break
+            if found is not None and found != target_dir:
+                # 如果 target_dir 是 found 的子目录（解压成了 Faster-Whisper-XXL/<版本>/...），往上挪
+                if target_dir in found.parents:
+                    for child in list(found.iterdir()):
+                        dest = target_dir / child.name
+                        if dest.exists():
+                            continue
+                        os.replace(child, dest) if not child.is_dir() else shutil.move(str(child), str(dest))
+                else:
+                    # 解压到了别的目录名：把 target_dir 指向它（改名）；若 target_dir 已存在空壳则先移除
+                    if target_dir.exists():
+                        try:
+                            target_dir.rmdir()
+                        except OSError:
+                            pass
+                    os.replace(found, target_dir)
+            if found is None:
+                logger.warning(f"GPU 版解压完成但未找到 {exe_name}，BIN_PATH={BIN_PATH}")
+        except Exception as e:
+            logger.exception(f"整理 GPU 版目录失败: {e}")
+        # 删除残留的 .7z 压缩包（退回收站；send2trash 不可用则跳过）
+        for leftover in Path(BIN_PATH).glob("faster-whisper-gpu.7z*"):
+            try:
+                from send2trash import send2trash
+
+                send2trash(str(leftover))
+            except Exception:
+                pass
+        self._finish_program_installation()
+
     def _on_program_download_error(self, error):
         """程序下载错误处理"""
-        InfoBar.error(self.tr("下载失败"), error, duration=3000, parent=self)
+        InfoBar.error(self.tr("下载失败"), str(error), duration=5000, parent=self)
         FasterWhisperDownloadDialog.is_downloading = False
         self._set_all_download_buttons_enabled(True)
         self.program_download_btn.setEnabled(True)

@@ -25,6 +25,7 @@ from videocaptioner.config import (
 )
 from videocaptioner.core.constant import INFOBAR_DURATION_FOREVER
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.components.DonateDialog import DonateDialog
 from videocaptioner.ui.thread.version_checker_thread import VersionChecker
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
@@ -139,9 +140,13 @@ class MainWindow(FluentWindow):
             self,
         )
         w.yesButton.setText(self.tr("打开 GitHub"))
-        w.cancelButton.setText(self.tr("取消"))
+        w.cancelButton.setText(self.tr("打赏作者"))
         if w.exec():
             QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL))
+        else:
+            # 点击「打赏作者」时打开打赏对话框（单张打赏图片）
+            donate_dialog = DonateDialog(self)
+            donate_dialog.exec_()
 
     def onNewVersion(self, version, update_required, update_info, download_url):
         """新版本提示"""
