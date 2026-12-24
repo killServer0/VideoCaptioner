@@ -81,6 +81,10 @@ DEFAULTS: Dict[str, Any] = {
         "public_daily_limit": 30,
         "public_thread_num": 5,
         "public_batch_size": 10,
+        # "old-day" selects the 旧日专用通道 (local DSH Jet Hub OpenAI-compatible gateway).
+        "old_day_api_base": "http://127.0.0.1:8326/v1",
+        "old_day_api_key": "",
+        "old_day_model": "deepseek-official/deepseek-v4-pro",
     },
     "whisper_api": {
         "api_key": "",
@@ -244,6 +248,10 @@ def build_config(
     from videocaptioner.core.llm.public_service import apply_public_service
 
     apply_public_service(config)
+    # Resolve the 旧日专用通道 (local DSH Jet Hub gateway; old_day_* -> api_base/key/model)
+    from videocaptioner.core.llm.old_day_channel import apply_old_day_channel
+
+    apply_old_day_channel(config)
     return config
 
 

@@ -31,6 +31,7 @@ class TaskFactory:
         service is PUBLIC *and* still points at the configured public endpoint,
         the user's thread/batch values are clamped to the PUBLIC caps.
         """
+        from videocaptioner.core.llm.old_day_channel import read_dsh_gateway_key
         from videocaptioner.core.llm.public_service import (
             effective_public_limits,
             is_default_public_endpoint,
@@ -46,6 +47,7 @@ class TaskFactory:
             LLMServiceEnum.GEMINI: (cfg.gemini_api_base, cfg.gemini_api_key, cfg.gemini_model),
             LLMServiceEnum.CHATGLM: (cfg.chatglm_api_base, cfg.chatglm_api_key, cfg.chatglm_model),
             LLMServiceEnum.PUBLIC: (cfg.public_api_base, cfg.public_api_key, cfg.public_model),
+            LLMServiceEnum.OLD_DAY: (cfg.old_day_api_base, cfg.old_day_api_key, cfg.old_day_model),
         }
         pair = service_table.get(current_service)
         if pair is None:
@@ -56,6 +58,11 @@ class TaskFactory:
             is_public = current_service == LLMServiceEnum.PUBLIC and is_default_public_endpoint(
                 str(base_url)
             )
+            if current_service == LLMServiceEnum.OLD_DAY:
+                # 旧日专用通道：密钥属于本机 DSH，不预置在应用配置里。
+                # 用户没在设置页填时，自动按环境变量 / $DSH_HOME/openai-gateway/api-key 读取。
+                if not str(api_key or "").strip():
+                    api_key = read_dsh_gateway_key() or ""
 
         thread_num = int(cfg.thread_num.value)
         batch_size = int(cfg.batch_size.value)

@@ -33,6 +33,10 @@ from videocaptioner.core.entities import (
     VideoQualityEnum,
     WhisperModelEnum,
 )
+from videocaptioner.core.llm.old_day_channel import (
+    OLD_DAY_DEFAULT_BASE_URL,
+    OLD_DAY_DEFAULT_MODEL,
+)
 from videocaptioner.core.llm.public_service import (
     PUBLIC_API_KEY,
     PUBLIC_BASE_URL,
@@ -147,6 +151,13 @@ class Config(QConfig):
     public_batch_size = ConfigItem(
         "LLM", "Public_BatchSize", PUBLIC_BATCH_SIZE, RangeValidator(1, 100)
     )
+
+    # 旧日专用通道：DSH（DeepSeek Harness）Jet Hub 插件的本机 OpenAI 兼容网关。
+    # 密钥不内置：默认空串，由用户在设置页「从本机 DSH 读取」/粘贴「复制密钥」得到；
+    # 未填写时任务/检查连接会按 $DSH_HOME/openai-gateway/api-key 或环境变量自动读取。
+    old_day_model = ConfigItem("LLM", "OldDay_Model", OLD_DAY_DEFAULT_MODEL)
+    old_day_api_key = ConfigItem("LLM", "OldDay_API_Key", "")
+    old_day_api_base = ConfigItem("LLM", "OldDay_API_Base", OLD_DAY_DEFAULT_BASE_URL)
 
     # ------------------- 翻译配置 -------------------
     translator_service = OptionsConfigItem(

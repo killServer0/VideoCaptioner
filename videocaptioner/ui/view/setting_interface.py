@@ -39,6 +39,12 @@ from videocaptioner.core.constant import (
 from videocaptioner.core.entities import LLMServiceEnum, TranscribeModelEnum, TranslatorServiceEnum
 from videocaptioner.core.llm import check_whisper_connection
 from videocaptioner.core.llm.check_llm import check_llm_connection, get_available_models
+from videocaptioner.core.llm.old_day_channel import (
+    OLD_DAY_DEFAULT_BASE_URL,
+    OLD_DAY_DEFAULT_MODELS,
+    read_dsh_gateway_key,
+    resolve_dsh_gateway_base_url,
+)
 from videocaptioner.core.llm.public_service import (
     default_usage_store,
     is_default_public_endpoint,
@@ -48,6 +54,7 @@ from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
+from videocaptioner.ui.components.OldDayChannelInfoCard import OldDayChannelInfoCard
 from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
 
 
@@ -308,7 +315,7 @@ class SettingInterface(ScrollArea):
             cfg.llm_service,
             FIF.ROBOT,
             self.tr("LLM 提供商"),
-            self.tr("选择大模型提供商，用于字幕断句、优化、翻译"),
+            self.tr("选择大模型提供商，用于字幕断句、优化、翻译；「旧日专用通道」= 本机 DSH Jet Hub 网关，获取方式见选中后的说明卡片"),
             texts=[service.value for service in cfg.llm_service.validator.options],  # type: ignore
             parent=self.llmGroup,
         )
@@ -405,6 +412,16 @@ class SettingInterface(ScrollArea):
                 "default_base": "https://ddg.bkfeng.top/v1",
                 "default_models": ["gpt-4o-mini"],
             },
+            # 旧日专用通道：DSH（DeepSeek Harness）里 Jet Hub 插件的本机 OpenAI 兼容网关。
+            # 地址/模型为默认值可改；密钥不内置（配置文件里默认空，用时从本机 DSH 读或由用户粘贴）。
+            LLMServiceEnum.OLD_DAY: {
+                "prefix": "old_day",
+                "api_key_cfg": cfg.old_day_api_key,
+                "api_base_cfg": cfg.old_day_api_base,
+                "model_cfg": cfg.old_day_model,
+                "default_base": OLD_DAY_DEFAULT_BASE_URL,
+                "default_models": list(OLD_DAY_DEFAULT_MODELS),
+            },
         }
 
         # 创建服务配置映射
@@ -419,8 +436,16 @@ class SettingInterface(ScrollArea):
                 config["api_key_cfg"],
                 FIF.FINGERPRINT,
                 self.tr("API Key"),
-                self.tr(f"输入您的 {service.value} API Key"),
-                "sk-" if service != LLMServiceEnum.OLLAMA else "",
+                (
+                    self.tr("留空会自动读取本机 DSH 密钥；也可在 DSH Jet Hub「网关」弹窗点「复制密钥」后粘贴")
+                    if service == LLMServiceEnum.OLD_DAY
+                    else self.tr(f"输入您的 {service.value} API Key")
+                ),
+                (
+                    "粘贴 DSH 网关密钥（43 位随机字符）"
+                    if service == LLMServiceEnum.OLD_DAY
+                    else ("sk-" if service != LLMServiceEnum.OLLAMA else "")
+                ),
                 self.llmGroup,
             )
             setattr(self, f"{prefix}_api_key_card", api_key_card)
@@ -442,6 +467,7 @@ class SettingInterface(ScrollArea):
                 LLMServiceEnum.OLLAMA,
                 LLMServiceEnum.LM_STUDIO,
                 LLMServiceEnum.PUBLIC,
+                LLMServiceEnum.OLD_DAY,
             ]:
                 api_base_card.lineEdit.setReadOnly(True)
 
@@ -509,6 +535,23 @@ class SettingInterface(ScrollArea):
             card.setVisible(False)
         self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] = (
             self.llm_service_configs[LLMServiceEnum.PUBLIC]["cards"] + self.public_extra_cards
+        )
+
+        # 旧日专用通道：下方说明卡片（讲清 API 请求地址 / API Key 从哪里获取）+ 一个自动读取按钮。
+        # 和其它卡片一样通过 addSettingCard 加入布局（见 __initLayout），不要直接往 group.layout() 塞。
+        self.oldDayInfoCard = OldDayChannelInfoCard(self.llmGroup)
+        self.oldDayFetchKeyCard = PushSettingCard(
+            self.tr("从本机 DSH 读取"),
+            FIF.SYNC,
+            self.tr("自动填入网关地址与 API Key"),
+            self.tr("读取 DSH Jet Hub 网关的地址与本机密钥（环境变量或 api-key 文件）并填入上方"),
+            self.llmGroup,
+        )
+        self.oldDayExtraCards = [self.oldDayFetchKeyCard, self.oldDayInfoCard]
+        for card in self.oldDayExtraCards:
+            card.setVisible(False)
+        self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] = (
+            self.llm_service_configs[LLMServiceEnum.OLD_DAY]["cards"] + self.oldDayExtraCards
         )
 
         # 创建检查连接卡片
@@ -718,6 +761,9 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
+        # 旧日专用通道的说明卡片放在整个 LLM 组的最下方（选中该通道时显示）
+        for card in getattr(self, "oldDayExtraCards", []):
+            self.llmGroup.addSettingCard(card)
 
         # 将所有组添加到布局
         self.expandLayout.setSpacing(28)
@@ -752,6 +798,8 @@ class SettingInterface(ScrollArea):
 
         # 检查 LLM 连接
         self.checkLLMConnectionCard.clicked.connect(self.checkLLMConnection)
+        # 旧日专用通道：从本机 DSH 读取网关地址与密钥
+        self.oldDayFetchKeyCard.clicked.connect(self.fillOldDayChannelFromDsh)
         # 公益模型设置变化时刷新额度/并发展示
         for config_item in (
             cfg.public_daily_limit,
@@ -759,7 +807,9 @@ class SettingInterface(ScrollArea):
             cfg.public_batch_size,
             cfg.public_api_base,
         ):
-            config_item.valueChanged.connect(lambda *_: self._refresh_public_quota_label())
+            # 用绑定方法而不是捕获 self 的 lambda：SettingInterface 销毁时 PyQt 会自动断开
+            # QObject 绑定方法，否则全局 cfg 信号会调用到已删除的界面对象（崩溃）。
+            config_item.valueChanged.connect(self._on_public_setting_changed)
         self._refresh_public_quota_label()
 
         # 检查 Whisper 连接
@@ -872,6 +922,29 @@ class SettingInterface(ScrollArea):
         if not service_config:
             return
 
+        # 旧日专用通道：API Key 留空时自动从本机 DSH 读取（环境变量 / $DSH_HOME/openai-gateway/api-key）
+        if current_service == LLMServiceEnum.OLD_DAY and not service_config["api_key"].lineEdit.text().strip():
+            local_key = read_dsh_gateway_key()
+            if local_key:
+                cfg.set(cfg.old_day_api_key, local_key)
+                InfoBar.info(
+                    self.tr("已从本机 DSH 读取网关密钥"),
+                    self.tr("API Key 已自动填入，正在检查连接…"),
+                    duration=INFOBAR_DURATION_SUCCESS,
+                    parent=self,
+                )
+            else:
+                InfoBar.warning(
+                    self.tr("旧日专用通道还没有 API Key"),
+                    self.tr(
+                        "请打开 DSH → Jet Hub →「网关」弹窗，点「复制密钥」后粘贴到上方 API Key；"
+                        "或点「从本机 DSH 读取」。"
+                    ),
+                    duration=INFOBAR_DURATION_WARNING,
+                    parent=self,
+                )
+                return
+
         api_base = (
             service_config["api_base"].lineEdit.text()
             if service_config["api_base"]
@@ -900,6 +973,30 @@ class SettingInterface(ScrollArea):
         self.connection_thread.finished.connect(self.onConnectionCheckFinished)
         self.connection_thread.error.connect(self.onConnectionCheckError)
         self.connection_thread.start()
+
+    def fillOldDayChannelFromDsh(self):
+        """旧日专用通道：从本机 DSH 读取 Jet Hub 网关的实际地址与 API Key 并填入配置。"""
+        base_url = resolve_dsh_gateway_base_url()
+        local_key = read_dsh_gateway_key()
+        cfg.set(cfg.old_day_api_base, base_url)
+        if local_key:
+            cfg.set(cfg.old_day_api_key, local_key)
+            InfoBar.success(
+                self.tr("已读取本机 DSH 网关配置"),
+                self.tr(f"Base URL：{base_url}；API Key 已填入（{len(local_key)} 位）。请点「检查连接」验证并拉取模型列表。"),
+                duration=INFOBAR_DURATION_SUCCESS,
+                parent=self,
+            )
+        else:
+            InfoBar.warning(
+                self.tr("没读到本机 DSH 网关密钥"),
+                self.tr(
+                    "请确认 DSH 正在运行、Jet Hub 的「启用本机网关」已打开；"
+                    "也可在 DSH → Jet Hub →「网关」弹窗点「复制密钥」后手动粘贴到上方 API Key。"
+                ),
+                duration=INFOBAR_DURATION_WARNING,
+                parent=self,
+            )
 
     def onConnectionCheckError(self, message):
         """处理连接检查错误事件"""
@@ -992,11 +1089,21 @@ class SettingInterface(ScrollArea):
                 self._refresh_public_quota_label()
 
         # 更新布局
+        # ExpandLayout 只在 setGeometry 时重排卡片：新加入/重新显示的服务卡片（尤其带自定义高度的
+        # 说明卡片）需要让 cardLayout 重新走一次布局，否则它们的几何位置停留在旧值，会和相邻卡片重叠。
+        # 这里只调 adjustSize() 不够（宽度未变时 setGeometry 是 no-op），需要显式 activate()。
         self.llmGroup.adjustSize()
+        self.llmGroup.cardLayout.activate()
         self.expandLayout.update()
+
+    def _on_public_setting_changed(self, *_):
+        """公益模型相关配置变化时刷新说明标签。"""
+        self._refresh_public_quota_label()
 
     def _refresh_public_quota_label(self):
         """Update the PUBLIC quota summary shown above its settings."""
+        if not self._qt_object_alive(self) or not self._qt_object_alive(self.public_quota_label):
+            return
         try:
             limit = int(cfg.public_daily_limit.value)
             store = default_usage_store()
@@ -1010,9 +1117,21 @@ class SettingInterface(ScrollArea):
                 )
             if not is_default_public_endpoint(str(cfg.public_api_base.value)):
                 text += self.tr("（已自定义端点，不占用公益额度）")
-            self.public_quota_label.setText(text)
+            if self._qt_object_alive(self.public_quota_label):
+                self.public_quota_label.setText(text)
         except Exception:
-            self.public_quota_label.setText("")
+            if self._qt_object_alive(self.public_quota_label):
+                self.public_quota_label.setText("")
+
+    @staticmethod
+    def _qt_object_alive(obj) -> bool:
+        """Return False once the underlying C++ QObject has been deleted."""
+        try:
+            from PyQt5 import sip
+
+            return not sip.isdeleted(obj)
+        except Exception:
+            return True
 
     def __onTranslatorServiceChanged(self, service):
         openai_cards = [

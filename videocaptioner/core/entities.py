@@ -112,6 +112,9 @@ class LLMServiceEnum(Enum):
     GEMINI = "Gemini"
     CHATGLM = "ChatGLM"
     PUBLIC = "软件公益模型"
+    # 改版新增：走 DSH（DeepSeek Harness）里 Jet Hub 插件的本机 OpenAI 兼容网关
+    # （http://127.0.0.1:8326/v1，Bearer 密钥由 DSH 在本机生成/提供）
+    OLD_DAY = "旧日专用通道"
 
 
 class SplitTypeEnum(Enum):
