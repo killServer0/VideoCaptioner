@@ -10,6 +10,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 VIDEOCAPTIONER = ROOT / "videocaptioner"
+# Keep the QApplication alive for the whole module: if it is garbage-collected,
+# qfluentwidgets ConfigItems created under it are deleted too (breaks later GUI tests).
+_QT_APP = None
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +197,11 @@ class TestSubtitleThreadLlmJudgement:
         from videocaptioner.core.entities import SubtitleConfig, SubtitleTask
         from videocaptioner.ui.thread import subtitle_thread as st_mod
 
-        app = QApplication.instance() or QApplication([])
+        global _QT_APP
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication([])
+        _QT_APP = app
         text = "大家好今天我们带来的是一款字幕工具它可以把长句子自动拆成适合阅读的短句"
         src = tmp_path / "in.srt"
         src.write_text("1\n00:00:01,000 --> 00:00:09,000\n" + text + "\n", encoding="utf-8")
