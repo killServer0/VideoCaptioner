@@ -8,6 +8,17 @@ import sys
 def main():
     import traceback
 
+    # r7：崩溃自动重启时看门狗会带 --resume-job <id> 拉起本程序；先摘掉自定义参数，
+    # 避免传给 QApplication（未识别的参数可能被 Qt 当作警告或误解析）。
+    resume_job_id = None
+    if "--resume-job" in sys.argv:
+        idx = sys.argv.index("--resume-job")
+        if idx + 1 < len(sys.argv):
+            resume_job_id = sys.argv[idx + 1]
+            del sys.argv[idx : idx + 2]
+        else:
+            del sys.argv[idx]
+
     # The GUI must never show a console window: hide any console the current
     # interpreter may have (python.exe) and make every child process console-less.
     from videocaptioner.core.utils.console import (
@@ -91,8 +102,27 @@ def main():
     my_translator.load(str(TRANSLATIONS_PATH / f"VideoCaptioner_{locale.name()}.qm"))
     app.installTranslator(my_translator)
 
-    w = MainWindow()
+    w = MainWindow(resume_job_id=resume_job_id)
     w.show()
+
+    # r7：正常退出（托盘退出 / 冒烟测试 app.quit）时写 clean_exit 标记；
+    # 崩溃时不会走到这里，看门狗据此 + 任务日志重新拉起续跑。
+    try:
+        from videocaptioner.core.utils import job_journal, watchdog
+
+        app.aboutToQuit.connect(job_journal.mark_clean_exit)
+        if (
+            os.environ.get("VIDEOCAPTIONER_NO_WATCHDOG")
+            or os.environ.get("VIDEOCAPTIONER_SMOKE_EXIT_MS")
+            or os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            logger.info("Watchdog disabled for this run (tests/smoke)")
+        else:
+            wid = watchdog.spawn_watchdog(os.getpid(), sys.executable, resume=True)
+            if wid:
+                logger.info("Crash watchdog started (pid=%s)", wid)
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed to start crash watchdog")
 
     # Smoke-test hook: when VIDEOCAPTIONER_SMOKE_EXIT_MS is set, quit cleanly
     # after showing the window for a moment (used by packaged GUI checks).

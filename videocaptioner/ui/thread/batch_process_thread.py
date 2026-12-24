@@ -15,6 +15,7 @@
   不 terminate()、不动别的任务，也不用清空队列来“停一个任务”。
 """
 
+import os
 import threading
 import time
 from typing import Dict, List, Optional
@@ -26,6 +27,7 @@ from videocaptioner.core.entities import (
     BatchTaskType,
     TranscribeTask,
 )
+from videocaptioner.core.utils import job_journal
 from videocaptioner.core.utils.cancel import TaskCancelledError
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.task_factory import TaskFactory
@@ -64,6 +66,10 @@ class BatchTask:
         # 协作式取消标志：工作线程在每个检查点看到它就抛 TaskCancelledError
         self.cancel_event = threading.Event()
         self.cancel_requested_at: Optional[float] = None
+        # r7 崩溃续跑：从任务日志恢复时记录上次进行到哪一步及中间产物路径；
+        # 正常新建的任务这两个字段为空（从头跑）。
+        self.resume_stage: str = ""
+        self.resume_payload: dict = {}
 
     def is_running(self) -> bool:
         return self.status == BatchTaskStatus.RUNNING
@@ -121,8 +127,70 @@ class BatchProcessThread(QThread):
         self.factory = TaskFactory()
         self.is_running = False
         self._quitting = False
+        # 崩溃续跑日志开关：只有主程序（BatchProcessInterface）开启；
+        # 单独构造调度器的单元测试/脚本不写用户任务日志。
+        self._journal_enabled = False
         self.max_concurrent_tasks = self._read_concurrency_from_settings()
         self._cancel_grace = CANCEL_GRACE_SECONDS
+
+    # ---------------- 任务日志（崩溃续跑） ----------------
+
+    def enable_journal(self, enabled: bool = True) -> None:
+        """打开/关闭任务日志持久化（BatchProcessInterface 创建时打开）。"""
+        self._journal_enabled = enabled
+
+    @staticmethod
+    def _journal_id(batch_task: BatchTask) -> str:
+        return f"batch:{batch_task.task_type.value}:{batch_task.file_path}"
+
+    @staticmethod
+    def _journal_base_payload(batch_task: BatchTask) -> dict:
+        return {
+            "file_path": batch_task.file_path,
+            "task_type": batch_task.task_type.value,
+        }
+
+    def _journal_begin(self, batch_task: BatchTask) -> None:
+        if not self._journal_enabled:
+            return
+        try:
+            stage = getattr(batch_task, "resume_stage", "") or (
+                job_journal.STAGE_SUBTITLE
+                if batch_task.task_type == BatchTaskType.SUBTITLE
+                else job_journal.STAGE_TRANSCRIBE
+            )
+            payload = self._journal_base_payload(batch_task)
+            resume_payload = getattr(batch_task, "resume_payload", None)
+            if stage != job_journal.STAGE_TRANSCRIBE and isinstance(resume_payload, dict):
+                payload.update(resume_payload)
+            job_journal.begin_job(
+                self._journal_id(batch_task), job_journal.KIND_BATCH, stage, payload
+            )
+        except Exception:  # noqa: BLE001 - 日志失败不能影响任务本身
+            logger.exception("写入批量任务日志失败: %s", batch_task.file_path)
+
+    def _journal_update(self, batch_task: BatchTask, stage: str, **extra) -> None:
+        if not self._journal_enabled:
+            return
+        try:
+            payload = self._journal_base_payload(batch_task)
+            payload.update({k: v for k, v in extra.items() if v is not None})
+            job_journal.update_job(self._journal_id(batch_task), stage=stage, payload=payload)
+        except Exception:  # noqa: BLE001
+            logger.exception("更新批量任务日志失败: %s", batch_task.file_path)
+
+    def _journal_finish(self, batch_task: BatchTask, status: BatchTaskStatus) -> None:
+        if not self._journal_enabled:
+            return
+        try:
+            final = {
+                BatchTaskStatus.COMPLETED: "done",
+                BatchTaskStatus.FAILED: "failed",
+                BatchTaskStatus.CANCELLED: "cancelled",
+            }.get(status, "failed")
+            job_journal.finish_job(self._journal_id(batch_task), final)
+        except Exception:  # noqa: BLE001
+            logger.exception("结束批量任务日志失败: %s", batch_task.file_path)
 
     # ---------------- 配置 ----------------
 
@@ -167,6 +235,7 @@ class BatchProcessThread(QThread):
             self._bridges.pop(task.file_path, None)
             self.current_tasks[task.file_path] = task
             self._pending.append(task)
+        self._journal_begin(task)
         self._ensure_started()
 
     def _ensure_started(self) -> None:
@@ -274,6 +343,12 @@ class BatchProcessThread(QThread):
         self.task_progress.emit(batch_task.file_path, 0, str(BatchTaskStatus.RUNNING))
         logger.info("开始任务：%s（%s）", batch_task.file_path, batch_task.task_type)
         try:
+            # ---- r7 崩溃续跑：若上次已做到字幕/合成阶段且中间产物仍在，从该阶段继续 ----
+            resume_stage = getattr(batch_task, "resume_stage", "") or ""
+            resume_payload = getattr(batch_task, "resume_payload", None) or {}
+            if resume_stage and self._try_resume_from_stage(batch_task, resume_stage, resume_payload):
+                return
+
             if batch_task.task_type == BatchTaskType.TRANSCRIBE:
                 self._handle_transcribe_task(batch_task)
             elif batch_task.task_type == BatchTaskType.SUBTITLE:
@@ -290,6 +365,42 @@ class BatchProcessThread(QThread):
             logger.exception("处理任务失败: %s", e)
             batch_task.error_message = str(e)
             self._finalize(batch_task, BatchTaskStatus.FAILED)
+
+    def _try_resume_from_stage(self, batch_task: BatchTask, stage: str, payload: dict) -> bool:
+        """从上次中断的阶段继续。成功接管返回 True；数据缺失/文件已不存在返回 False（调用方从头跑）。"""
+        batch_task.resume_stage = ""
+        batch_task.resume_payload = {}
+        try:
+            if stage == job_journal.STAGE_SYNTHESIS and batch_task.task_type == BatchTaskType.FULL_PROCESS:
+                video_path = payload.get("video_path")
+                subtitle_path = payload.get("subtitle_path")
+                if video_path and subtitle_path and os.path.exists(video_path) and os.path.exists(subtitle_path):
+                    logger.info("续跑（合成阶段）：%s", batch_task.file_path)
+                    synthesis_task = self.factory.create_synthesis_task(video_path, subtitle_path)
+                    self._launch(batch_task, VideoSynthesisThread(synthesis_task), "synthesis", stage="last")
+                    return True
+            elif stage == job_journal.STAGE_SUBTITLE and batch_task.task_type in (
+                BatchTaskType.TRANS_SUB,
+                BatchTaskType.FULL_PROCESS,
+            ):
+                transcribe_output = payload.get("transcribe_output")
+                if transcribe_output and os.path.exists(transcribe_output):
+                    logger.info("续跑（字幕阶段）：%s", batch_task.file_path)
+                    if batch_task.task_type == BatchTaskType.TRANS_SUB:
+                        subtitle_task = self.factory.create_subtitle_task(
+                            transcribe_output, need_next_task=True
+                        )
+                    else:
+                        subtitle_task = self.factory.create_subtitle_task(
+                            transcribe_output, batch_task.file_path, need_next_task=True
+                        )
+                    self._launch(batch_task, SubtitleThread(subtitle_task), "subtitle", stage="second")
+                    return True
+        except Exception as e:  # noqa: BLE001 - 续跑失败退回从头跑
+            logger.warning("续跑失败，将从头上开始：%s（%s）", batch_task.file_path, e)
+        # 中间产物不存在：把日志阶段退回起点
+        self._journal_begin(batch_task)
+        return False
 
     def _bridge_for(self, batch_task: BatchTask) -> _TaskBridge:
         bridge = self._bridges.get(batch_task.file_path)
@@ -401,6 +512,12 @@ class BatchProcessThread(QThread):
                     batch_task.file_path,
                     need_next_task=True,
                 )
+            # 转录产物已落盘：日志推进到字幕阶段，崩溃后可直接从字幕继续
+            self._journal_update(
+                batch_task,
+                job_journal.STAGE_SUBTITLE,
+                transcribe_output=str(task.output_path),
+            )
             # 字幕阶段：TRANS_SUB 是第二段（50-100），FULL_PROCESS 是中段（33-66）
             self._launch(batch_task, SubtitleThread(subtitle_task), "subtitle", stage="second")
         except TaskCancelledError:
@@ -428,6 +545,13 @@ class BatchProcessThread(QThread):
         # FULL_PROCESS：字幕完成后合成视频
         try:
             batch_task.progress = max(batch_task.progress, 66)
+            # 字幕产物已落盘：日志推进到合成阶段，崩溃后可直接从合成继续
+            self._journal_update(
+                batch_task,
+                job_journal.STAGE_SYNTHESIS,
+                video_path=video_path,
+                subtitle_path=subtitle_path,
+            )
             synthesis_task = self.factory.create_synthesis_task(video_path, subtitle_path)
             self._launch(batch_task, VideoSynthesisThread(synthesis_task), "synthesis", stage="last")
         except Exception as e:  # noqa: BLE001
@@ -460,6 +584,7 @@ class BatchProcessThread(QThread):
             batch_task.progress = 0
             self._notify_cancelled(batch_task)
         self._detach_thread(batch_task)
+        self._journal_finish(batch_task, status)
 
     def _notify_completed(self, batch_task: BatchTask) -> None:
         self.task_completed.emit(batch_task.file_path)
@@ -525,6 +650,7 @@ class BatchProcessThread(QThread):
             if task.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING):
                 task.status = BatchTaskStatus.CANCELLED
                 task.progress = 0
+                self._journal_finish(task, BatchTaskStatus.CANCELLED)
         self.threads.clear()
         self._bridges.clear()
         with self._lock:

@@ -73,8 +73,13 @@ class OldDayChannelInfoCard(CardWidget):
         self.arrowButton.clicked.connect(self.toggle)
         self.hBoxLayout.addWidget(self.arrowButton, 0, Qt.AlignVCenter)
 
-        # ---------------- body (children of self, hidden while collapsed) ----------------
-        self.titleBody = StrongBodyLabel(self.tr("旧日专用通道说明：API 请求地址与 API Key 从哪里获取"), self)
+        # ---------------- body container ----------------
+        # r7：正文全部放在独立的 body 容器里，容器固定在头部下方的区域（y >= HEADER_HEIGHT）。
+        # 这样无论正文多少行、卡片多高，都不会画到头部行上（以前正文 label 直接是 self 的子控件，
+        # 某些时机（展开瞬间 / 主题切换 / resize）会盖住头部标题和按钮）。
+        self.body = QWidget(self)
+        self.body.setObjectName("oldDayInfoBody")
+        self.titleBody = StrongBodyLabel(self.tr("旧日专用通道说明：API 请求地址与 API Key 从哪里获取"), self.body)
         self.subtitleLabel = self._body_label(
             self.tr(
                 "本通道 = DSH（DeepSeek Harness）中 Jet Hub 插件的「本机 OpenAI 兼容网关」："
@@ -146,10 +151,10 @@ class OldDayChannelInfoCard(CardWidget):
 
     # ------------------------------------------------------------------ builders
     def _section_label(self, text: str) -> StrongBodyLabel:
-        return StrongBodyLabel(text, self)
+        return StrongBodyLabel(text, self.body)
 
     def _body_label(self, text: str) -> BodyLabel:
-        label = BodyLabel(text, self)
+        label = BodyLabel(text, self.body)
         label.setWordWrap(True)
         label.setTextInteractionFlags(label.textInteractionFlags() | 0x0001)  # TextSelectableByMouse
         return label
@@ -182,6 +187,7 @@ class OldDayChannelInfoCard(CardWidget):
         if expanded == self._expanded:
             return
         self._expanded = expanded
+        self.body.setVisible(expanded)
         for label in self._body_widgets:
             label.setVisible(expanded)
         self.arrowButton.set_expanded(expanded)
@@ -201,15 +207,17 @@ class OldDayChannelInfoCard(CardWidget):
 
     def _layout_header(self) -> None:
         """头部固定在卡片顶部，占满整行宽度、高 HEADER_HEIGHT。"""
-        self.header.setGeometry(0, 0, self.width(), HEADER_HEIGHT)
+        self.header.setGeometry(0, 0, max(0, self.width()), HEADER_HEIGHT)
         self.header.raise_()
 
     def _relayout(self) -> int:
         """展开态：按当前宽度逐段算换行高度并摆放，更新自身高度。返回正文总高度。"""
         inner = self.body_width()
         self._body_width_used = inner
-        self._layout_header()
-        y = HEADER_HEIGHT + PADDING_TOP
+        width = max(0, self.width())
+        # body 容器只占头部下方的区域；label 几何相对 body（y=0 即卡片 y=HEADER_HEIGHT）
+        self.body.setGeometry(0, HEADER_HEIGHT, width, max(0, self.height() - HEADER_HEIGHT))
+        y = PADDING_TOP
         for label, gap_before in self._blocks:
             y += gap_before
             if label.wordWrap():
@@ -220,7 +228,10 @@ class OldDayChannelInfoCard(CardWidget):
                 h = label.sizeHint().height()
             label.setGeometry(PADDING_X, y, inner, h)
             y += h + GAP
-        total = y - GAP + PADDING_BOTTOM  # 卡片总高度（含头部）
+        body_h = y - GAP + PADDING_BOTTOM  # 正文容器高度
+        total = HEADER_HEIGHT + body_h  # 卡片总高度（含头部）
+        self.body.setGeometry(0, HEADER_HEIGHT, width, body_h)
+        self._layout_header()
         if total != self.height():
             self.setFixedHeight(total)
         return total
@@ -230,6 +241,8 @@ class OldDayChannelInfoCard(CardWidget):
         if self.width() >= 240:
             self._layout_header()
         if not self._expanded or self.width() < 240:
+            if self.width() >= 240:
+                self.body.setGeometry(0, HEADER_HEIGHT, self.width(), max(0, self.height() - HEADER_HEIGHT))
             return
         inner = self.width() - 2 * PADDING_X
         if inner != self._body_width_used:
@@ -237,10 +250,14 @@ class OldDayChannelInfoCard(CardWidget):
             new = self._relayout()
             if new != old:
                 self.expandedChanged.emit(True)
+        else:
+            self.body.setGeometry(0, HEADER_HEIGHT, self.width(), max(0, self.height() - HEADER_HEIGHT))
 
     def showEvent(self, e) -> None:  # type: ignore[no-untyped-def]
         super().showEvent(e)
         self._layout_header()
+        if self._expanded:
+            self._relayout()
 
     def sizeHint(self) -> QSize:
         return QSize(600, self.height())
