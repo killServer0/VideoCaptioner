@@ -96,7 +96,10 @@ class TestCollapsibleHeaderR5:
             card.setExpanded(True)
             _qapp().processEvents()
             assert card.header.y() == 0 and card.header.height() == HEADER_HEIGHT
-            assert card.titleBody.geometry().y() >= HEADER_HEIGHT
+            # r7：正文放在独立 body 容器里（容器在头部下方）；用卡片坐标验证不覆盖头部
+            assert card.titleBody.mapTo(card, card.titleBody.rect().topLeft()).y() >= HEADER_HEIGHT
+            for lab in card._body_widgets:
+                assert lab.mapTo(card, lab.rect().topLeft()).y() >= HEADER_HEIGHT, lab.text()[:12]
             assert card.height() > 300
             card.setExpanded(False)
             assert card.height() == HEADER_HEIGHT

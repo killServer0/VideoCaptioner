@@ -335,7 +335,15 @@ class TestBrandingAndLinks:
         assert "UPSTREAM_REPO_URL" in text
         # Help / feedback / update cards take fork URLs from config constants
         assert "HELP_URL" in text and "FEEDBACK_URL" in text and "RELEASE_URL" in text
-        assert "webbrowser.open(RELEASE_URL)" in text
+        # r7: "检查更新" no longer just opens the Releases web page in a browser; it runs a real
+        # self-update (GitHub latest release -> download -> verify -> silent install). The manual
+        # Releases link is still the fallback shown in the updater failure message.
+        assert "webbrowser.open(RELEASE_URL)" not in text
+        assert "fetch_latest_update" in text
+        assert "UpdateDialog" in text
+        from videocaptioner.config import RELEASE_URL as _rel
+
+        assert _rel == "https://github.com/killServer0/VideoCaptioner/releases"
 
     def test_ass_header_keeps_original_attribution(self):
         # GPL-3.0: original copyright/notice in generated ASS files stays intact.

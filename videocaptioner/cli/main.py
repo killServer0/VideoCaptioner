@@ -11,6 +11,7 @@ Commands:
     synthesize   Burn subtitles into video
     process      Full pipeline (transcribe → optimize → translate → synthesize)
     download     Download online video (YouTube, Bilibili, etc.)
+    watchdog     Watch a GUI process and auto-restart after a crash (internal)
     config       Manage configuration
 """
 
@@ -509,6 +510,20 @@ def _build_doctor_parser(subparsers) -> None:
     p.set_defaults(func=_run_doctor)
 
 
+def _build_watchdog_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "watchdog",
+        help="Watch a GUI process and auto-restart it after a crash",
+        description="Internal crash watchdog: waits for the parent GUI process; "
+        "if it exits abnormally with pending jobs, relaunches it with --resume-job.",
+    )
+    p.add_argument("--parent-pid", type=int, required=True, help="GUI process pid to watch")
+    p.add_argument("--app-exe", default="", help="Executable to relaunch (default: current interpreter)")
+    p.add_argument("--no-resume", action="store_true", help="Do not relaunch automatically")
+    p.add_argument("--poll", type=float, default=1.0, help="Poll interval in seconds")
+    p.set_defaults(func=_run_watchdog)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="videocaptioner",
@@ -530,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     _build_config_parser(subparsers)
     _build_doctor_parser(subparsers)
     _build_style_parser(subparsers)
+    _build_watchdog_parser(subparsers)
 
     return parser
 
@@ -698,6 +714,17 @@ def _run_gui(_args: argparse.Namespace) -> int:
         return EXIT.DEPENDENCY_MISSING
     gui_main()
     return EXIT.SUCCESS
+
+
+def _run_watchdog(args: argparse.Namespace) -> int:
+    from videocaptioner.core.utils.watchdog import run_watchdog
+
+    return run_watchdog(
+        args.parent_pid,
+        args.app_exe or sys.executable,
+        resume=not args.no_resume,
+        poll_seconds=args.poll,
+    )
 
 
 def _run_subtitle(args: argparse.Namespace) -> int:

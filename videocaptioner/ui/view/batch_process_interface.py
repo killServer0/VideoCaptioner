@@ -52,6 +52,8 @@ class BatchProcessInterface(QWidget):
         self.setWindowTitle(self.tr("批量处理"))
         self.setAcceptDrops(True)
         self.batch_thread = BatchProcessThread()
+        # r7：打开任务日志，崩溃后主窗口据此恢复未完成的批量任务
+        self.batch_thread.enable_journal(True)
 
         self.init_ui()
         self.setup_connections()
@@ -308,6 +310,44 @@ class BatchProcessInterface(QWidget):
         font.setBold(True)
         status.setFont(font)
         self.task_table.setItem(row, 2, status)
+
+    def restore_pending_jobs(self, jobs) -> int:
+        """恢复上次异常退出时未完成的批量任务；返回成功恢复的数量。
+
+        只恢复 running 状态的批量日志（等待中/处理中）；已完成的不会重复。
+        能从字幕/合成阶段继续的，会把 resume_stage/payload 交给调度器跳过已完成阶段。
+        """
+        from videocaptioner.core.utils import job_journal
+        from videocaptioner.ui.thread.batch_process_thread import BatchTask, BatchTaskType
+
+        restored = 0
+        for job in jobs:
+            if getattr(job, "kind", "") != job_journal.KIND_BATCH:
+                continue
+            payload = dict(getattr(job, "payload", {}) or {})
+            file_path = payload.get("file_path")
+            task_type_text = payload.get("task_type")
+            if not file_path or not task_type_text:
+                continue
+            try:
+                task_type = BatchTaskType(task_type_text)
+            except ValueError:
+                job_journal.finish_job(job.id, "failed")
+                continue
+            if not os.path.exists(file_path):
+                job_journal.finish_job(job.id, "failed")
+                continue
+            if self._find_row(file_path) >= 0:
+                continue
+            self.add_task_to_table(file_path)
+            task = BatchTask(file_path, task_type)
+            stage = getattr(job, "stage", "") or ""
+            if stage in (job_journal.STAGE_SUBTITLE, job_journal.STAGE_SYNTHESIS):
+                task.resume_stage = stage
+                task.resume_payload = payload
+            self.batch_thread.add_task(task)
+            restored += 1
+        return restored
 
     def show_context_menu(self, pos):
         row = self.task_table.rowAt(pos.y())

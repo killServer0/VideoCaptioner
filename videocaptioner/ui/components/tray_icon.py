@@ -1,0 +1,84 @@
+"""r7：系统托盘图标。
+
+关闭主窗口后程序不退出，而是隐藏到系统托盘继续处理任务；托盘菜单：
+  * 显示主窗口
+  * 退出 VideoCaptioner（真正结束程序）
+双击/单击托盘图标 → 显示主窗口。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+from PyQt5.QtCore import QObject, QSize, pyqtSignal
+from PyQt5.QtGui import QIcon
+from PyQt5.QtWidgets import QAction, QApplication, QMenu, QSystemTrayIcon
+
+from videocaptioner.core.utils.logger import setup_logger
+
+logger = setup_logger("tray_icon")
+
+
+class TrayIcon(QSystemTrayIcon):
+    """应用托盘：signal showRequested / quitRequested。"""
+
+    showRequested = pyqtSignal()
+    quitRequested = pyqtSignal()
+
+    def __init__(self, icon_path: str = "", parent: Optional[QObject] = None):
+        icon = QIcon(icon_path) if icon_path else QIcon()
+        super().__init__(icon, parent)
+        self._last_notify: dict[str, float] = {}
+        self._paused_hint = ""
+
+        self.menu = QMenu()
+        self.showAction = QAction(self.tr("显示主窗口"), self)
+        self.quitAction = QAction(self.tr("退出 VideoCaptioner"), self)
+        self.menu.addAction(self.showAction)
+        self.menu.addSeparator()
+        self.menu.addAction(self.quitAction)
+        self.setContextMenu(self.menu)
+
+        self.showAction.triggered.connect(self.showRequested.emit)
+        self.quitAction.triggered.connect(self.quitRequested.emit)
+        self.activated.connect(self._on_activated)
+        self.setToolTip(
+            self.tr("VideoCaptioner（关闭窗口后仍在此运行，右键「退出」才真正关闭）")
+        )
+
+    def _on_activated(self, reason):
+        if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
+            self.showRequested.emit()
+
+    def set_paused_hint(self, text: str) -> None:
+        self._paused_hint = text or ""
+
+    def notify(self, title: str, message: str, duration_ms: int = 4000) -> None:
+        """气泡通知；同一个标题 30 秒内不重复弹。"""
+        now = time.monotonic()
+        last = self._last_notify.get(title)
+        if last is not None and now - last < 30.0:
+            return
+        self._last_notify[title] = now
+        try:
+            self.showMessage(title, message, QSystemTrayIcon.Information, duration_ms)
+        except Exception:  # noqa: BLE001
+            logger.exception("托盘气泡通知失败")
+
+
+def create_tray(app: Optional[QApplication], icon_path: str) -> Optional[TrayIcon]:
+    """创建并显示托盘图标；系统不支持托盘时返回 None（不抛异常）。"""
+    try:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            logger.info("系统托盘不可用，跳过创建")
+            return None
+        tray = TrayIcon(icon_path, app)
+        tray.show()
+        return tray
+    except Exception:  # noqa: BLE001
+        logger.exception("创建系统托盘失败")
+        return None
+
+
+__all__ = ["TrayIcon", "create_tray", "QSize"]

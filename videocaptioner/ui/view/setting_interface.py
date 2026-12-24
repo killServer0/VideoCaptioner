@@ -1,4 +1,3 @@
-import webbrowser
 
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
@@ -487,7 +486,14 @@ class SettingInterface(ScrollArea):
             ]:
                 api_base_card.lineEdit.setReadOnly(True)
 
-            # 创建模型选择卡片
+            # 创建模型选择卡片（r7：带分类 + 搜索的模型选择器；缓存上次「检查连接」拉到的模型列表）
+            cached_models = []
+            try:
+                from videocaptioner.core.llm.model_catalog import load_model_list
+
+                cached_models = load_model_list(service.value)
+            except Exception:  # noqa: BLE001
+                cached_models = []
             model_card = EditComboBoxSettingCard(
                 config["model_cfg"],
                 FIF.ROBOT,  # type: ignore
@@ -495,7 +501,14 @@ class SettingInterface(ScrollArea):
                 self.tr(f"选择 {service.value} 模型"),
                 config["default_models"],
                 self.llmGroup,
+                enable_picker=True,
+                provider=service.value,
             )
+            if cached_models:
+                try:
+                    model_card.setModelCandidates(cached_models, keep_current=True)
+                except Exception:  # noqa: BLE001
+                    pass
             setattr(self, f"{prefix}_model_card", model_card)
 
             # 存储服务配置
@@ -1039,6 +1052,13 @@ class SettingInterface(ScrollArea):
                 temp = service_config["model"].comboBox.currentText()
                 service_config["model"].setItems(models)
                 service_config["model"].comboBox.setCurrentText(temp)
+                # r7：把拉到的模型列表按提供商持久化，下次启动/重启后分类与搜索仍有完整候选
+                try:
+                    from videocaptioner.core.llm.model_catalog import save_model_list
+
+                    save_model_list(current_service.value, models)
+                except Exception:  # noqa: BLE001
+                    pass
 
             InfoBar.success(
                 self.tr("获取模型列表成功:"),
@@ -1062,8 +1082,69 @@ class SettingInterface(ScrollArea):
             )
 
     def checkUpdate(self):
-        # Fork policy: "检查更新" opens this fork's Releases page and never forces an update.
-        webbrowser.open(RELEASE_URL)
+        """r7：真正的自动更新。
+
+        后台请求 GitHub 最新 release → 有新版弹出 UpdateDialog（下载安装包、校验、静默安装并重启）；
+        已是最新/失败给出提示。失败时仍提供 Releases 页面链接。
+        """
+        if getattr(self, "_update_checking", False):
+            return
+        self._update_checking = True
+        try:
+            self.aboutCard.button.setText(self.tr("正在检查更新…"))
+            self.aboutCard.button.setEnabled(False)
+        except Exception:  # noqa: BLE001
+            pass
+        self._update_thread = UpdateCheckThread(VERSION, self)
+        self._update_thread.done.connect(self._on_update_check_done)
+        self._update_thread.start()
+
+    def _on_update_check_done(self, info, message):
+        self._update_checking = False
+        try:
+            self.aboutCard.button.setText(self.tr("检查更新"))
+            self.aboutCard.button.setEnabled(True)
+        except Exception:  # noqa: BLE001
+            pass
+        if info is not None:
+            from videocaptioner.ui.components.UpdateDialog import UpdateDialog
+
+            source_mode = False
+            try:
+                from videocaptioner.core.update import updater
+
+                source_mode = updater.is_source_checkout() and not getattr(
+                    __import__("sys"), "frozen", False
+                )
+            except Exception:  # noqa: BLE001
+                source_mode = False
+            updated = UpdateDialog.show_for(info, parent=self.window(), source_mode=source_mode)
+            if updated:
+                InfoBar.success(
+                    self.tr("更新已启动"),
+                    self.tr("正在安装新版本，程序会自动重启；如安装器未自动启动新版本，请手动打开。"),
+                    duration=INFOBAR_DURATION_SUCCESS,
+                    parent=self,
+                )
+            return
+
+        # 已是最新 / 失败
+        text = message or ""
+        if text.startswith("已是最新"):
+            InfoBar.success(
+                self.tr("检查更新"),
+                self.tr(f"当前版本 {VERSION} {text}"),
+                duration=INFOBAR_DURATION_SUCCESS,
+                parent=self,
+            )
+        else:
+            # 失败/无可用安装包时给出 Releases 页面（fork 仓库）作为手动下载回退
+            InfoBar.warning(
+                self.tr("检查更新"),
+                self.tr(f"{text}（可到 {RELEASE_URL} 手动下载）"),
+                duration=INFOBAR_DURATION_WARNING,
+                parent=self,
+            )
 
     def __onLLMServiceChanged(self, service):
         """处理LLM服务切换事件"""
@@ -1339,3 +1420,22 @@ class LLMConnectionThread(QThread):
             self.finished.emit(is_success, message, models)
         except Exception as e:
             self.error.emit(str(e))
+
+class UpdateCheckThread(QThread):
+    """r7：后台请求 GitHub 最新 release（不阻塞设置界面）。"""
+
+    done = pyqtSignal(object, str)
+
+    def __init__(self, current_version, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+
+    def run(self):
+        info, message = None, ""
+        try:
+            from videocaptioner.core.update import updater
+
+            info, message = updater.fetch_latest_update(self.current_version)
+        except Exception as e:  # noqa: BLE001
+            info, message = None, f"检查更新失败：{e}"
+        self.done.emit(info, message or "")

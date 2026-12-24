@@ -24,8 +24,11 @@ from videocaptioner.config import (
     UPSTREAM_REPO_URL,
 )
 from videocaptioner.core.constant import INFOBAR_DURATION_FOREVER
+from videocaptioner.core.utils import job_journal
+from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.components.DonateDialog import DonateDialog
+from videocaptioner.ui.components.tray_icon import create_tray
 from videocaptioner.ui.thread.version_checker_thread import VersionChecker
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
@@ -34,11 +37,20 @@ from videocaptioner.ui.view.setting_interface import SettingInterface
 from videocaptioner.ui.view.subtitle_style_interface import SubtitleStyleInterface
 
 LOGO_PATH = ASSETS_PATH / "logo.png"
+logger = setup_logger("main_window")
 
 
 class MainWindow(FluentWindow):
-    def __init__(self):
+    def __init__(self, resume_job_id=None):
         super().__init__()
+        self._force_quit = False
+        self._resume_job_id = resume_job_id
+        self.trayIcon = None
+        # r7：标记本次启动（clean_exit=False），异常退出后下次启动据此续跑
+        try:
+            job_journal.mark_app_start()
+        except Exception:  # noqa: BLE001
+            logger.exception("写入启动标记失败")
         self.initWindow()
 
         # 创建子界面
@@ -62,13 +74,120 @@ class MainWindow(FluentWindow):
 
         # 初始化导航界面
         self.initNavigation()
+        self._initTray()
         self.splashScreen.finish()
 
         # 检查系统依赖
         self._check_ffmpeg()
 
+        # r7：上次异常退出（崩溃）留下的未完成任务 → 自动恢复并继续
+        # 延后到事件循环启动后再恢复（此时各页面线程/信号才能正常排队派发）
+        from PyQt5.QtCore import QTimer
+
+        QTimer.singleShot(0, self._restore_pending_jobs)
+
         # 注册退出处理， 清理进程
         atexit.register(self.stop)
+
+    # ---------------- r7：系统托盘 / 崩溃续跑 ----------------
+
+    def _initTray(self):
+        """创建系统托盘：关闭窗口只隐藏到托盘，托盘菜单「退出」才真正结束程序。"""
+        try:
+            tray = create_tray(QApplication.instance(), str(LOGO_PATH))
+        except Exception:  # noqa: BLE001
+            logger.exception("初始化系统托盘失败")
+            tray = None
+        self.trayIcon = tray
+        if tray is not None:
+            tray.showRequested.connect(self._show_from_tray)
+            tray.quitRequested.connect(self.quit_from_tray)
+            # 关了窗口也不退出：任务继续在后台跑
+            QApplication.setQuitOnLastWindowClosed(False)
+
+    def _show_from_tray(self):
+        try:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        except Exception:  # noqa: BLE001
+            logger.exception("从托盘恢复主窗口失败")
+
+    def quit_from_tray(self):
+        """托盘菜单「退出」：真正结束——停任务、写正常退出标记、隐藏托盘并退出。"""
+        if self._force_quit:
+            return
+        self._force_quit = True
+        logger.info("托盘退出：正在停止任务并退出")
+        try:
+            if self.trayIcon is not None:
+                self.trayIcon.hide()
+        except Exception:  # noqa: BLE001
+            logger.exception("隐藏托盘图标失败")
+        try:
+            self.batchProcessInterface.batch_thread.stop_all()
+        except Exception:  # noqa: BLE001
+            logger.exception("退出时停止批量任务失败")
+        try:
+            self.homeInterface.close()
+        except Exception:  # noqa: BLE001
+            logger.exception("退出时停止主界面任务失败")
+        try:
+            job_journal.reset_all_running_jobs("cancelled")
+            job_journal.mark_clean_exit()
+        except Exception:  # noqa: BLE001
+            logger.exception("写入退出日志失败")
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            logger.exception("关闭主窗口失败")
+        QApplication.quit()
+
+    def _restore_pending_jobs(self):
+        """读取任务日志：崩溃/异常退出留下的未完成任务自动重新入队并继续。"""
+        if os.environ.get("VIDEOCAPTIONER_SMOKE_EXIT_MS", "").strip():
+            # 打包冒烟测试只验证窗口能起能退，不碰用户真实任务
+            return
+        try:
+            pending = job_journal.pending_jobs()
+        except Exception:  # noqa: BLE001
+            logger.exception("读取任务日志失败")
+            return
+        if not pending:
+            return
+        if self._resume_job_id:
+            pending.sort(key=lambda job: 0 if job.id == self._resume_job_id else 1)
+        restored = 0
+        restored_single = False
+        restored_batch = False
+        for job in pending:
+            try:
+                if job.kind == job_journal.KIND_BATCH:
+                    count = self.batchProcessInterface.restore_pending_jobs([job])
+                    restored += count
+                    restored_batch = restored_batch or count > 0
+                elif job.kind == job_journal.KIND_SINGLE:
+                    if self.homeInterface.resume_job(job):
+                        restored += 1
+                        restored_single = True
+                else:
+                    job_journal.finish_job(job.id, "cancelled")
+            except Exception:  # noqa: BLE001
+                logger.exception("恢复未完成任务失败: %s", job.id)
+        if restored:
+            logger.info("已自动恢复 %d 个未完成任务（上次异常退出）", restored)
+            try:
+                target = self.homeInterface if restored_single else self.batchProcessInterface
+                self.switchTo(target)
+                InfoBar.success(
+                    title=self.tr("已自动恢复未完成任务"),
+                    content=self.tr(f"检测到上次异常退出，已自动继续 {restored} 个任务"),
+                    duration=8000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("显示恢复提示失败")
 
     def initNavigation(self):
         """初始化导航栏"""
@@ -189,11 +308,37 @@ class MainWindow(FluentWindow):
             self.splashScreen.resize(self.size())
 
     def closeEvent(self, event):
-        # 关闭所有子界面
-        # self.homeInterface.close()
-        # self.batchProcessInterface.close()
-        # self.subtitleStyleInterface.close()
-        # self.settingInterface.close()
+        # r7：点窗口右上角关闭 → 隐藏到系统托盘，程序与任务继续在后台运行；
+        # 只有托盘菜单「退出」（quit_from_tray → _force_quit=True）或系统注销时才真正关闭。
+        saving_session = False
+        try:
+            saving = getattr(QApplication, "isSavingSession", None)
+            saving_session = bool(saving()) if callable(saving) else False
+        except Exception:  # noqa: BLE001
+            saving_session = False
+        if (
+            not self._force_quit
+            and not saving_session
+            and self.trayIcon is not None
+            and self.trayIcon.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            try:
+                self.trayIcon.notify(
+                    self.tr("VideoCaptioner 仍在后台运行"),
+                    self.tr(
+                        "窗口已收起到系统托盘，正在处理的任务会继续执行。"
+                        "右键托盘图标选择「退出 VideoCaptioner」才会真正关闭。"
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("托盘提示失败")
+            return
+        try:
+            job_journal.mark_clean_exit()
+        except Exception:  # noqa: BLE001
+            logger.exception("写入正常退出标记失败")
         super().closeEvent(event)
 
         # 强制退出应用程序

@@ -1,0 +1,243 @@
+"""r7：自动更新对话框。
+
+流程（后台线程，不阻塞 UI）：
+  1. 下载最新安装包（进度条 + 百分比）；
+  2. 校验（下载环节已做大小/HTML/sha256 校验）；
+  3. 安装：
+     * Windows 安装版：静默运行 Setup.exe（Inno Setup 会关闭旧程序并自动启动新版本）；
+     * 便携目录（非冻结、或 zip）：等当前进程退出后解压覆盖并重启；
+     * 源码 checkout：git fetch + merge --ff-only origin/master。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+from typing import Callable, Optional
+
+from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QTextBrowser,
+    QVBoxLayout,
+)
+
+from videocaptioner.config import VERSION
+from videocaptioner.core.update import updater as U
+from videocaptioner.core.utils.logger import setup_logger
+
+logger = setup_logger("update_dialog")
+
+
+class _UpdateWorker(QThread):
+    progress = pyqtSignal(int, str)
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, info, downloader=None, installer=None, parent=None, source_mode: bool = False):
+        super().__init__(parent)
+        self.info = info
+        self._downloader = downloader
+        self._installer = installer
+        self._source_mode = bool(source_mode)
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        info = self.info
+        try:
+            # ---------- 源码 checkout：直接 git ff-only ----------
+            if self._source_mode:
+                ok, message = U.update_from_source(
+                    progress=lambda p, m: self.progress.emit(p, m)
+                )
+                self.done.emit(ok, message)
+                return
+
+            # ---------- 下载 ----------
+            dest_dir = U.release_download_dir()
+            downloader = self._downloader or U.download_update
+            path = downloader(
+                info,
+                dest_dir,
+                progress=lambda p, m: self.progress.emit(p, m),
+                cancel=self._cancel.is_set,
+            )
+            if self._cancel.is_set():
+                self.done.emit(False, "已取消")
+                return
+
+            # ---------- 安装 ----------
+            self.progress.emit(100, "下载完成，正在安装…")
+            installer = self._installer or self._default_installer
+            message = installer(Path(path))
+            self.done.emit(True, message or "安装程序已启动，正在重启到新版本…")
+        except Exception as e:  # noqa: BLE001
+            logger.exception("自动更新失败")
+            self.done.emit(False, str(e))
+
+    def _default_installer(self, path: Path) -> str:
+        info = self.info
+        name = info.asset_name.lower()
+        if name.endswith(".exe"):
+            U.install_installer(path)
+            return "安装程序已启动（静默安装并自动重启到新版本）"
+        if name.endswith(".zip"):
+            app_exe = U._find_installed_exe()
+            if app_exe is None:
+                return f"已下载到 {path}，请手动解压覆盖到程序目录"
+            U.install_portable_zip(path, app_exe.parent, str(app_exe), os.getpid())
+            return "升级脚本已启动：程序退出后将自动解压覆盖并重新启动"
+        return f"已下载到 {path}"
+
+
+class UpdateDialog(QDialog):
+    """显示当前版本 / 最新版本 / 更新说明，并执行下载 + 安装。"""
+
+    def __init__(self, info, parent=None, source_mode: bool = False,
+                 downloader: Optional[Callable] = None, installer: Optional[Callable] = None):
+        super().__init__(parent)
+        self.info = info
+        self._source_mode = bool(source_mode)
+        self._downloader = downloader
+        self._installer = installer
+        self._worker: Optional[_UpdateWorker] = None
+        self._updated = False
+        self._current_version = VERSION
+
+        self.setWindowTitle(self.tr("发现新版本"))
+        self.setModal(True)
+        self.resize(620, 520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 14)
+        root.setSpacing(10)
+
+        title = QLabel(
+            self.tr(f"当前版本 v{self._current_version}  →  最新版本 v{info.version}"), self
+        )
+        title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        root.addWidget(title)
+
+        meta_parts = []
+        if getattr(info, "published_at", ""):
+            meta_parts.append(self.tr(f"发布于 {info.published_at[:10]}"))
+        if getattr(info, "asset_name", ""):
+            size = getattr(info, "asset_size", 0) or 0
+            if size:
+                meta_parts.append(f"{info.asset_name}（{size / 1024 / 1024:.1f} MB）")
+            else:
+                meta_parts.append(info.asset_name)
+        if getattr(info, "sha256", ""):
+            meta_parts.append(self.tr("带 sha256 校验"))
+        if meta_parts:
+            sub = QLabel(" · ".join(meta_parts), self)
+            sub.setStyleSheet("color: #888888; font-size: 12px;")
+            root.addWidget(sub)
+
+        self.notesEdit = QTextBrowser(self)
+        self.notesEdit.setOpenExternalLinks(True)
+        self.notesEdit.setPlainText(getattr(info, "notes", "") or self.tr("（该版本没有填写更新说明）"))
+        self.notesEdit.setMinimumHeight(220)
+        root.addWidget(self.notesEdit, 1)
+
+        self.progressBar = QProgressBar(self)
+        self.progressBar.setRange(0, 100)
+        self.progressBar.setValue(0)
+        root.addWidget(self.progressBar)
+
+        bottom = QHBoxLayout()
+        self.statusLabel = QLabel(self.tr("点击「立即更新」开始下载"), self)
+        self.statusLabel.setStyleSheet("color: #888888; font-size: 12px;")
+        bottom.addWidget(self.statusLabel, 1)
+        self.updateButton = QPushButton(
+            self.tr("从源码更新（git）") if self._source_mode else self.tr("立即更新"), self
+        )
+        self.updateButton.setDefault(True)
+        self.laterButton = QPushButton(self.tr("稍后"), self)
+        self.cancelButton = QPushButton(self.tr("取消下载"), self)
+        self.cancelButton.setVisible(False)
+        bottom.addWidget(self.laterButton)
+        bottom.addWidget(self.cancelButton)
+        bottom.addWidget(self.updateButton)
+        root.addLayout(bottom)
+
+        self.updateButton.clicked.connect(self.start_update)
+        self.laterButton.clicked.connect(self.reject)
+        self.cancelButton.clicked.connect(self._cancel_download)
+
+    # ------------------------------------------------------------------
+    def start_update(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.updateButton.setEnabled(False)
+        self.laterButton.setEnabled(False)
+        self.cancelButton.setVisible(True)
+        self.progressBar.setValue(0)
+        self.statusLabel.setText(self.tr("正在准备更新…"))
+
+        self._worker = _UpdateWorker(
+            self.info,
+            downloader=self._downloader,
+            installer=self._installer,
+            parent=self,
+            source_mode=self._source_mode,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.done.connect(self._on_done)
+        self._worker.start()
+
+    def _cancel_download(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+            self.statusLabel.setText(self.tr("正在取消…"))
+
+    def _on_progress(self, percent: int, message: str) -> None:
+        self.progressBar.setValue(max(0, min(100, int(percent))))
+        self.statusLabel.setText(message)
+
+    def _on_done(self, ok: bool, message: str) -> None:
+        self.cancelButton.setVisible(False)
+        if ok:
+            self._updated = True
+            self.statusLabel.setText(message)
+            self.progressBar.setValue(100)
+            # 不在此处弹模态 QMessageBox（阻塞 exec_() 导致调用方卡住、离屏测试里还会弹第二个事件循环）；
+            # 状态文字 + 调用方 InfoBar 已经足够，随后 accept() 关闭对话框。
+            self.accept()
+        else:
+            self.statusLabel.setText(self.tr("更新失败：") + message)
+            self.updateButton.setEnabled(True)
+            self.laterButton.setEnabled(True)
+            from qfluentwidgets import InfoBar, InfoBarPosition
+
+            try:
+                InfoBar.error(
+                    title=self.tr("自动更新失败"),
+                    content=message,
+                    duration=6000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def reject(self) -> None:  # noqa: D401
+        if self._worker is not None and self._worker.isRunning() and not self._updated:
+            # 关窗 = 取消下载
+            self._worker.cancel()
+            self._worker.wait(1500)
+        super().reject()
+
+    @classmethod
+    def show_for(cls, info, parent=None, source_mode: bool = False) -> bool:
+        """模态展示更新框；用户完成更新流程返回 True。"""
+        dlg = cls(info, parent=parent, source_mode=source_mode)
+        dlg.exec_()
+        return dlg._updated
