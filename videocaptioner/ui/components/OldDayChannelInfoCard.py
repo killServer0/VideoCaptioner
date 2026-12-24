@@ -44,20 +44,23 @@ class OldDayChannelInfoCard(CardWidget):
         self._body_width_used = self._INITIAL_INNER_WIDTH
 
         # ---------------- header row ----------------
-        self.hBoxLayout = QHBoxLayout(self)
+        # 头部放在独立的 header 容器里并用 QHBoxLayout 排布：直接用 layout 挂在 CardWidget 会按
+        # QSizePolicy 的 Fixed 高度预留空间，导致头部控件在卡片里垂直居中/错位。
+        self.header = QWidget(self)
+        self.hBoxLayout = QHBoxLayout(self.header)
         self.hBoxLayout.setContentsMargins(PADDING_X, 0, 12, 0)
         self.hBoxLayout.setSpacing(10)
 
-        self.iconLabel = QLabel(self)
+        self.iconLabel = QLabel(self.header)
         self.iconLabel.setFixedSize(20, 20)
         self.iconLabel.setPixmap(FIF.SYNC.icon().pixmap(16, 16))
         self.hBoxLayout.addWidget(self.iconLabel, 0, Qt.AlignVCenter)
 
-        self.titleLabel = StrongBodyLabel(self.tr("自动填入网关地址与 API Key"), self)
+        self.titleLabel = StrongBodyLabel(self.tr("自动填入网关地址与 API Key"), self.header)
         self.hBoxLayout.addWidget(self.titleLabel, 0, Qt.AlignVCenter)
 
         self.contentLabel = BodyLabel(
-            self.tr("旧日专用通道说明：API 请求地址与 API Key 从哪拿？点击展开阅读"), self
+            self.tr("旧日专用通道说明：API 请求地址与 API Key 从哪拿？点击展开阅读"), self.header
         )
         self.contentLabel.setObjectName("contentLabel")
         self.contentLabel.setStyleSheet("color: rgba(128,128,128,220); font-size: 12px;")
@@ -66,7 +69,7 @@ class OldDayChannelInfoCard(CardWidget):
         self.hBoxLayout.addStretch(1)
 
         # ---------------- expand/collapse arrow ----------------
-        self.arrowButton = _ArrowButton(self)
+        self.arrowButton = _ArrowButton(self.header)
         self.arrowButton.clicked.connect(self.toggle)
         self.hBoxLayout.addWidget(self.arrowButton, 0, Qt.AlignVCenter)
 
@@ -125,6 +128,7 @@ class OldDayChannelInfoCard(CardWidget):
             self.tipTitleLabel,
             self.tipLabel,
         ]
+        self._layout_header()
         self._blocks = [
             (self.titleBody, 0),
             (self.subtitleLabel, 0),
@@ -157,7 +161,7 @@ class OldDayChannelInfoCard(CardWidget):
             self.hBoxLayout.removeWidget(self._action_widget)
             self._action_widget.setParent(None)
         self._action_widget = widget
-        widget.setParent(self)
+        widget.setParent(self.header)
         idx = self.hBoxLayout.indexOf(self.arrowButton)
         self.hBoxLayout.insertWidget(idx, widget, 0, Qt.AlignVCenter)
         self.hBoxLayout.insertSpacing(idx, 6)
@@ -195,10 +199,16 @@ class OldDayChannelInfoCard(CardWidget):
         w = self.width()
         return (w if w >= 240 else self._INITIAL_INNER_WIDTH + 2 * PADDING_X) - 2 * PADDING_X
 
+    def _layout_header(self) -> None:
+        """头部固定在卡片顶部，占满整行宽度、高 HEADER_HEIGHT。"""
+        self.header.setGeometry(0, 0, self.width(), HEADER_HEIGHT)
+        self.header.raise_()
+
     def _relayout(self) -> int:
         """展开态：按当前宽度逐段算换行高度并摆放，更新自身高度。返回正文总高度。"""
         inner = self.body_width()
         self._body_width_used = inner
+        self._layout_header()
         y = HEADER_HEIGHT + PADDING_TOP
         for label, gap_before in self._blocks:
             y += gap_before
@@ -217,6 +227,8 @@ class OldDayChannelInfoCard(CardWidget):
 
     def resizeEvent(self, e) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(e)
+        if self.width() >= 240:
+            self._layout_header()
         if not self._expanded or self.width() < 240:
             return
         inner = self.width() - 2 * PADDING_X
@@ -225,6 +237,10 @@ class OldDayChannelInfoCard(CardWidget):
             new = self._relayout()
             if new != old:
                 self.expandedChanged.emit(True)
+
+    def showEvent(self, e) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(e)
+        self._layout_header()
 
     def sizeHint(self) -> QSize:
         return QSize(600, self.height())

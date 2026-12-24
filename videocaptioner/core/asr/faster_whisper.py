@@ -12,6 +12,7 @@ try:
 except ImportError:
     GPUtil = None  # type: ignore[assignment]
 
+from ...config import BIN_PATH, BUNDLED_BIN_PATH
 from ..utils.logger import setup_logger
 from ..utils.subprocess_helper import StreamReader
 from .asr_data import ASRData, ASRDataSeg
@@ -19,6 +20,86 @@ from .base import BaseASR
 from .status import ASRStatus
 
 logger = setup_logger("faster_whisper")
+
+# faster-whisper-xxl.exe 在 Windows 上实际位于
+# %LOCALAPPDATA%\VideoCaptioner\videocaptioner\bin\Faster-Whisper-XXL\ 下，而打包后的
+# GUI/CLI 进程里 sys.executable 是 PyInstaller 的引导器（dist\VideoCaptioner\VideoCaptioner.exe），
+# 启动时拼进 os.environ["PATH"] 的 bin 目录来自引导器（dist\...\_internal\resource\bin）而不是
+# 应用数据目录。下载器下载到的是 APPDATA 的 BIN_PATH，shutil.which("faster-whisper-xxl") 找不到，
+# 于是报「faster-whisper-xxl 程序未找到」。这里显式解析真实路径，不再只靠 PATH。
+
+
+def _candidate_program_paths(program_name: str) -> List[str]:
+    """按优先级给出可能的 faster-whisper 可执行文件路径。"""
+    name = (program_name or "").strip().strip('"')
+    if not name:
+        name = "faster-whisper-xxl.exe" if os.name == "nt" else "faster-whisper-xxl"
+    # 用户/设置里直接给了绝对路径
+    if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
+        return [name] if os.path.isfile(name) else []
+
+    stem = name.lower()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    # 兼容「faster-whisper-xxl」/「faster-whisper-xxl.exe」/「faster-whisper」等写法
+    is_xxl = "xxl" in stem
+    candidates: List[str] = []
+
+    if is_xxl:
+        xxl_dirs = [
+            Path(BIN_PATH) / "Faster-Whisper-XXL",
+            Path(BUNDLED_BIN_PATH) / "Faster-Whisper-XXL",
+        ]
+        # 也扫 BIN_PATH 下任意名为 Faster-Whisper* 的目录（历史版本可能解压成别的名字）
+        try:
+            for child in Path(BIN_PATH).glob("Faster-Whisper*"):
+                if child.is_dir() and child not in xxl_dirs:
+                    xxl_dirs.append(child)
+        except OSError:
+            pass
+        for d in xxl_dirs:
+            for exe in ("faster-whisper-xxl.exe", "faster-whisper-xxl"):
+                candidates.append(str(d / exe))
+            # 兜底：目录下任意名字带 faster-whisper 的 exe
+            try:
+                for p in d.glob("*.exe"):
+                    if "faster-whisper" in p.name.lower() and str(p) not in candidates:
+                        candidates.append(str(p))
+            except OSError:
+                pass
+
+    # 直接放在 BIN_PATH 下的 CPU 版（whisper-faster.exe 下载后被重命名为 faster-whisper.exe）
+    for base in (Path(BIN_PATH), Path(BUNDLED_BIN_PATH)):
+        for exe in ("faster-whisper.exe", "whisper-faster.exe", "faster-whisper", "faster-whisper-xxl.exe"):
+            candidates.append(str(base / exe))
+
+    # 最后才看 PATH
+    for which_name in ("faster-whisper-xxl", "faster-whisper"):
+        found = shutil.which(which_name)
+        if found:
+            candidates.append(found)
+    return candidates
+
+
+def resolve_faster_whisper_program(program_name: str = "", device: str = "") -> Optional[str]:
+    """找到实际存在的 faster-whisper 可执行文件；找不到返回 None。
+
+    不依赖 PATH 是否包含应用数据目录（打包后 PATH 里没有 APPDATA 的 bin）。
+    device == "cuda" 时优先 xxl 版（CPU 版没有 CUDA 支持）。
+    """
+    found = [p for p in _candidate_program_paths(program_name) if p and os.path.isfile(p)]
+    if not found:
+        return None
+    dev = (device or "").strip().lower()
+    xxl = [p for p in found if "xxl" in os.path.basename(p).lower()]
+    cpu = [p for p in found if "xxl" not in os.path.basename(p).lower()]
+    if dev in ("cuda", "gpu"):
+        return xxl[0] if xxl else None
+    if dev == "auto":
+        # auto：有 xxl 优先用它（xxl 自带 CPU 推理），否则退回 CPU 版
+        return (xxl or cpu or found)[0]
+    # cpu：优先 CPU 版 faster-whisper.exe，其次 xxl
+    return (cpu or found)[0]
 
 
 class FasterWhisperASR(BaseASR):
@@ -99,21 +180,27 @@ class FasterWhisperASR(BaseASR):
             self.one_word = 0
             self.sentence = True
 
-        # 根据设备选择程序
-        if self.device == "cpu":
-            if shutil.which("faster-whisper-xxl"):
-                self.faster_whisper_program = "faster-whisper-xxl"
-            else:
-                if not shutil.which("faster-whisper"):
-                    raise EnvironmentError("faster-whisper program not found，请确保已经下载。")
-                self.faster_whisper_program = "faster-whisper"
-                self.vad_method = ""
-        elif self.device == "cuda":
-            if not shutil.which("faster-whisper-xxl"):
+        # 根据设备选择程序：显式解析真实路径（APPDATA\bin\Faster-Whisper-XXL\faster-whisper-xxl.exe），
+        # 不再只依赖 PATH（打包后的 GUI/CLI 里 PATH 不含应用数据目录 → 之前必然报「程序未找到」）。
+        resolved_program = resolve_faster_whisper_program(
+            faster_whisper_program or "", self.device
+        )
+        if not resolved_program:
+            if self.device == "cuda":
                 raise EnvironmentError(
                     "faster-whisper-xxl 程序未找到，请确保已经下载。"
+                    f"（已查找：{BIN_PATH} / {BIN_PATH / 'Faster-Whisper-XXL'} 及 PATH；"
+                    "若只下载了 CPU 版 faster-whisper.exe，请把「运行设备」改为 cpu）"
                 )
-            self.faster_whisper_program = "faster-whisper-xxl"
+            raise EnvironmentError(
+                "faster-whisper 程序未找到，请确保已经下载。（已查找 "
+                f"{BIN_PATH} 及 PATH；可到 Faster Whisper 设置 → 管理模型 重新下载程序）"
+            )
+        self.faster_whisper_program = resolved_program
+        if "xxl" not in os.path.basename(resolved_program).lower():
+            # CPU 版 faster-whisper.exe 不支持 --vad_method 等 xxl 专有参数
+            self.vad_method = ""
+        logger.info("Faster Whisper 程序: %s (device=%s)", resolved_program, self.device)
 
     def _build_command(self, audio_input: str) -> List[str]:
         """Build command line arguments for faster-whisper."""

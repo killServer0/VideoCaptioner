@@ -322,7 +322,7 @@ class SettingInterface(ScrollArea):
         )
         self.llmServiceCard.comboBox.setMinimumWidth(150)
 
-        # 创建OPENAI官方API链接卡片
+        # 「官方API」推广链接卡（api.videocaptioner.cn 是上游作者的第三方付费推广，本改版不展示、不使用）
         self.openaiOfficialApiCard = HyperlinkCard(
             "https://api.videocaptioner.cn/register?aff=UrLB",
             self.tr("访问"),
@@ -333,6 +333,20 @@ class SettingInterface(ScrollArea):
         )
         # 默认隐藏
         self.openaiOfficialApiCard.setVisible(False)
+
+        # 批量处理并发数（批量处理页同时处理的任务数；1 = 逐个处理，>1 = 多任务并行）
+        self.batchConcurrencyCard = SpinBoxSettingCard(
+            cfg.batch_max_concurrent,
+            FIF.SPEED_HIGH,
+            self.tr("批量处理并发数"),
+            self.tr(
+                "批量处理页同时运行的任务数。本地显卡（Faster Whisper CUDA）同一张卡并行不会更快、还更吃显存，"
+                "建议 1；在线 ASR / 多个 LLM 任务可设为 2~3"
+            ),
+            minimum=1,
+            maximum=8,
+            parent=self.llmGroup,
+        )
 
         # 定义每个服务的配置
         service_configs = {
@@ -761,6 +775,7 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
+        self.llmGroup.addSettingCard(self.batchConcurrencyCard)
 
         # 将所有组添加到布局
         self.expandLayout.setSpacing(28)
@@ -1086,10 +1101,7 @@ class SettingInterface(ScrollArea):
                 if not service_config["api_key"].lineEdit.text():
                     service_config["api_key"].lineEdit.setText("lm-studio")
 
-        # 如果是OPENAI服务，显示官方API链接卡片
-            if current_service == LLMServiceEnum.OPENAI:
-                self.openaiOfficialApiCard.setVisible(True)
-
+            # 不再显示上游作者的第三方付费推广卡（api.videocaptioner.cn）；任何提供商下都保持隐藏。
             if current_service == LLMServiceEnum.PUBLIC:
                 self._refresh_public_quota_label()
 

@@ -39,12 +39,29 @@ class BatchProcessThread(QThread):
         super().__init__()
         self.task_queue = queue.Queue()
         self.current_tasks: Dict[str, BatchTask] = {}
-        self.max_concurrent_tasks = 1
+        # 同时运行的任务数：从设置读取（设置 → LLM 配置 → 批量处理并发数，1..8）；1 = 逐个处理（旧行为）
+        try:
+            from videocaptioner.ui.common.config import cfg
+
+            self.max_concurrent_tasks = max(1, int(cfg.batch_max_concurrent.value))
+        except Exception:
+            self.max_concurrent_tasks = 1
         self.is_running = False
         self.factory = TaskFactory()
         self.threads = []  # 保存所有创建的线程
 
+    def set_max_concurrent_tasks(self, n: int) -> None:
+        """运行时调整并发数（1..8）。"""
+        self.max_concurrent_tasks = max(1, min(8, int(n)))
+
     def add_task(self, task: BatchTask):
+        # 每次加入任务时刷新一次并发设置（用户在设置页改完不必重启批量处理页）
+        try:
+            from videocaptioner.ui.common.config import cfg
+
+            self.max_concurrent_tasks = max(1, int(cfg.batch_max_concurrent.value))
+        except Exception:
+            pass
         self.task_queue.put(task)
         self.current_tasks[task.file_path] = task
         if not self.isRunning():

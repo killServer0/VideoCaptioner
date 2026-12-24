@@ -409,6 +409,13 @@ class BatchProcessInterface(QWidget):
             position=InfoBarPosition.TOP,
             parent=self,
         )
+        # 开始处理任务前按设置刷新并发数（设置 → LLM 配置 → 批量处理并发数）
+        try:
+            from videocaptioner.ui.common.config import cfg
+
+            self.batch_thread.set_max_concurrent_tasks(int(cfg.batch_max_concurrent.value))
+        except Exception:
+            pass
         # 开始处理任务
         for row in range(self.task_table.rowCount()):
             file_path = self.task_table.item(row, 0).toolTip()
