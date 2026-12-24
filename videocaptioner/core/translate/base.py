@@ -7,6 +7,7 @@ from typing import Callable, List, Optional
 
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleProcessData
+from videocaptioner.core.llm.context import pool_initializer, task_context_snapshot
 from videocaptioner.core.translate.types import TargetLanguage
 from videocaptioner.core.utils.cache import generate_cache_key, get_translate_cache
 from videocaptioner.core.utils.logger import setup_logger
@@ -36,7 +37,7 @@ class BaseTranslator(ABC):
 
     def _init_thread_pool(self):
         """初始化线程池"""
-        self.executor = ThreadPoolExecutor(max_workers=self.thread_num)
+        self.executor = ThreadPoolExecutor(max_workers=self.thread_num, initializer=pool_initializer(task_context_snapshot()))
         atexit.register(self.stop)
 
     def translate_subtitle(self, subtitle_data: ASRData) -> ASRData:

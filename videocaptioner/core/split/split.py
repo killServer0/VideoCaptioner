@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Union
 
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
+from videocaptioner.core.llm.context import pool_initializer, task_context_snapshot
 from videocaptioner.core.split.split_by_llm import split_by_llm
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.text_utils import (
@@ -120,7 +121,7 @@ class SubtitleSplitter:
 
     def _init_thread_pool(self):
         """初始化线程池并注册清理"""
-        self.executor = ThreadPoolExecutor(max_workers=self.thread_num)
+        self.executor = ThreadPoolExecutor(max_workers=self.thread_num, initializer=pool_initializer(task_context_snapshot()))
         atexit.register(self.stop)
 
     def split_subtitle(self, subtitle_data: Union[str, ASRData]) -> ASRData:

@@ -340,11 +340,12 @@ class SettingInterface(ScrollArea):
             FIF.SPEED_HIGH,
             self.tr("批量处理并发数"),
             self.tr(
-                "批量处理页同时运行的任务数。本地显卡（Faster Whisper CUDA）同一张卡并行不会更快、还更吃显存，"
-                "建议 1；在线 ASR / 多个 LLM 任务可设为 2~3"
+                "批量处理页同时运行的任务数（1~16）。每个本地 Faster Whisper CUDA 任务约占用 2.5GB+ 显存（large-v3），"
+                "按显存余量设置：8GB 卡建议 1~2，24GB 可试 4~6，48GB（如 RTX PRO 5000 Blackwell）可试 8~16；"
+                "在线 ASR / 纯字幕翻译任务不吃显存，可更高"
             ),
             minimum=1,
-            maximum=8,
+            maximum=16,
             parent=self.llmGroup,
         )
 
