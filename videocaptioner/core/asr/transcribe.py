@@ -76,7 +76,7 @@ def _create_asr_instance(audio_path: str, config: TranscribeConfig) -> ChunkedAS
 def _create_jianying_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
     """Create JianYing ASR instance with chunking support."""
     asr_kwargs = {
-        "use_cache": True,
+        "use_cache": config.use_asr_cache,
         "need_word_time_stamp": config.need_word_time_stamp,
     }
     return ChunkedASR(
@@ -87,7 +87,7 @@ def _create_jianying_asr(audio_path: str, config: TranscribeConfig) -> ChunkedAS
 def _create_bijian_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
     """Create Bijian ASR instance with chunking support."""
     asr_kwargs = {
-        "use_cache": True,
+        "use_cache": config.use_asr_cache,
         "need_word_time_stamp": config.need_word_time_stamp,
     }
     return ChunkedASR(asr_class=BcutASR, audio_path=audio_path, asr_kwargs=asr_kwargs)
@@ -96,7 +96,7 @@ def _create_bijian_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
 def _create_whisper_cpp_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
     """Create WhisperCpp ASR instance with chunking support."""
     asr_kwargs = {
-        "use_cache": True,
+        "use_cache": config.use_asr_cache,
         "need_word_time_stamp": config.need_word_time_stamp,
         "language": config.transcribe_language,
         "whisper_model": config.whisper_model.value if config.whisper_model else None,
@@ -113,7 +113,7 @@ def _create_whisper_cpp_asr(audio_path: str, config: TranscribeConfig) -> Chunke
 def _create_whisper_api_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
     """Create Whisper API ASR instance with chunking support."""
     asr_kwargs = {
-        "use_cache": True,
+        "use_cache": config.use_asr_cache,
         "need_word_time_stamp": config.need_word_time_stamp,
         "language": config.transcribe_language,
         "whisper_model": config.whisper_api_model or "whisper-1",
@@ -129,7 +129,7 @@ def _create_whisper_api_asr(audio_path: str, config: TranscribeConfig) -> Chunke
 def _create_faster_whisper_asr(audio_path: str, config: TranscribeConfig) -> ChunkedASR:
     """Create FasterWhisper ASR instance with chunking support."""
     asr_kwargs = {
-        "use_cache": True,
+        "use_cache": config.use_asr_cache,
         "need_word_time_stamp": config.need_word_time_stamp,
         "faster_whisper_program": config.faster_whisper_program or "",
         "language": config.transcribe_language,

@@ -95,6 +95,7 @@ class SubtitleSplitter:
         max_word_count_cjk: int = MAX_WORD_COUNT_CJK,
         max_word_count_english: int = MAX_WORD_COUNT_ENGLISH,
         split_type: str = "sentence",
+        use_llm: bool = True,
     ):
         """初始化分割器
 
@@ -104,6 +105,7 @@ class SubtitleSplitter:
             max_word_count_cjk: CJK最大字数
             max_word_count_english: 英文最大单词数
             split_type: 分段类型（"sentence" 句子分段 / "semantic" 语义分段）
+            use_llm: 是否调用大模型断句；False 时只用本地规则断句（无 LLM 配置时的自动换行兜底）
         """
         self.thread_num = thread_num
         self.model = model
@@ -112,6 +114,7 @@ class SubtitleSplitter:
         if split_type not in ("sentence", "semantic"):
             raise ValueError(f"Invalid split_type: {split_type!r} (expected 'sentence' or 'semantic')")
         self.split_type = split_type
+        self.use_llm = use_llm
         self.is_running = True
         self._init_thread_pool()
 
@@ -275,6 +278,9 @@ class SubtitleSplitter:
         """处理单个Segments(带重试和降级)"""
         if not asr_data_part.segments:
             return []
+        # 本地规则换行：未配置可用 LLM（或 PUBLIC 端点不可用）时仍能自动断句并分配时间戳
+        if not self.use_llm:
+            return self._process_by_rules(asr_data_part.segments)
         try:
             return self._process_by_llm(asr_data_part.segments)
         except Exception as e:

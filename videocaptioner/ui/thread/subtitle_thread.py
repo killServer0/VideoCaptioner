@@ -129,8 +129,12 @@ class SubtitleThread(QThread):
                 asr_data.split_to_word_segments()
                 self.update_all.emit(asr_data.to_json())
 
-            # 验证 LLM 配置
-            if self.need_llm(subtitle_config, asr_data):
+            # 改版默认开启自动换行（need_split=True），但断句本身不强制要求可用的 LLM：
+            # - 只有需要 LLM 的“字幕校正/LLM 翻译”才必须通过配置校验；
+            # - 只勾了自动换行（或 PUBLIC 端点不可用）时，自动降级为本地规则断句，仍会换行并按时间戳分配。
+            llm_required = self._llm_hard_required(subtitle_config, asr_data)
+            split_with_llm = bool(subtitle_config.need_split) and self._has_usable_llm(subtitle_config)
+            if llm_required:
                 self.progress.emit(2, self.tr("开始验证 LLM 配置..."))
                 # 公益模型：先本地预检额度（已用完时不再发送连接探测请求），
                 # 验证通过后再扣 1 次每日额度（超出则抛出 PublicQuotaExceeded）。
@@ -139,9 +143,21 @@ class SubtitleThread(QThread):
                 subtitle_config = self._setup_llm_config()
                 if subtitle_config.is_public_service:
                     self._consume_public_quota()
+            elif split_with_llm:
+                # 仅自动换行需要 LLM：验证失败/额度用尽不阻断任务，退回本地规则断句并提示。
+                try:
+                    if subtitle_config.is_public_service:
+                        self._preflight_public_quota()
+                    subtitle_config = self._setup_llm_config()
+                    if subtitle_config.is_public_service:
+                        self._consume_public_quota()
+                except Exception as exc:
+                    logger.warning("LLM 不可用，自动换行改用本地规则断句: %s", exc)
+                    split_with_llm = False
+                    self.progress.emit(5, self.tr("LLM 不可用，使用本地规则自动换行..."))
 
             # 2. 重新断句（对于字词级字幕）
-            if asr_data.is_word_timestamp():
+            if subtitle_config.need_split and (asr_data.is_word_timestamp() or len(asr_data.segments) > 0):
                 update_stage("split")
                 self.progress.emit(5, self.tr("字幕断句..."))
                 logger.info("正在字幕断句...")
@@ -151,6 +167,7 @@ class SubtitleThread(QThread):
                     max_word_count_cjk=subtitle_config.max_word_count_cjk,
                     max_word_count_english=subtitle_config.max_word_count_english,
                     split_type=subtitle_config.split_type or "sentence",
+                    use_llm=split_with_llm,
                 )
                 asr_data = splitter.split_subtitle(asr_data)
                 self.update_all.emit(asr_data.to_json())
@@ -266,6 +283,31 @@ class SubtitleThread(QThread):
                 ]
             )
         )
+
+    @staticmethod
+    def _llm_hard_required(subtitle_config: SubtitleConfig, asr_data: ASRData) -> bool:
+        """True when the task cannot run without a working LLM (optimize or LLM translation)."""
+        llm_translate = subtitle_config.need_translate and subtitle_config.translator_service not in [
+            TranslatorServiceEnum.DEEPLX,
+            TranslatorServiceEnum.BING,
+            TranslatorServiceEnum.GOOGLE,
+        ]
+        return bool(subtitle_config.need_optimize or llm_translate)
+
+    @staticmethod
+    def _has_usable_llm(subtitle_config: SubtitleConfig) -> bool:
+        """Cheap local check: does the configured provider look usable (no network call)?"""
+        try:
+            from videocaptioner.core.llm.public_service import is_default_public_endpoint
+
+            base_url = (subtitle_config.base_url or "").strip()
+            if subtitle_config.is_public_service and is_default_public_endpoint(base_url):
+                # The restored PUBLIC endpoint is no longer reachable; don't pay a network
+                # timeout, go straight to local rule-based wrapping.
+                return False
+            return bool(base_url and subtitle_config.api_key and subtitle_config.llm_model)
+        except Exception:
+            return False
 
     def _consume_public_quota(self) -> None:
         """Consume one PUBLIC task unit; raises PublicQuotaExceeded when exhausted."""

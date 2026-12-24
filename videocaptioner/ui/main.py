@@ -59,6 +59,17 @@ def main():
     else:
         disable_cache()
 
+    # Fork defaults migration: existing installations that saved NeedSplit=False
+    # under the old default get subtitle auto-wrapping enabled once; afterwards
+    # the user's own switch choice is respected on every start.
+    try:
+        from videocaptioner.ui.common.config import migrate_fork_defaults
+
+        if migrate_fork_defaults():
+            logger.info("Fork defaults: enabled subtitle splitting for existing settings")
+    except Exception:
+        logger.exception("Fork defaults migration failed")
+
     # DPI scaling
     if cfg.get(cfg.dpiScale) == "Auto":
         QApplication.setHighDpiScaleFactorRoundingPolicy(

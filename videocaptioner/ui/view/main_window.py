@@ -16,10 +16,15 @@ from qfluentwidgets import (
     SplashScreen,
 )
 
-from videocaptioner.config import ASSETS_PATH, GITHUB_REPO_URL
+from videocaptioner.config import (
+    ASSETS_PATH,
+    FORK_MAINTAINER,
+    FORK_REPO_URL,
+    GITHUB_REPO_URL,
+    UPSTREAM_REPO_URL,
+)
 from videocaptioner.core.constant import INFOBAR_DURATION_FOREVER
 from videocaptioner.ui.common.config import cfg
-from videocaptioner.ui.components.DonateDialog import DonateDialog
 from videocaptioner.ui.thread.version_checker_thread import VersionChecker
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
@@ -47,10 +52,12 @@ class MainWindow(FluentWindow):
         self.versionChecker.newVersionAvailable.connect(self.onNewVersion)
         self.versionChecker.announcementAvailable.connect(self.onAnnouncement)
 
-        self.versionThread = QThread()
-        self.versionChecker.moveToThread(self.versionThread)
-        self.versionThread.started.connect(self.versionChecker.perform_check)
-        self.versionThread.start()
+        # 仅在用户开启“启动时检查更新”时联网检查；之前的实现无论开关如何都会在启动时请求。
+        if cfg.get(cfg.checkUpdateAtStartUp):
+            self.versionThread = QThread()
+            self.versionChecker.moveToThread(self.versionThread)
+            self.versionThread.started.connect(self.versionChecker.perform_check)
+            self.versionThread.start()
 
         # 初始化导航界面
         self.initNavigation()
@@ -124,18 +131,17 @@ class MainWindow(FluentWindow):
         w = MessageBox(
             self.tr("GitHub信息"),
             self.tr(
-                "VideoCaptioner 由本人在课余时间独立开发完成，目前托管在GitHub上，欢迎Star和Fork。项目诚然还有很多地方需要完善，遇到软件的问题或者BUG欢迎提交Issue。\n\n https://github.com/WEIFENG2333/VideoCaptioner"
+                "VideoCaptioner 原项目由 Weifeng（WEIFENG2333）独立开发，遵循 GPL-3.0 开源协议，项目托管在 GitHub 上，欢迎 Star 和 Fork。\n\n"
+                f"本改版由 {FORK_MAINTAINER} 在原作者基础上二次开发维护（恢复公益模型入口、字幕默认自动换行/时间戳、单文件安装包等），遇到问题或 BUG 欢迎在本仓库提交 Issue。\n\n"
+                f"本仓库（改版）：{FORK_REPO_URL}\n"
+                f"原作者上游仓库：{UPSTREAM_REPO_URL}"
             ),
             self,
         )
         w.yesButton.setText(self.tr("打开 GitHub"))
-        w.cancelButton.setText(self.tr("支持作者"))
+        w.cancelButton.setText(self.tr("取消"))
         if w.exec():
             QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL))
-        else:
-            # 点击"支持作者"按钮时打开捐赠对话框
-            donate_dialog = DonateDialog(self)
-            donate_dialog.exec_()
 
     def onNewVersion(self, version, update_required, update_info, download_url):
         """新版本提示"""

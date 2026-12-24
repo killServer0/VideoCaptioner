@@ -113,7 +113,8 @@ class TaskFactory:
 
         # 构建输出路径
         if need_next_task:
-            need_word_time_stamp = cfg.need_split.value
+            # 改版默认：need_split 默认开启 → ASR 请求词级时间戳（字幕自动换行依赖它）。
+            need_word_time_stamp = bool(cfg.need_split.value)
             output_path = str(
                 Path(cfg.work_dir.value)
                 / file_name
@@ -129,6 +130,7 @@ class TaskFactory:
             transcribe_language=LANGUAGES[cfg.transcribe_language.value.value],
             need_word_time_stamp=need_word_time_stamp,
             output_format=cfg.transcribe_output_format.value,
+            use_asr_cache=cfg.use_asr_cache.value,
             # Whisper Cpp 配置
             whisper_model=cfg.whisper_model.value,
             # Whisper API 配置

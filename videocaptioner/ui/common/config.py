@@ -246,7 +246,9 @@ class Config(QConfig):
     # ------------------- 字幕配置 -------------------
     need_optimize = ConfigItem("Subtitle", "NeedOptimize", False, BoolValidator())
     need_translate = ConfigItem("Subtitle", "NeedTranslate", False, BoolValidator())
-    need_split = ConfigItem("Subtitle", "NeedSplit", False, BoolValidator())
+    # Fork default: subtitle auto-wrapping / re-segmentation is ON by default and
+    # can be switched off by the user (字幕设置 → 字幕分割, or 设置 → 字幕校正页内开关).
+    need_split = ConfigItem("Subtitle", "NeedSplit", True, BoolValidator())
     split_type = OptionsConfigItem(
         "Subtitle",
         "SplitType",
@@ -368,9 +370,49 @@ class Config(QConfig):
 
     # ------------------- 缓存配置 -------------------
     cache_enabled = ConfigItem("Cache", "CacheEnabled", True, BoolValidator())
+    # v1.3.3 的 ASR 结果缓存开关（只影响 ASR；全局缓存关闭时 ASR 缓存也不生效）
+    use_asr_cache = ConfigItem("Transcribe", "UseASRCache", True, BoolValidator())
+
+    # ------------------- 改版默认值迁移标记 -------------------
+    # 记录本改版的一次性默认值迁移是否已执行（随 settings.json 一起持久化）。
+    fork_defaults_revision = ConfigItem("Meta", "ForkDefaultsRevision", 0)
 
 
 cfg = Config()
 cfg.themeMode.value = Theme.DARK
 cfg.themeColor.value = QColor("#ff28f08b")
 qconfig.load(SETTINGS_PATH, cfg)
+
+
+# ---------------------------------------------------------------------------
+# Fork defaults migration (one-time per user, tracked in settings.json).
+# ---------------------------------------------------------------------------
+FORK_DEFAULTS_REVISION = 1
+
+
+def migrate_fork_defaults(config=None) -> bool:
+    """Give existing users the new fork defaults exactly once.
+
+    Older releases (v1.4.2 and the first 1.4.2-r1 build) saved ``NeedSplit=false``
+    into settings.json because the app default was off.  qfluentwidgets loads
+    the saved value, so changing the class default alone would not help an
+    existing installation.  For users coming from such a build we turn subtitle
+    splitting on once; after that the GUI switch is fully respected (turning it
+    off stays off on every later start), because the revision marker is stored
+    as a regular config item and is written by every ``save()``.
+    """
+    target = config or cfg
+    try:
+        rev = int(target.fork_defaults_revision.value or 0)
+        if rev >= FORK_DEFAULTS_REVISION:
+            return False
+        changed = False
+        if target.need_split.value is False:
+            target.set(target.need_split, True)
+            changed = True
+        # Persist the revision marker (even when nothing else changed) so the
+        # migration never runs again and later manual choices are preserved.
+        target.set(target.fork_defaults_revision, FORK_DEFAULTS_REVISION)
+        return changed
+    except Exception:
+        return False
