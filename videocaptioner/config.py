@@ -13,16 +13,21 @@ except Exception:
     VERSION = "0.0.0-dev"
 YEAR = 2026
 APP_NAME = "VideoCaptioner"
-AUTHOR = "Weifeng"
+AUTHOR = "Weifeng"  # original author — attribution kept in Settings → About
+FORK_MAINTAINER = "旧日"
 
-HELP_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
-GITHUB_REPO_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
-RELEASE_URL = "https://github.com/WEIFENG2333/VideoCaptioner/releases/latest"
-FEEDBACK_URL = "https://github.com/WEIFENG2333/VideoCaptioner/issues"
+# Original upstream project (forked from WEIFENG2333/VideoCaptioner, GPL-3.0).
+UPSTREAM_REPO_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
 
-# Fork release metadata (desktop installer line maintained in killServer0/VideoCaptioner).
+# Fork metadata: this modified edition is maintained by 旧日 at killServer0/VideoCaptioner.
 FORK_RELEASES_URL = "https://github.com/killServer0/VideoCaptioner/releases"
 FORK_REPO_URL = "https://github.com/killServer0/VideoCaptioner"
+
+# UI links (GitHub button, Settings → About: Help / Feedback / Update) point to the fork.
+HELP_URL = FORK_REPO_URL
+GITHUB_REPO_URL = FORK_REPO_URL
+RELEASE_URL = FORK_RELEASES_URL
+FEEDBACK_URL = "https://github.com/killServer0/VideoCaptioner/issues"
 
 # Detect whether running from source tree or pip-installed
 _PACKAGE_DIR = Path(__file__).parent

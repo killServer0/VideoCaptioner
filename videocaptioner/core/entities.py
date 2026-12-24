@@ -563,6 +563,8 @@ class TranscribeConfig:
     transcribe_language: str = ""
     need_word_time_stamp: bool = True
     output_format: Optional[TranscribeOutputFormatEnum] = None
+    # v1.3.3 的 use_asr_cache：是否复用相同音频的 ASR 结果（全局缓存关闭时仍以全局为准）
+    use_asr_cache: bool = True
     # Whisper Cpp 配置
     whisper_model: Optional[WhisperModelEnum] = None
     # Whisper API 配置
@@ -596,6 +598,7 @@ class TranscribeConfig:
         )
         lines.append(f"Language: {self.transcribe_language or 'Auto'}")
         lines.append(f"Word Timestamp: {self.need_word_time_stamp}")
+        lines.append(f"ASR Cache: {self.use_asr_cache}")
         lines.append(
             f"Output Format: {self.output_format.value if self.output_format else 'None'}"
         )

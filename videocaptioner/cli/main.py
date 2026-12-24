@@ -120,7 +120,7 @@ def _build_transcribe_parser(subparsers) -> None:
     asr.add_argument("--language", metavar="CODE",
                      help="Source language as ISO 639-1 code, or 'auto' (default: auto)")
     asr.add_argument("--word-timestamps", action="store_true",
-                     help="Include word-level timestamps (for subtitle splitting)")
+                     help="Include word-level timestamps (for subtitle splitting; the `process` pipeline enables it by default)")
     asr.add_argument("--whisper-api-key", metavar="KEY",
                      help="Whisper API key (for --asr whisper-api)")
     asr.add_argument("--whisper-api-base", metavar="URL",
@@ -178,7 +178,8 @@ def _build_subtitle_parser(subparsers) -> None:
     proc = p.add_argument_group("Processing options")
     proc.add_argument("--no-optimize", action="store_true", help="Skip LLM subtitle optimization")
     proc.add_argument("--no-translate", action="store_true", help="Skip translation")
-    proc.add_argument("--no-split", action="store_true", help="Skip subtitle re-segmentation")
+    proc.add_argument("--no-split", action="store_true",
+                      help="Disable automatic subtitle re-segmentation (auto-wrapping is ON by default)")
 
     trans = p.add_argument_group("Translation options")
     trans.add_argument(

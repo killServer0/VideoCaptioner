@@ -91,6 +91,7 @@ DEFAULTS: Dict[str, Any] = {
     "transcribe": {
         "asr": "bijian",
         "language": "auto",
+        "use_asr_cache": True,
         "faster_whisper": {
             "model": "large-v3",
             "device": "auto",

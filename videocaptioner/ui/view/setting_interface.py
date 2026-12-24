@@ -21,7 +21,16 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 
-from videocaptioner.config import AUTHOR, FEEDBACK_URL, HELP_URL, RELEASE_URL, VERSION, YEAR
+from videocaptioner.config import (
+    AUTHOR,
+    FEEDBACK_URL,
+    FORK_MAINTAINER,
+    HELP_URL,
+    RELEASE_URL,
+    UPSTREAM_REPO_URL,
+    VERSION,
+    YEAR,
+)
 from videocaptioner.core.constant import (
     INFOBAR_DURATION_ERROR,
     INFOBAR_DURATION_SUCCESS,
@@ -113,6 +122,14 @@ class SettingInterface(ScrollArea):
             cfg.need_translate,
             self.translateGroup,
         )
+        # 默认开启：字幕自动换行 / 重新断句（默认值 True，可在此或字幕界面齿轮里关闭）
+        self.subtitleSplitCard = SwitchSettingCard(
+            FIF.ALIGNMENT,
+            self.tr("字幕分割（自动换行）"),
+            self.tr("默认开启：用大模型把长句拆成短句并按时间戳分配，关闭后保留原始分句，不再自动换行"),
+            cfg.need_split,
+            self.translateGroup,
+        )
         self.targetLanguageCard = ComboBoxSettingCard(
             cfg.target_language,
             FIF.LANGUAGE,
@@ -179,6 +196,14 @@ class SettingInterface(ScrollArea):
             cfg.cache_enabled,
             self.personalGroup,
         )
+        # 恢复 v1.3.3 的 ASR 结果缓存独立开关（只影响转录识别结果的复用）
+        self.useAsrCacheCard = SwitchSettingCard(
+            FIF.SYNC,
+            self.tr("复用 ASR 识别结果缓存"),
+            self.tr("相同音频与识别参数下直接复用上次的转录结果，不重复调用识别；关闭后每次重新识别（总缓存关闭时本项不生效）"),
+            cfg.use_asr_cache,
+            self.saveGroup,
+        )
         self.themeCard = OptionsSettingCard(
             cfg.themeMode,
             FIF.BRUSH,
@@ -233,16 +258,27 @@ class SettingInterface(ScrollArea):
             self.tr("关于"),
             "© "
             + self.tr("版权所有")
-            + f" {YEAR}, {AUTHOR}. "
+            + f" {YEAR}, {AUTHOR}（原作者） / {FORK_MAINTAINER}（改版维护）. "
+            + self.tr("上游项目：")
+            + f"{UPSTREAM_REPO_URL} "
             + self.tr("版本")
             + " "
             + VERSION,
+            self.aboutGroup,
+        )
+        # 启动时检查更新（真正生效的开关：关闭后启动阶段不再联网请求版本接口）
+        self.checkUpdateAtStartUpCard = SwitchSettingCard(
+            FIF.UPDATE,
+            self.tr("启动时检查更新"),
+            self.tr("仅提示新版本、不会强制更新；下载链接指向本仓库的 Releases 页面"),
+            cfg.checkUpdateAtStartUp,
             self.aboutGroup,
         )
 
         # 添加卡片到对应的组
         self.translateGroup.addSettingCard(self.subtitleCorrectCard)
         self.translateGroup.addSettingCard(self.subtitleTranslateCard)
+        self.translateGroup.addSettingCard(self.subtitleSplitCard)
         self.translateGroup.addSettingCard(self.targetLanguageCard)
 
         self.subtitleGroup.addSettingCard(self.subtitleStyleCard)
@@ -253,6 +289,7 @@ class SettingInterface(ScrollArea):
 
         self.saveGroup.addSettingCard(self.savePathCard)
         self.saveGroup.addSettingCard(self.cacheEnabledCard)
+        self.saveGroup.addSettingCard(self.useAsrCacheCard)
 
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.themeColorCard)
@@ -262,6 +299,7 @@ class SettingInterface(ScrollArea):
         self.aboutGroup.addSettingCard(self.helpCard)
         self.aboutGroup.addSettingCard(self.feedbackCard)
         self.aboutGroup.addSettingCard(self.aboutCard)
+        self.aboutGroup.addSettingCard(self.checkUpdateAtStartUpCard)
 
     def __createLLMServiceCards(self):
         """创建LLM服务相关的配置卡片"""
@@ -759,6 +797,9 @@ class SettingInterface(ScrollArea):
         self.subtitleTranslateCard.checkedChanged.connect(
             signalBus.subtitle_translation_changed
         )
+        self.subtitleSplitCard.checkedChanged.connect(
+            lambda *_: self.translateGroup.adjustSize()
+        )
         self.targetLanguageCard.comboBox.currentTextChanged.connect(
             signalBus.target_language_changed
         )
@@ -907,6 +948,7 @@ class SettingInterface(ScrollArea):
             )
 
     def checkUpdate(self):
+        # Fork policy: "检查更新" opens this fork's Releases page and never forces an update.
         webbrowser.open(RELEASE_URL)
 
     def __onLLMServiceChanged(self, service):
