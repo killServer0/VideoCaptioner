@@ -1,4 +1,5 @@
 import os
+import threading
 from pathlib import Path
 from typing import List
 
@@ -27,6 +28,11 @@ from videocaptioner.core.optimize.optimize import SubtitleOptimizer
 from videocaptioner.core.split.split import SubtitleSplitter
 from videocaptioner.core.translate.factory import TranslatorFactory
 from videocaptioner.core.translate.types import TranslatorType
+from videocaptioner.core.utils.cancel import (
+    TaskCancelledError,
+    clear_cancel_event,
+    set_cancel_event,
+)
 from videocaptioner.core.utils.logger import setup_logger
 
 SERVICE_TO_TYPE = {
@@ -78,6 +84,16 @@ class SubtitleThread(QThread):
         self.finished_subtitle_length = 0
         self.custom_prompt_text = ""
         self.optimizer = None
+        # 协作式取消：批量调度器可注入共享的 threading.Event
+        self.cancel_event = threading.Event()
+
+    def set_cancel_event(self, event: threading.Event) -> None:
+        """让本线程响应外部的取消事件（批量取消用）。"""
+        self.cancel_event = event
+
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise TaskCancelledError("任务已取消")
 
     def set_custom_prompt_text(self, text: str):
         self.custom_prompt_text = text
@@ -112,8 +128,10 @@ class SubtitleThread(QThread):
             stage="subtitle",
         )
 
+        set_cancel_event(self.cancel_event)
         try:
             logger.info(f"\n{self.task.subtitle_config.print_config()}")
+            self._check_cancelled()
 
             # 字幕文件路径检查、对断句字幕路径进行定义
             subtitle_path = self.task.subtitle_path
@@ -156,6 +174,7 @@ class SubtitleThread(QThread):
                     split_with_llm = False
                     self.progress.emit(5, self.tr("LLM 不可用，使用本地规则自动换行..."))
 
+            self._check_cancelled()
             # 2. 重新断句（对于字词级字幕）
             if subtitle_config.need_split and (asr_data.is_word_timestamp() or len(asr_data.segments) > 0):
                 update_stage("split")
@@ -170,8 +189,10 @@ class SubtitleThread(QThread):
                     use_llm=split_with_llm,
                 )
                 asr_data = splitter.split_subtitle(asr_data)
+                self._check_cancelled()
                 self.update_all.emit(asr_data.to_json())
 
+            self._check_cancelled()
             # 3. 优化字幕
             context_info = f'The subtitles below are from a file named "{task_file}". Use this context to improve accuracy if needed.\n'
             custom_prompt = context_info + (subtitle_config.custom_prompt_text or "") + "\n"
@@ -192,10 +213,12 @@ class SubtitleThread(QThread):
                     update_callback=self.callback,
                 )
                 asr_data = optimizer.optimize_subtitle(asr_data)
+                self._check_cancelled()
                 if subtitle_config.need_remove_punctuation:
                     asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
 
+            self._check_cancelled()
             # 4. 翻译字幕
             if subtitle_config.need_translate:
                 update_stage("translate")
@@ -211,6 +234,7 @@ class SubtitleThread(QThread):
                 )
 
                 asr_data = translator.translate_subtitle(asr_data)
+                self._check_cancelled()
 
                 # 移除末尾标点符号
                 if subtitle_config.need_remove_punctuation:
@@ -262,11 +286,15 @@ class SubtitleThread(QThread):
             logger.info("优化完成")
             self.finished.emit(self.task.video_path, self.task.output_path)
 
+        except TaskCancelledError:
+            logger.info("字幕处理任务已取消：%s", self.task.video_path or self.task.subtitle_path)
+            self.progress.emit(0, self.tr("已取消"))
         except Exception as e:
             logger.exception(f"字幕处理失败: {str(e)}")
             self.error.emit(str(e))
             self.progress.emit(100, self.tr("字幕处理失败"))
         finally:
+            clear_cancel_event()
             clear_task_context()
 
     def need_llm(self, subtitle_config: SubtitleConfig, asr_data: ASRData):
@@ -332,6 +360,8 @@ class SubtitleThread(QThread):
             raise PublicQuotaExceeded(quota_exhausted_message(limit))
 
     def callback(self, result: List[SubtitleProcessData]):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return
         self.finished_subtitle_length += len(result)
         # 简单计算当前进度（0-100%）
         progress = min(int((self.finished_subtitle_length / max(self.subtitle_length, 1)) * 100), 100)
@@ -344,8 +374,12 @@ class SubtitleThread(QThread):
         self.update.emit(result_dict)
 
     def stop(self):
-        """停止所有处理"""
+        """停止所有处理（单任务 UI 的停止按钮：先发协作取消信号，短暂等待后再 terminate）"""
         try:
+            try:
+                self.cancel_event.set()
+            except Exception:
+                pass
             # 先停止优化器
             if hasattr(self, "optimizer") and self.optimizer:
                 try:

@@ -11,6 +11,7 @@ from PIL import Image
 
 from videocaptioner.config import CACHE_PATH, FONTS_PATH, RESOURCE_PATH
 from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.utils.cancel import TaskCancelledError, is_cancelled
 from videocaptioner.core.utils.logger import setup_logger
 
 from .ass_utils import auto_wrap_ass_file
@@ -360,6 +361,8 @@ def render_ass_video(
             current_time = 0
 
             while True:
+                if is_cancelled():
+                    raise TaskCancelledError("任务已取消")
                 output_line = process.stderr.readline()
                 if not output_line or (process.poll() is not None):
                     break
@@ -404,6 +407,10 @@ def render_ass_video(
 
             logger.debug("ASS subtitle rendering complete")
 
+        except TaskCancelledError:
+            if process and process.poll() is None:
+                process.kill()
+            raise
         except subprocess.SubprocessError as e:
             logger.error("FFmpeg process error")
             logger.error(f"Error: {str(e)}")

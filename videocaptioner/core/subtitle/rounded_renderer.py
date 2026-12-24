@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 from PIL import Image, ImageDraw
 
 from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.utils.cancel import TaskCancelledError, is_cancelled, run_cancellable
 from videocaptioner.core.utils.logger import setup_logger
 
 from .font_utils import FontType, get_font
@@ -343,6 +344,8 @@ def render_rounded_video(
         subtitle_frames = []
 
         for i, seg in enumerate(asr_data.segments):
+            if is_cancelled():
+                raise TaskCancelledError("任务已取消")
             # 根据布局确定主副文本
             if layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
                 primary, secondary = seg.text, ""
@@ -378,6 +381,8 @@ def render_rounded_video(
         total_batches = (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE
 
         for batch_idx in range(total_batches):
+            if is_cancelled():
+                raise TaskCancelledError("任务已取消")
             start_idx = batch_idx * BATCH_SIZE
             end_idx = min((batch_idx + 1) * BATCH_SIZE, len(subtitle_frames))
             batch_frames = subtitle_frames[start_idx:end_idx]
@@ -436,7 +441,7 @@ def render_rounded_video(
                 cmd_str = subprocess.list2cmdline(cmd)
                 logger.debug(f"FFmpeg cmd: {cmd_str}")
 
-            result = subprocess.run(
+            result = run_cancellable(
                 cmd,
                 capture_output=True,
                 text=True,

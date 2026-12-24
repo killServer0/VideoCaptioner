@@ -1,11 +1,17 @@
 import datetime
 import tempfile
+import threading
 from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from videocaptioner.core.asr import transcribe
 from videocaptioner.core.entities import TranscribeOutputFormatEnum, TranscribeTask
+from videocaptioner.core.utils.cancel import (
+    TaskCancelledError,
+    clear_cancel_event,
+    set_cancel_event,
+)
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_utils import video2audio
 
@@ -20,13 +26,31 @@ class TranscriptThread(QThread):
     def __init__(self, task: TranscribeTask):
         super().__init__()
         self.task = task
+        # 协作式取消：调度器（批量并发）可通过 set_cancel_event() 注入共享事件；单任务时自建
+        self._own_cancel_event = threading.Event()
+        self.cancel_event = self._own_cancel_event
+
+    def set_cancel_event(self, event: threading.Event) -> None:
+        """让本线程响应外部的取消事件（批量取消用）。"""
+        self.cancel_event = event
+
+    def _bind_cancel_event(self) -> None:
+        if getattr(self, "cancel_event", None) is None:
+            self.cancel_event = threading.Event()
+        set_cancel_event(self.cancel_event)
+
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise TaskCancelledError("任务已取消")
 
     def run(self):
+        self._bind_cancel_event()
         try:
             self.task.started_at = datetime.datetime.now()
             logger.info(f"\n{self.task.transcribe_config.print_config()}")
 
             self._validate_task()
+            self._check_cancelled()
 
             # 检查是否已下载字幕文件
             if self._check_downloaded_subtitle():
@@ -34,10 +58,15 @@ class TranscriptThread(QThread):
 
             self._perform_transcription()
 
+        except TaskCancelledError:
+            logger.info("转录任务已取消：%s", self.task.file_path)
+            self.progress.emit(0, self.tr("已取消"))
         except Exception as e:
             logger.exception("转录过程中发生错误: %s", str(e))
             self.error.emit(str(e))
             self.progress.emit(100, self.tr("转录失败"))
+        finally:
+            clear_cancel_event()
 
     def _validate_task(self):
         """验证任务配置"""
@@ -92,6 +121,7 @@ class TranscriptThread(QThread):
         temp_audio_file.close()  # 立即关闭文件句柄，让 ffmpeg 可以写入
 
         try:
+            self._check_cancelled()
             # 转换音频文件
             # 获取选中的音轨索引（如果有）
             audio_track_index = self.task.selected_audio_track_index
@@ -100,6 +130,7 @@ class TranscriptThread(QThread):
                 output=temp_audio_path,
                 audio_track_index=audio_track_index,
             )
+            self._check_cancelled()
             if not is_success:
                 logger.error("音频转换失败")
                 raise RuntimeError(self.tr("音频转换失败"))
@@ -113,6 +144,7 @@ class TranscriptThread(QThread):
                 self.task.transcribe_config,
                 callback=self.progress_callback,
             )
+            self._check_cancelled()
 
             # 保存字幕文件（根据配置的输出格式）
             output_path = Path(self.task.output_path)
@@ -145,5 +177,7 @@ class TranscriptThread(QThread):
             Path(temp_audio_path).unlink(missing_ok=True)
 
     def progress_callback(self, value, message):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return
         progress = min(20 + (value * 0.8), 100)
         self.progress.emit(int(progress), message)

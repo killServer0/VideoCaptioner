@@ -16,6 +16,7 @@ from ..entities import (
 from ..subtitle.ass_renderer import render_ass_video
 from ..subtitle.ass_utils import auto_wrap_ass_file
 from ..subtitle.rounded_renderer import render_rounded_video
+from ..utils.cancel import TaskCancelledError, is_cancelled, run_cancellable
 from ..utils.logger import setup_logger
 
 if TYPE_CHECKING:
@@ -98,10 +99,9 @@ def video2audio(input_file: str, output: str = "", audio_track_index: int = 0) -
     logger.debug(f"Audio conversion cmd: {' '.join(cmd)}")
 
     try:
-        result = subprocess.run(
+        result = run_cancellable(
             cmd,
             capture_output=True,
-            check=True,
             encoding="utf-8",
             errors="replace",
             creationflags=(
@@ -123,6 +123,8 @@ def video2audio(input_file: str, output: str = "", audio_track_index: int = 0) -
         if e.stderr:
             logger.error(f"stderr: {e.stderr}")
         return False
+    except TaskCancelledError:
+        raise
     except Exception as e:
         logger.exception(f"音频转换出错: {str(e)}")
         return False
@@ -225,10 +227,9 @@ def add_subtitles(
             ]
             logger.debug(f"FFmpeg soft subtitle cmd: {' '.join(cmd)}")
             try:
-                subprocess.run(
+                result = run_cancellable(
                     cmd,
                     capture_output=True,
-                    check=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -238,6 +239,10 @@ def add_subtitles(
                         else 0
                     ),
                 )
+                if result.returncode != 0:
+                    raise subprocess.CalledProcessError(
+                        result.returncode, cmd, result.stdout, result.stderr
+                    )
                 logger.debug("Soft subtitle added")
             except subprocess.CalledProcessError as e:
                 logger.error("FFmpeg soft subtitle failed")
@@ -313,6 +318,8 @@ def add_subtitles(
                 current_time = 0
 
                 while True:
+                    if is_cancelled():
+                        raise TaskCancelledError("任务已取消")
                     output_line = process.stderr.readline()
                     if not output_line or (process.poll() is not None):
                         break
@@ -356,6 +363,10 @@ def add_subtitles(
                     raise Exception(f"FFmpeg Return code: {return_code}")
                 logger.debug("Video synthesis complete")
 
+            except TaskCancelledError:
+                if process and process.poll() is None:
+                    process.kill()
+                raise
             except subprocess.SubprocessError as e:
                 logger.error("FFmpeg process error")
                 logger.error(f"Error: {str(e)}")

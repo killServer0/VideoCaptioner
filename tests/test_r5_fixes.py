@@ -178,7 +178,8 @@ class TestBatchConcurrencyAndPromo:
         c = Config()
         assert c.batch_max_concurrent.defaultValue == 1
         assert c.batch_max_concurrent.validator.min == 1
-        assert c.batch_max_concurrent.validator.max == 8
+        # r6: 上限提升到 16（48GB 大显存卡可开 8 以上）
+        assert c.batch_max_concurrent.validator.max == 16
 
     def test_batch_thread_reads_setting_and_clamps(self):
         from videocaptioner.ui.thread.batch_process_thread import BatchProcessThread
@@ -189,7 +190,7 @@ class TestBatchConcurrencyAndPromo:
         t.set_max_concurrent_tasks(0)
         assert t.max_concurrent_tasks == 1
         t.set_max_concurrent_tasks(99)
-        assert t.max_concurrent_tasks == 8
+        assert t.max_concurrent_tasks == 16
 
     def test_setting_card_added_and_promo_card_never_shown(self):
         text = (ROOT / "videocaptioner" / "ui" / "view" / "setting_interface.py").read_text(encoding="utf-8")

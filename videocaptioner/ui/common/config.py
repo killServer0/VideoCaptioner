@@ -384,9 +384,10 @@ class Config(QConfig):
     cache_enabled = ConfigItem("Cache", "CacheEnabled", True, BoolValidator())
     # v1.3.3 的 ASR 结果缓存开关（只影响 ASR；全局缓存关闭时 ASR 缓存也不生效）
     use_asr_cache = ConfigItem("Transcribe", "UseASRCache", True, BoolValidator())
-    # r5：批量处理页同时运行的任务数（1 = 原来的逐个处理；>1 = 多视频并行）。批量处理页启动时读取。
+    # 批量处理页同时运行的任务数（1 = 逐个处理；>1 = 多视频并行）。批量处理页每次开始/加入任务时读取。
+    # r6：上限 8 → 16（大显存卡如 RTX PRO 5000 Blackwell 48GB 可开高并发；普通 6~8GB 卡建议 1~2）
     batch_max_concurrent = ConfigItem(
-        "BatchProcess", "MaxConcurrentTasks", 1, RangeValidator(1, 8)
+        "BatchProcess", "MaxConcurrentTasks", 1, RangeValidator(1, 16)
     )
 
     # ------------------- 改版默认值迁移标记 -------------------

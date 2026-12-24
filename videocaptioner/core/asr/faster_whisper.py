@@ -13,6 +13,7 @@ except ImportError:
     GPUtil = None  # type: ignore[assignment]
 
 from ...config import BIN_PATH, BUNDLED_BIN_PATH
+from ..utils.cancel import TaskCancelledError, is_cancelled
 from ..utils.logger import setup_logger
 from ..utils.subprocess_helper import StreamReader
 from .asr_data import ASRData, ASRDataSeg
@@ -358,6 +359,19 @@ class FasterWhisperASR(BaseASR):
 
             # 实时处理输出
             while True:
+                # 协作式取消：用户取消任务时立刻结束 faster-whisper-xxl.exe 子进程（释放显存）
+                if is_cancelled():
+                    logger.info("Faster Whisper 任务被取消，正在结束子进程: %s", cmd[0])
+                    try:
+                        if self.process.poll() is None:
+                            self.process.terminate()
+                            try:
+                                self.process.wait(timeout=3)
+                            except Exception:
+                                self.process.kill()
+                    except Exception:
+                        pass
+                    raise TaskCancelledError("任务已取消") from None
                 # 检查进程状态
                 if self.process.poll() is not None:
                     # 进程已ended，Reading剩余输出
@@ -417,18 +431,29 @@ class FasterWhisperASR(BaseASR):
         return f"{self.crc32_hex}-{cmd_hash}"
 
 
+# Blackwell（sm_120）及 RTX 50 系命名：GeForce RTX 50xx / RTX PRO 5000、RTX PRO 6000 Blackwell 等。
+# 旧版 CTranslate2 在 sm_120 上默认的 int8 量化路径会失败（CUBLAS_STATUS_NOT_SUPPORTED），
+# 显式 --compute_type float16 可绕过；这里按 GPU 名称识别整条 Blackwell 产品线。
+_BLACKWELL_GPU_NAME_RE = re.compile(
+    r"(\brtx\s*50(?:90|80|70|60|50)\b|rtx\s*pro\s*\d{4}\s*blackwell|\bblackwell\b|\bb100\b|\bb200\b|\bgb200\b|\bgb300\b)"
+)
+
+
 def is_rtx_50_series() -> bool:
-    """检测是否为 RTX 50 系显卡"""
+    """检测是否为 RTX 50 系 / Blackwell 架构显卡（需要显式 float16 计算类型）。
+
+    包含：GeForce RTX 50xx（含笔记本版）、RTX PRO 5000/6000/4500/4000 Blackwell、名称含 Blackwell 的卡。
+    名称来自 GPUtil -> nvidia-smi 的 GPU 名，如 "NVIDIA RTX PRO 5000 Blackwell"、"NVIDIA GeForce RTX 5090"。
+    """
     if GPUtil is None:
         logger.debug("GPUtil 未安装，无法检测 GPU 型号")
         return False
     try:
         gpus = GPUtil.getGPUs()
         for gpu in gpus:
-            gpu_name = gpu.name.lower()
-            # 检测是否包含 50 系列标识，如 RTX 5090, RTX 5080 等
-            if re.search(r"rtx\s*50\d{2}", gpu_name):
-                logger.debug(f"Detected RTX 50 系显卡: {gpu.name}")
+            gpu_name = (gpu.name or "").lower()
+            if _BLACKWELL_GPU_NAME_RE.search(gpu_name):
+                logger.debug(f"Detected RTX 50 / Blackwell GPU: {gpu.name} -> 使用 --compute_type float16")
                 return True
     except Exception as e:
         logger.debug(f"无法检测 GPU 型号: {e}")

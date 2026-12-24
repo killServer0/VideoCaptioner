@@ -11,6 +11,8 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import json_repair
 
+from videocaptioner.core.llm.context import pool_initializer, task_context_snapshot
+
 from ..asr.asr_data import ASRData, ASRDataSeg
 from ..entities import SubtitleProcessData
 from ..llm import call_llm
@@ -63,7 +65,7 @@ class SubtitleOptimizer:
 
     def _init_thread_pool(self) -> None:
         """初始化线程池并注册清理函数"""
-        self.executor = ThreadPoolExecutor(max_workers=self.thread_num)
+        self.executor = ThreadPoolExecutor(max_workers=self.thread_num, initializer=pool_initializer(task_context_snapshot()))
         atexit.register(self.stop)
 
     def optimize_subtitle(self, subtitle_data: Union[str, ASRData]) -> ASRData:

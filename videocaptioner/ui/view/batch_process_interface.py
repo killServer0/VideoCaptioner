@@ -132,10 +132,12 @@ class BatchProcessInterface(QWidget):
         self.task_type_combo.currentTextChanged.connect(self.on_task_type_changed)
 
     def setup_connections(self):
-        # 批处理线程信号连接
+        # 批处理线程信号连接（cross-thread：AutoConnection 会排队到主线程执行槽）
         self.batch_thread.task_progress.connect(self.update_task_progress)
         self.batch_thread.task_error.connect(self.on_task_error)
         self.batch_thread.task_completed.connect(self.on_task_completed)
+        self.batch_thread.task_cancelled.connect(self.on_task_cancelled)
+        self.batch_thread.concurrency_changed.connect(self.on_concurrency_changed)
 
         # 表格右键菜单
         self.task_table.setContextMenuPolicy(Qt.CustomContextMenu)  # type: ignore
@@ -331,6 +333,9 @@ class BatchProcessInterface(QWidget):
 
         if status != str(BatchTaskStatus.WAITING):
             start_action.setEnabled(False)
+        # 只有等待中/处理中的任务能取消（已完成、失败、已取消的不行）
+        if status not in (str(BatchTaskStatus.WAITING), str(BatchTaskStatus.RUNNING)):
+            cancel_action.setEnabled(False)
 
         menu.exec_(self.task_table.viewport().mapToGlobal(pos))
 
@@ -348,30 +353,70 @@ class BatchProcessInterface(QWidget):
 
         open_folder(output_dir)
 
-    def update_task_progress(self, file_path: str, progress: int, status: str):
+    def _find_row(self, file_path: str) -> int:
         for row in range(self.task_table.rowCount()):
-            if self.task_table.item(row, 0).toolTip() == file_path:
-                # 更新进度条
-                progress_bar = self.task_table.cellWidget(row, 1)
-                progress_bar.setValue(progress)
-                # 更新状态
-                self.task_table.item(row, 2).setText(status)
-                break
+            item = self.task_table.item(row, 0)
+            if item is not None and item.toolTip() == file_path:
+                return row
+        return -1
+
+    def update_task_progress(self, file_path: str, progress: int, status: str):
+        row = self._find_row(file_path)
+        if row < 0:
+            return
+        # 更新进度条
+        progress_bar = self.task_table.cellWidget(row, 1)
+        if progress_bar is not None:
+            progress_bar.setValue(progress)
+        status_item = self.task_table.item(row, 2)
+        if status_item is not None:
+            status_item.setText(status)
 
     def on_task_error(self, file_path: str, error: str):
-        for row in range(self.task_table.rowCount()):
-            if self.task_table.item(row, 0).toolTip() == file_path:
-                status_item = self.task_table.item(row, 2)
-                status_item.setText(str(BatchTaskStatus.FAILED))
-                status_item.setToolTip(error)
-                break
+        row = self._find_row(file_path)
+        if row < 0:
+            return
+        status_item = self.task_table.item(row, 2)
+        status_item.setText(str(BatchTaskStatus.FAILED))
+        status_item.setToolTip(error)
+        status_item.setForeground(QColor("#C42B1C"))
+        # 失败不能继续显示满进度条（完整流程可能停在中间进度）
+        progress_bar = self.task_table.cellWidget(row, 1)
+        if progress_bar is not None and progress_bar.value() >= 100:
+            progress_bar.setValue(0)
 
     def on_task_completed(self, file_path: str):
-        for row in range(self.task_table.rowCount()):
-            if self.task_table.item(row, 0).toolTip() == file_path:
-                self.task_table.item(row, 2).setText(str(BatchTaskStatus.COMPLETED))
-                self.task_table.item(row, 2).setForeground(QColor("#13A10E"))
-                break
+        row = self._find_row(file_path)
+        if row < 0:
+            return
+        status_item = self.task_table.item(row, 2)
+        status_item.setText(str(BatchTaskStatus.COMPLETED))
+        status_item.setForeground(QColor("#13A10E"))
+        progress_bar = self.task_table.cellWidget(row, 1)
+        if progress_bar is not None:
+            progress_bar.setValue(100)
+
+    def on_task_cancelled(self, file_path: str):
+        row = self._find_row(file_path)
+        if row < 0:
+            return
+        status_item = self.task_table.item(row, 2)
+        status_item.setText(str(BatchTaskStatus.CANCELLED))
+        status_item.setForeground(Qt.gray)  # type: ignore
+        progress_bar = self.task_table.cellWidget(row, 1)
+        if progress_bar is not None:
+            progress_bar.setValue(0)
+
+    def on_concurrency_changed(self, value: int):
+        # 并发数改了：只是显示一个轻提示（不打断正在跑的任务）
+        if value > 1 and self.batch_thread.isRunning():
+            InfoBar.info(
+                title=self.tr("并发数已调整"),
+                content=self.tr(f"同时运行的任务数：{value}（已在运行的任务不受影响）"),
+                duration=INFOBAR_DURATION_INFO,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
 
     def start_all_tasks(self):
         # 检查是否有任务
@@ -402,20 +447,23 @@ class BatchProcessInterface(QWidget):
             return
 
         # 显示开始处理的提示
+        # 开始处理任务前按设置刷新并发数（设置 → LLM 配置 → 批量处理并发数）
+        concurrency = 1
+        try:
+            from videocaptioner.ui.common.config import cfg
+            from videocaptioner.ui.thread.batch_process_thread import clamp_concurrency
+
+            concurrency = clamp_concurrency(cfg.batch_max_concurrent.value)
+            self.batch_thread.set_max_concurrent_tasks(concurrency)
+        except Exception:
+            pass
         InfoBar.success(
             title=self.tr("开始处理"),
-            content=f"开始处理 {waiting_tasks} 个任务",
+            content=self.tr(f"开始处理 {waiting_tasks} 个任务（同时最多 {concurrency} 个）"),
             duration=INFOBAR_DURATION_SUCCESS,
             position=InfoBarPosition.TOP,
             parent=self,
         )
-        # 开始处理任务前按设置刷新并发数（设置 → LLM 配置 → 批量处理并发数）
-        try:
-            from videocaptioner.ui.common.config import cfg
-
-            self.batch_thread.set_max_concurrent_tasks(int(cfg.batch_max_concurrent.value))
-        except Exception:
-            pass
         # 开始处理任务
         for row in range(self.task_table.rowCount()):
             file_path = self.task_table.item(row, 0).toolTip()
@@ -436,18 +484,31 @@ class BatchProcessInterface(QWidget):
             parent=self,
         )
 
-        # 创建并添加单个任务
+        # 创建并添加单个任务（仅当该行仍是等待中，避免对已完成/运行中的任务重复入队）
+        row = self._find_row(file_path)
+        if row >= 0 and self.task_table.item(row, 2).text() != str(BatchTaskStatus.WAITING):
+            return
         task_type = BatchTaskType(self.task_type_combo.currentText())
         batch_task = BatchTask(file_path, task_type)
         self.batch_thread.add_task(batch_task)
 
     def cancel_task(self, file_path: str):
+        """取消单个任务：只停这一个，不影响其它任务。
+
+        * 排队中（等待中）：立刻标记为已取消并从队列移除；
+        * 运行中：发协作取消信号，工作线程在下一个检查点自行退出后状态变为「已取消」；
+          期间状态栏显示「取消中…」，不会立刻把行删掉（避免信号迟到造成错位）。
+        """
+        row = self._find_row(file_path)
+        if row < 0:
+            self.batch_thread.stop_task(file_path)
+            return
+        status_item = self.task_table.item(row, 2)
+        if status_item.text() == str(BatchTaskStatus.CANCELLED):
+            return
+        if status_item.text() == str(BatchTaskStatus.RUNNING):
+            status_item.setText(self.tr("取消中…"))
         self.batch_thread.stop_task(file_path)
-        # 从表格中移除任务
-        for row in range(self.task_table.rowCount()):
-            if self.task_table.item(row, 0).toolTip() == file_path:
-                self.task_table.removeRow(row)
-                break
 
     def clear_tasks(self):
         self.batch_thread.stop_all()
