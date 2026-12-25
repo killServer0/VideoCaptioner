@@ -78,6 +78,8 @@ class BatchTask:
         # 流水线阶段产物（重试时从失败的那个阶段继续，而不是重跑已经成功的阶段）
         self.transcribe_output: str = ""
         self.subtitle_output: str = ""
+        # r15：任务成功完成后的最终输出文件（写入「已处理视频记录表」时一并记录）
+        self.last_output_path: str = ""
 
     def is_running(self) -> bool:
         return self.status == BatchTaskStatus.RUNNING
@@ -143,6 +145,14 @@ class BatchProcessThread(QThread):
         # r13：报错重试队列 [(ready_at_monotonic, task)] 与重试间隔（测试可把间隔调小）
         self._retry_queue: List[tuple] = []
         self._retry_delay = float(task_retry.TASK_RETRY_DELAY_SECONDS)
+        # r15：成功后是否写入「已处理视频记录表」以及来源标记（GUI 页面开启；单元测试默认关闭）
+        self._ledger_enabled = False
+        self._ledger_source = "batch"
+
+    def enable_ledger(self, enabled: bool = True, source: str = "batch") -> None:
+        """打开/关闭成功任务写入已处理视频记录表，并设置来源标记（batch / auto）。"""
+        self._ledger_enabled = bool(enabled)
+        self._ledger_source = str(source or "batch")
 
     # ---------------- 任务日志（崩溃续跑） ----------------
 
@@ -616,6 +626,7 @@ class BatchProcessThread(QThread):
             if not task or not task.output_path:
                 raise ValueError("Task output_path is None")
             batch_task.transcribe_output = str(task.output_path)
+            batch_task.last_output_path = str(task.output_path)
             batch_task.progress = max(batch_task.progress, 33)
             if batch_task.task_type == BatchTaskType.TRANS_SUB:
                 subtitle_task = self.factory.create_subtitle_task(
@@ -660,6 +671,7 @@ class BatchProcessThread(QThread):
         try:
             batch_task.progress = max(batch_task.progress, 66)
             batch_task.subtitle_output = str(subtitle_path or "")
+            batch_task.last_output_path = str(subtitle_path or "") or batch_task.last_output_path
             # 字幕产物已落盘：日志推进到合成阶段，崩溃后可直接从合成继续
             self._journal_update(
                 batch_task,
@@ -680,6 +692,12 @@ class BatchProcessThread(QThread):
         if batch_task.cancel_event.is_set():
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
             return
+        try:
+            out = getattr(task, "output_path", "") or ""
+            if out:
+                batch_task.last_output_path = str(out)
+        except Exception:  # noqa: BLE001
+            pass
         self._finalize(batch_task, BatchTaskStatus.COMPLETED)
 
     def _detach_thread(self, batch_task: BatchTask) -> None:
@@ -693,6 +711,7 @@ class BatchProcessThread(QThread):
         if status == BatchTaskStatus.COMPLETED:
             batch_task.progress = 100
             self._notify_completed(batch_task)
+            self._record_processed(batch_task)
         elif status == BatchTaskStatus.FAILED:
             # 最终失败：error_message 保持最后一次的原始错误（r6 契约：task_error 第二参就是错误文本）
             self._notify_error(batch_task)
@@ -704,6 +723,23 @@ class BatchProcessThread(QThread):
 
     def _notify_completed(self, batch_task: BatchTask) -> None:
         self.task_completed.emit(batch_task.file_path)
+
+    def _record_processed(self, batch_task: BatchTask) -> None:
+        """r15：任务成功完成 → 写入「已处理视频记录表」（失败只记日志，不影响任务结果）。"""
+        if not self._ledger_enabled:
+            return
+        try:
+            from videocaptioner.core.utils import processed_ledger
+
+            if not os.path.isfile(batch_task.file_path):
+                return
+            processed_ledger.mark_processed(
+                batch_task.file_path,
+                output_path=getattr(batch_task, "last_output_path", "") or "",
+                source=self._ledger_source,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("写入已处理视频记录表失败：%s", batch_task.file_path)
 
     def _notify_error(self, batch_task: BatchTask) -> None:
         self.task_error.emit(batch_task.file_path, batch_task.error_message)

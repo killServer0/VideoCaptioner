@@ -1,9 +1,10 @@
-"""Generate r14 installer branding images (Chinese, brand palette from resource/assets/logo-big.png).
+"""Generate installer branding images (r15: new film-strip / play app icon, brand palette).
 
-Outputs (written into scripts/installer_assets, committed with the repo):
+Outputs (written into scripts/installer_assets and resource/assets, committed with the repo):
   * wizard_side.bmp   164x314 24-bit BMP: left side panel for Inno modern wizard pages
   * wizard_small.bmp   55x55 24-bit BMP: top-right small logo on wizard pages
-  * UNINSTALL.ico      multi-size icon (also embedded into Setup, UNINSTALL.exe and the app exe)
+  * UNINSTALL.ico      multi-size icon (also embedded into Setup and UNINSTALL.exe)
+  * resource/assets/app.ico, logo.png, logo-big.png  (via scripts/make_app_icon.py)
 
 Run:  python scripts/make_installer_assets.py
 Requires Pillow (build-time only; not shipped to users).
@@ -16,16 +17,20 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "scripts" / "installer_assets"
-LOGO = ROOT / "resource" / "assets" / "logo-big.png"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 
-BG = (22, 25, 31)
-BG2 = (33, 39, 48)
-GREEN = (102, 188, 125)
-GREEN_LIGHT = (132, 214, 152)
+import make_app_icon  # noqa: E402
+
+OUT = ROOT / "scripts" / "installer_assets"
+
+BG = (20, 26, 28)
+BG2 = (26, 45, 40)
+GREEN = (36, 192, 134)
+GREEN_LIGHT = (128, 232, 188)
 WHITE = (244, 247, 250)
 TEXT = (214, 222, 232)
-MUTED = (150, 161, 176)
+MUTED = (150, 165, 172)
 
 
 def _font(names: list[str], size: int, index: int = 0):
@@ -48,28 +53,12 @@ def _cjk(size: int, bold: bool = False):
 
 
 def _logo_mark(size: int) -> Image.Image:
-    """The scissors mark from logo-big.png, corners rounded to transparency so it sits cleanly on dark panels."""
-    im = Image.open(LOGO).convert("RGBA")
-    # logo-big is a dark rounded plate over pure black; crop off the outer black corners a bit
-    side = min(im.width, im.height)
-    im = im.crop((0, 0, side, side)).resize((size, size), Image.LANCZOS)
-    mask = Image.new("L", (size, size), 0)
-    radius = max(2, int(size * 0.26))
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(im, (0, 0), mask)
-    return out
+    """新应用图标（胶片 + 播放）的透明圆角版本，用于深色面板。"""
+    return make_app_icon.render_icon(size, rounded=True)
 
 
 def make_icon(path: Path) -> None:
-    sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-    base = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-    # plate: green rounded square rim + dark inner mark for crisp small-size reading
-    d = ImageDraw.Draw(base)
-    d.rounded_rectangle([4, 4, 251, 251], radius=56, fill=GREEN + (255,))
-    mark = _logo_mark(232)
-    base.paste(mark, (12, 12), mark)
-    base.save(path, format="ICO", sizes=[(s, s) for s in sizes])
+    make_app_icon.write_ico(path)
 
 
 def _gradient(w: int, h: int, top: tuple, bottom: tuple) -> Image.Image:
@@ -95,9 +84,9 @@ def make_side(path: Path) -> None:
 
     # soft brand glow behind the logo + a faint bottom sheen (alpha-composited so it stays subtle)
     def _glow(d):
-        d.ellipse([W // 2 - 66, 22, W // 2 + 66, 154], fill=(102, 188, 125, 30))
-        d.ellipse([W // 2 - 48, 40, W // 2 + 48, 136], fill=(102, 188, 125, 34))
-        d.ellipse([-60, H - 46, 74, H + 70], fill=(102, 188, 125, 22))
+        d.ellipse([W // 2 - 66, 22, W // 2 + 66, 154], fill=(36, 192, 134, 30))
+        d.ellipse([W // 2 - 48, 40, W // 2 + 48, 136], fill=(36, 192, 134, 34))
+        d.ellipse([-60, H - 46, 74, H + 70], fill=(36, 192, 134, 22))
 
     im = _overlay(im, _glow)
 
@@ -116,7 +105,7 @@ def make_side(path: Path) -> None:
 
     # divider (on an overlay so alpha blends)
     def _divider(dd):
-        dd.rounded_rectangle([W // 2 - 22, 216, W // 2 + 22, 218], radius=1, fill=(102, 188, 125, 220))
+        dd.rounded_rectangle([W // 2 - 22, 216, W // 2 + 22, 218], radius=1, fill=(36, 192, 134, 220))
 
     im2 = _overlay(im, _divider)
     d = ImageDraw.Draw(im2, "RGBA")
@@ -141,23 +130,20 @@ def make_side(path: Path) -> None:
 
 def make_small(path: Path) -> None:
     S = 55
-    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    pd = ImageDraw.Draw(im)
-    pd.rounded_rectangle([0, 0, S - 1, S - 1], radius=13, fill=GREEN + (255,))
-    mark = _logo_mark(S - 10)
-    im.paste(mark, (5, 5), mark)
-    im.convert("RGB").save(path, format="BMP")
+    # Inno 的 24 位小向导图不支持透明：用铺满方形的图标，四角是渐变底色，不会出现黑角
+    im = make_app_icon.render_icon(S, rounded=False).convert("RGB")
+    im.save(path, format="BMP")
 
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
+    make_icon(OUT / "UNINSTALL.ico")
+    # 运行时资源（logo-big.png / logo.png / app.ico）与文档站副本一起重生成
+    written = make_app_icon.write_app_assets(ROOT)
     make_side(OUT / "wizard_side.bmp")
     make_small(OUT / "wizard_small.bmp")
-    make_icon(OUT / "UNINSTALL.ico")
-    # app icon lives with the other runtime assets and is also used by PyInstaller (VideoCaptioner.spec)
-    make_icon(ROOT / "resource" / "assets" / "app.ico")
-    for p in (OUT / "wizard_side.bmp", OUT / "wizard_small.bmp", OUT / "UNINSTALL.ico", ROOT / "resource" / "assets" / "app.ico"):
-        print(f"{p.name}: {p.stat().st_size} bytes")
+    for p in (OUT / "wizard_side.bmp", OUT / "wizard_small.bmp", OUT / "UNINSTALL.ico", *written):
+        print(f"{p.relative_to(ROOT)}: {p.stat().st_size} bytes")
     return 0
 
 

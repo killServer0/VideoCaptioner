@@ -26,6 +26,8 @@ class HomeInterface(QWidget):
         self._single_task_id: Optional[str] = None
         self._single_original_file: str = ""
         self._single_transcript_path: str = ""
+        # r15：单文件流程最终合成成功时，把原始视频写入「已处理视频记录表」
+        self._single_output_path: str = ""
         # r13：单文件流水线报错自动重试（最多 MAX_TASK_RETRIES 次；每个阶段重新计数）
         self._single_retries_used: int = 0
         self._single_retry_stage: str = ""
@@ -96,10 +98,37 @@ class HomeInterface(QWidget):
             logger.exception("写入单任务完成日志失败")
         self._cancel_single_retry_timer()
         self._single_retries_used = 0
+        # r15：只有「合成阶段成功完成」才把原始视频写入已处理记录表（仅转录/仅字幕的中间阶段不算）
+        if getattr(self, "_single_job_id", None) == job_id:
+            self._record_single_processed(job_id)
         if self._single_job_id == job_id:
             self._single_job_id = None
             self._single_original_file = ""
             self._single_transcript_path = ""
+            self._single_output_path = ""
+
+    def _record_single_processed(self, job_id: str) -> None:
+        """r15：单文件流程在合成阶段成功后，把原始视频写入「已处理视频记录表」。失败只记日志。"""
+        try:
+            job = job_journal.get_job(job_id)
+            stage = getattr(job, "stage", "") if job is not None else ""
+            if stage != job_journal.STAGE_SYNTHESIS:
+                return
+            payload = dict(getattr(job, "payload", {}) or {})
+            original = (
+                payload.get("original_file")
+                or getattr(self, "_single_original_file", "")
+                or payload.get("file_path")
+                or ""
+            )
+            if not original or not os.path.isfile(str(original)):
+                return
+            output = getattr(self, "_single_output_path", "") or payload.get("output_path", "")
+            from videocaptioner.core.utils import processed_ledger
+
+            processed_ledger.mark_processed(str(original), output_path=str(output or ""), source="single")
+        except Exception:  # noqa: BLE001
+            logger.exception("写入单文件处理记录失败：%s", job_id)
 
     def _fail_single_job(self, job_id: str, *_args) -> None:
         """任务报错（不是崩溃）→ 标记失败，避免下次启动反复重试必然失败的任务。"""
@@ -358,6 +387,10 @@ class HomeInterface(QWidget):
         )
         self._current_task_id = None  # 流程结束
         self._single_task_id = None
+        try:
+            self._single_output_path = str(getattr(synthesis_task, "output_path", "") or "")
+        except Exception:  # noqa: BLE001
+            self._single_output_path = ""
         self.video_synthesis_interface.set_task(synthesis_task)
         self.video_synthesis_interface.process()
         try:
