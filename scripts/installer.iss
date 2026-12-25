@@ -158,6 +158,12 @@ Name: "{group}\VideoCaptioner 命令行帮助 (CLI help)"; Filename: "{app}\vide
 [Run]
 Filename: "{app}\VideoCaptioner.exe"; Description: "立即启动 旧日字幕助手 VideoCaptioner"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
+[Registry]
+; r16: 自有的「上次安装位置」标记（独立于 Inno 的卸载项）。卸载时随 uninsdeletekey 清除。
+; 作用：即使 Inno 的卸载注册项被清理/损坏，下一次安装仍能识别旧版本并原位覆盖。
+Root: HKCU; Subkey: "Software\OldDayVideoCaptioner"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\OldDayVideoCaptioner"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"
+
 [UninstallRun]
 ; (r14) The purge helper runs from [Code] CurUninstallStepChanged after the user chooses to remove
 ; user data; only files installed under {app} plus the in-app launcher copy are handled by Inno.
@@ -218,6 +224,258 @@ begin
     Result := True
   else
     PrevVersion := '';
+end;
+
+// ---------------------------------------------------------------------------
+// r16：更可靠的「已安装旧版本」检测（供 UpdateReadyMemo / InitializeSetup / PrepareToInstall 用）
+//
+// 第 1 步 FindPreviousInstall —— Inno 自己的卸载注册项（最权威，含版本号）。
+// 第 2 步 FindPreviousInstallAnywhere —— 没找到注册项时，扫描常见安装位置：
+//     a) 本软件自有的 HKCU\Software\OldDayVideoCaptioner\InstallDir（r16 起写入，卸载时清除）；
+//     b) Inno 卸载键里所有 DisplayName 含 "VideoCaptioner" 的项（旧品牌名 / 历史 AppId）；
+//     c) 默认安装目录 %LOCALAPPDATA%\Programs\VideoCaptioner、旧默认目录及 %LOCALAPPDATA% /
+//        %ProgramFiles% 下的残留 VideoCaptioner.exe（含 r1~r13 老版本，它们虽无版本号也算旧版本）。
+//  返回 True 时 PrevDir 为旧版本安装目录（可能为空串），PrevVersion 为版本号或空串。
+//   版本号来源：卸载项 DisplayVersion → 安装目录 _internal\resource\version.txt →
+//   安装目录 _internal\_internal\resource\version.txt（极老布局）→ VideoCaptioner.exe 的 FileVersion。
+// ---------------------------------------------------------------------------
+
+function ReadVersionMarker(const AppDir: String): String;
+var
+  Lines: TArrayOfString;
+  Candidate: String;
+begin
+  Result := '';
+  if AppDir = '' then exit;
+  Candidate := AddBackslash(AppDir) + '_internal\resource\version.txt';
+  if LoadStringsFromFile(Candidate, Lines) then
+    if GetArrayLength(Lines) > 0 then
+    begin
+      Result := Trim(Lines[0]);
+      exit;
+    end;
+  Candidate := AddBackslash(AppDir) + '_internal\_internal\resource\version.txt';
+  if LoadStringsFromFile(Candidate, Lines) then
+    if GetArrayLength(Lines) > 0 then
+    begin
+      Result := Trim(Lines[0]);
+      exit;
+    end;
+end;
+
+function DirHasPreviousInstall(const AppDir: String): Boolean;
+begin
+  Result := (AppDir <> '') and
+            (FileExists(AddBackslash(AppDir) + 'VideoCaptioner.exe') or
+             FileExists(AddBackslash(AppDir) + 'videocaptioner.exe') or
+             FileExists(AddBackslash(AppDir) + 'unins000.exe'));
+end;
+
+// 读取 exe 的 FileVersion（r16+ 构建由 PyInstaller 版本资源写入）；失败返回 ''。
+function ReadExeFileVersion(const ExePath: String): String;
+var
+  Ver: String;
+begin
+  Result := '';
+  if not FileExists(ExePath) then exit;
+  try
+    if GetVersionNumbersString(ExePath, Ver) then
+    begin
+      Result := Ver;
+    end;
+  except
+    Result := '';
+  end;
+end;
+
+// 在某个注册表根键的 Uninstall 下查找 DisplayName 含 VideoCaptioner 的卸载项（r16）。
+function ScanUninstallRoot(Root: Integer; out Dir, Version: String): Boolean;
+var
+  I: Integer;
+  Names: TArrayOfString;
+  SubKey, Base, DisplayName, DispVer, InstallLoc: String;
+begin
+  Result := False;
+  Dir := '';
+  Version := '';
+  Base := 'Software\Microsoft\Windows\CurrentVersion\Uninstall';
+  Names := [];
+  if not RegGetSubkeyNames(Root, Base, Names) then exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    SubKey := Names[I];
+    if Pos('videocaptioner', LowerCase(SubKey)) > 0 then
+    begin
+      DisplayName := '';
+      DispVer := '';
+      InstallLoc := '';
+      RegQueryStringValue(Root, Base + '\' + SubKey, 'DisplayName', DisplayName);
+      if Pos('videocaptioner', LowerCase(DisplayName)) > 0 then
+      begin
+        RegQueryStringValue(Root, Base + '\' + SubKey, 'DisplayVersion', DispVer);
+        RegQueryStringValue(Root, Base + '\' + SubKey, 'InstallLocation', InstallLoc);
+        Log('ScanUninstallRoot: key=' + SubKey + ' name=' + DisplayName + ' ver=[' + DispVer + '] loc=[' + InstallLoc + ']');
+        Dir := Trim(InstallLoc);
+        Version := DispVer;
+        Result := True;
+        exit;
+      end;
+    end;
+  end;
+end;
+
+function FindPreviousInstallAnywhere(out PrevDir: String; out PrevVersion: String): Boolean;
+var
+  Candidate, RegDir: String;
+begin
+  Result := False;
+  PrevDir := '';
+  PrevVersion := '';
+  // a) 自有标记
+  RegDir := '';
+  if RegQueryStringValue(HKCU, 'Software\OldDayVideoCaptioner', 'InstallDir', RegDir) then
+    if DirHasPreviousInstall(RegDir) then
+    begin
+      PrevDir := RegDir;
+      PrevVersion := ReadVersionMarker(RegDir);
+      if PrevVersion = '' then
+        PrevVersion := ReadExeFileVersion(AddBackslash(RegDir) + 'VideoCaptioner.exe');
+      Log('FindPreviousInstallAnywhere: self marker -> dir=' + PrevDir + ' version=[' + PrevVersion + ']');
+      Result := True;
+      exit;
+    end;
+  // b) 枚举卸载键（HKCU / HKLM / HKLM 32 位视图）里名字带 VideoCaptioner 的项
+  if ScanUninstallRoot(HKCU, PrevDir, PrevVersion) then
+  begin
+    Log('FindPreviousInstallAnywhere: uninstall key (HKCU) -> dir=[' + PrevDir + '] ver=[' + PrevVersion + ']');
+    Result := True;
+    exit;
+  end;
+  if ScanUninstallRoot(HKLM, PrevDir, PrevVersion) then
+  begin
+    Log('FindPreviousInstallAnywhere: uninstall key (HKLM) -> dir=[' + PrevDir + '] ver=[' + PrevVersion + ']');
+    Result := True;
+    exit;
+  end;
+  if ScanUninstallRoot(HKLM32, PrevDir, PrevVersion) then
+  begin
+    Log('FindPreviousInstallAnywhere: uninstall key (HKLM32) -> dir=[' + PrevDir + '] ver=[' + PrevVersion + ']');
+    Result := True;
+    exit;
+  end;
+  // c) 默认/常见安装目录残留（r1~r13 老版本没有版本标记、也没有可供识别的注册项时）
+  Candidate := ExpandConstant('{localappdata}\Programs\VideoCaptioner');
+  if DirHasPreviousInstall(Candidate) then
+  begin
+    PrevDir := Candidate;
+    PrevVersion := ReadVersionMarker(Candidate);
+    Log('FindPreviousInstallAnywhere: default dir exists -> ' + Candidate + ' version=[' + PrevVersion + ']');
+    Result := True;
+    exit;
+  end;
+end;
+
+// 摘要文案用：优先版本号，没有就带上目录。
+function PreviousInstallSummary(const PrevDir, PrevVersion: String): String;
+begin
+  if PrevVersion <> '' then
+    Result := 'VideoCaptioner ' + PrevVersion
+  else if PrevDir <> '' then
+    Result := 'VideoCaptioner（目录：' + PrevDir + '）'
+  else
+    Result := 'VideoCaptioner（旧版本）';
+end;
+
+// r16：把主窗口标题改成「安装 … 覆盖升级」，一眼可见是在升级而不是全新安装。
+procedure ShowUpgradeTitle(const PrevDir, PrevVersion: String);
+begin
+  try
+    if PrevVersion <> '' then
+      WizardForm.Caption := '安装 旧日字幕助手 VideoCaptioner {#AppVersion} — 覆盖升级（已安装 ' + PrevVersion + '）'
+    else
+      WizardForm.Caption := '安装 旧日字幕助手 VideoCaptioner {#AppVersion} — 检测到已安装的旧版本，将覆盖安装';
+    Log('ShowUpgradeTitle: ' + WizardForm.Caption + ' prevDir=' + PrevDir);
+  except
+    Log('ShowUpgradeTitle failed (ignored)');
+  end;
+end;
+
+// r16：启动时（InitializeSetup，在欢迎页之前）检测旧版本；找不到注册项时用多来源检测。
+function InitializeSetup(): Boolean;
+var
+  PrevDir, PrevVersion: String;
+begin
+  Result := True;
+  try
+    if FindPreviousInstall(PrevVersion) then
+    begin
+      PrevDir := '';
+      RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}_is1', 'InstallLocation', PrevDir);
+      Log('InitializeSetup: previous install (registry) version=' + PrevVersion + ' dir=' + PrevDir);
+    end
+    else if FindPreviousInstallAnywhere(PrevDir, PrevVersion) then
+    begin
+      Log('InitializeSetup: previous install (fallback) version=[' + PrevVersion + '] dir=' + PrevDir);
+    end
+    else
+    begin
+      Log('InitializeSetup: no previous install detected');
+    end;
+  except
+    Log('InitializeSetup: previous-install detection raised an exception (ignored)');
+  end;
+end;
+
+// r16：覆盖安装前确认 —— 目标目录已有 VideoCaptioner.exe 时，交互模式下明确告知将原位覆盖
+// （保留设置与用户数据），用户可以选择继续或取消；静默模式只写日志不打断。
+// 返回 '' 表示继续安装；返回非空字符串表示用户放弃（由 PrepareToInstall 作为中止原因返回）。
+function ConfirmOverwriteExistingInPlace: String;
+var
+  PrevDir, PrevVersion: String;
+  Target: String;
+  Choice: Integer;
+  HaveOld: Boolean;
+begin
+  Result := '';
+  Target := ExpandConstant('{app}');
+  if not FileExists(AddBackslash(Target) + 'VideoCaptioner.exe') then exit;
+  HaveOld := FindPreviousInstall(PrevVersion);
+  PrevDir := '';
+  if not HaveOld then
+    HaveOld := FindPreviousInstallAnywhere(PrevDir, PrevVersion);
+  Log('ConfirmOverwriteExistingInPlace: target=' + Target + ' detected=' + IntToStr(Ord(HaveOld)) +
+      ' version=[' + PrevVersion + '] dir=[' + PrevDir + '] silent=' + IntToStr(Ord(WizardSilent)));
+  if WizardSilent then exit;
+  if HaveOld and (PrevVersion <> '') then
+  begin
+    Choice := MsgBox('检测到已安装 ' + PreviousInstallSummary(PrevDir, PrevVersion) + '。' + #13#10 + #13#10 +
+                     '继续将以新版本 {#AppVersion} 原位覆盖安装到：' + #13#10 + '  ' + Target + #13#10 + #13#10 +
+                     '安装目录里的旧程序文件会被替换为新版本；您的设置、模型与缓存（%LOCALAPPDATA%\VideoCaptioner）会保留。' + #13#10 + #13#10 +
+                     '  「是」 = 继续覆盖安装（推荐）' + #13#10 +
+                     '  「否」 = 暂不安装，退出安装程序',
+                     mbConfirmation, MB_YESNO);
+    if Choice <> IDYES then
+    begin
+      Result := '已取消覆盖安装（目标目录已有旧版本，用户选择暂不覆盖）。';
+      exit;
+    end;
+    Log('ConfirmOverwriteExistingInPlace: user confirmed in-place overwrite');
+  end;
+end;
+
+// r16：进入向导后立即把标题换成覆盖升级提示（欢迎页就能看到）。
+procedure InitializeWizard();
+var
+  PrevDir, PrevVersion: String;
+begin
+  try
+    if FindPreviousInstall(PrevVersion) then
+      ShowUpgradeTitle('', PrevVersion)
+    else if FindPreviousInstallAnywhere(PrevDir, PrevVersion) then
+      ShowUpgradeTitle(PrevDir, PrevVersion);
+  except
+    Log('InitializeWizard: upgrade title failed (ignored)');
+  end;
 end;
 
 // 用 tasklist 按镜像名查进程。覆盖旧版（r11 及更早不创建互斥量）+ 新版（GUI/CLI 都会持有应用互斥量）。
@@ -311,7 +569,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Attempt, Choice: Integer;
-  LogPath: String;
+  LogPath, ConfirmResult: String;
 begin
   Result := '';
   NeedsRestart := False;
@@ -321,6 +579,16 @@ begin
     if not IsAppRunning then
     begin
       Log('PrepareToInstall: no running VideoCaptioner instance (attempt ' + IntToStr(Attempt) + ')');
+      // r16：覆盖安装前最后确认一次 —— 如果安装目录里已有旧版本，把「旧版本 → 新版本」写进日志并
+      // 在交互模式下用一个可选的短提示告知用户（静默模式只写日志，不打断）。
+      // r16：覆盖安装前确认（旧版本 → 新版本原位覆盖，保留用户数据）。返回非空字符串时中止安装。
+      ConfirmResult := ConfirmOverwriteExistingInPlace;
+      if ConfirmResult <> '' then
+      begin
+        Result := ConfirmResult;
+        Log('PrepareToInstall: user declined in-place overwrite -> aborted');
+        exit;
+      end;
       exit;
     end;
     Log('PrepareToInstall: VideoCaptioner is running (attempt ' + IntToStr(Attempt) + ')');
@@ -401,15 +669,20 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
   MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 var
-  PrevVersion: String;
+  PrevVersion, PrevDir: String;
+  Found: Boolean;
   UpgradeNote: String;
 begin
   UpgradeNote := '';
-  if FindPreviousInstall(PrevVersion) then
+  Found := FindPreviousInstall(PrevVersion);
+  PrevDir := '';
+  if not Found then
+    Found := FindPreviousInstallAnywhere(PrevDir, PrevVersion);
+  if Found then
   begin
-    Log('UpdateReadyMemo: previous install detected, version=' + PrevVersion);
+    Log('UpdateReadyMemo: previous install detected, version=[' + PrevVersion + '] dir=[' + PrevDir + ']');
     if PrevVersion <> '{#AppVersion}' then
-      UpgradeNote := '检测到已安装旧版本：VideoCaptioner ' + PrevVersion + NewLine +
+      UpgradeNote := '检测到已安装旧版本：' + PreviousInstallSummary(PrevDir, PrevVersion) + NewLine +
                      '本次将以新版本 {#AppVersion} 原位覆盖升级（保留设置与用户数据）。' + NewLine + NewLine
     else
       UpgradeNote := '检测到已安装相同版本：VideoCaptioner ' + PrevVersion + NewLine +

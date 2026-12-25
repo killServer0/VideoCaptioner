@@ -1,32 +1,44 @@
-"""r15：自动批量处理页面。
+"""r16：自动批量处理页面 —— 重新设计的布局 + 可配置文件夹层级与可识别后缀。
 
-与「批量处理」页面布局一致（任务类型 + 添加/清空 + 任务表 + 开始处理），放在其后（主窗口导航
-在「批量处理」下方）。新增：
+页面结构（自上而下，紧凑、层级清晰）：
 
-* 监听文件夹：可添加一个或多个文件夹（持久化到 ``APPDATA_PATH/auto_batch/state.json``）；
-* 自动读取：定时扫描监听文件夹（以及每次添加文件夹 / 页面显示时立即扫描），把不在
-  「已处理视频记录表」内、且文件名不带 ``【旧日】`` 前缀的视频自动加入任务表（等待中）；
-* 已处理视频记录表：本页任务成功完成 → 记录（其它页面/单文件流程完成时也会记录；见
-  ``processed_ledger``）。带记录表的删除/清空只影响记录表本身；
-* 手动启动：默认只有点击「开始处理」才开始；
-* 自动开始：位于「开始处理」左侧的开关按钮（默认关闭）。开启后，只要监听的文件夹里出现
-  未处理视频（刚扫描加入或刚切换为开启时已有的等待任务），就自动开始处理，无需再点开始。
+1. **顶部控制行**：任务类型下拉 ｜ 添加文件夹 ｜ 移除所选 ｜ 清空列表 ……… 「自动开始」开关 ｜ 「开始处理」（主要按钮）
+2. **监听文件夹卡片**（提示框样式）：
+   * 卡片标题行：文件夹图标 + 「监听的文件夹」+ 数量徽标；右侧「设置」提示（读几层、识别哪些后缀）
+   * 卡片正文：一行一个已添加的文件夹（最多显示 3 行、可滚动），空态显示一行浅色提示文字
+     （「还没有监听文件夹 —— 点击上方「添加文件夹」…」），不再用一大块空白占位。
+   * **读取范围设置行**（卡片底部、文件夹列表下方）：
+     - 「子文件夹层级」`SpinBox`（0 = 无限层，默认 0；可改为 1、2、3…99），旁边浅色说明「0 = 无限层」
+     - 「可识别后缀」：一行可删除的标签（chip）流式布局（PillPushButton，点 × 即删）+ 输入框 + 「添加」
+       + 「恢复默认」；删除某个后缀（如 mp4）后扫描文件夹时不再把该后缀的视频加入本页。
+3. **任务表**：与「批量处理」页同一套三列表格（文件名 / 进度 / 状态），占满剩余高度。
+4. **底部状态栏**：统计（监听 x 个 · 列表 n 个（等待 w）· 已处理记录 m 条 · 自动开始 开/关）+ 「查看处理记录」「清空处理记录」。
 
-实现上继承 BatchProcessInterface 复用任务表、进度/状态更新、右键菜单、并发调度与取消逻辑；
-本页的任务不写入崩溃续跑日志（避免普通批量页恢复时混入自动页的任务）。
+功能（r15 已有，r16 保持并适配新布局）：
+* 自动读取监听文件夹中「不在记录表内、文件名不以【旧日】开头」的可识别媒体文件；
+* 默认手动开始（自动开始开关默认关闭，位于「开始处理」左侧紧邻）；
+* 成功后记入已处理视频记录表（auto/batch/single）。
+
+r16 规则变化（用户需求）：
+* **层级**：默认无限层（0）；设置 N>0 时只往下读 N 层子文件夹。修改后立即重新扫描，已不在范围内
+  且仍在「等待中」的表格行会被移出（运行中/已完成的保留显示）；
+* **后缀**：默认视频+音频全集；后缀标签可点 × 删除、可手动输入添加（自动规范化为小写无点）、可恢复默认。
+  删除/新增后立即重新扫描：被移除后缀的「等待中」行移出列表、被新加后缀的文件自动补入列表。
+  若用户把后缀全部删光：扫描不读任何文件（列表里已有的等待行也会被清出，直到重新添加后缀）。
 """
 
 from __future__ import annotations
 
 import os
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QListWidgetItem,
@@ -35,20 +47,26 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    BodyLabel,
     CaptionLabel,
+    FlowLayout,
     HyperlinkButton,
     InfoBar,
     InfoBarPosition,
+    LineEdit,
     ListWidget,
     MessageBox,
+    PillPushButton,
+    PrimaryPushButton,
     PushButton,
+    SimpleCardWidget,
+    SpinBox,
     StrongBodyLabel,
     TableWidget,
     TogglePushButton,
+    TransparentToolButton,
 )
-from qfluentwidgets import (
-    FluentIcon as FIF,
-)
+from qfluentwidgets import FluentIcon as FIF
 
 from videocaptioner.core.constant import (
     INFOBAR_DURATION_INFO,
@@ -58,8 +76,11 @@ from videocaptioner.core.constant import (
 from videocaptioner.core.entities import BatchTaskStatus, BatchTaskType
 from videocaptioner.core.utils import processed_ledger as ledger
 from videocaptioner.core.utils.auto_batch_scanner import (
+    DEFAULT_MEDIA_EXTENSIONS,
     expected_output_path,
     find_unprocessed_videos,
+    is_valid_extension,
+    normalize_extension,
 )
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
@@ -68,6 +89,51 @@ logger = setup_logger("auto_batch_interface")
 
 # 自动扫描间隔（毫秒）；测试可直接调用 scan_now()
 SCAN_INTERVAL_MS = 4000
+MAX_FOLDER_LINES = 3
+DEPTH_SPIN_MAX = 99
+
+# 界面配色（暗/亮主题各一套，避免写死一个颜色在另一主题下看不清）
+_PALETTE = {
+    "dark": {
+        "card_bg": "rgba(255, 255, 255, 0.045)",
+        "card_border": "rgba(255, 255, 255, 0.085)",
+        "title": "rgb(236, 240, 244)",
+        "text": "rgb(214, 222, 232)",
+        "muted": "rgb(158, 170, 180)",
+        "hint": "rgba(190, 202, 214, 0.55)",
+        "chip_bg": "rgba(36, 192, 134, 0.16)",
+        "chip_border": "rgba(36, 192, 134, 0.42)",
+        "chip_text": "rgb(190, 245, 220)",
+        "divider": "rgba(255, 255, 255, 0.07)",
+        "accent": "rgb(64, 220, 160)",
+        "input_bg": "rgba(255, 255, 255, 0.07)",
+        "input_border": "rgba(255, 255, 255, 0.14)",
+    },
+    "light": {
+        "card_bg": "rgba(30, 160, 110, 0.055)",
+        "card_border": "rgba(16, 130, 95, 0.22)",
+        "title": "rgb(22, 34, 32)",
+        "text": "rgb(36, 52, 50)",
+        "muted": "rgb(86, 104, 102)",
+        "hint": "rgba(60, 82, 80, 0.55)",
+        "chip_bg": "rgba(16, 150, 102, 0.12)",
+        "chip_border": "rgba(16, 130, 95, 0.38)",
+        "chip_text": "rgb(8, 96, 68)",
+        "divider": "rgba(0, 0, 0, 0.07)",
+        "accent": "rgb(8, 132, 92)",
+        "input_bg": "rgba(255, 255, 255, 0.85)",
+        "input_border": "rgba(0, 0, 0, 0.16)",
+    },
+}
+
+
+def _palette() -> Dict[str, str]:
+    try:
+        from qfluentwidgets.common.style_sheet import isDarkTheme
+
+        return _PALETTE["dark" if isDarkTheme() else "light"]
+    except Exception:  # noqa: BLE001
+        return _PALETTE["dark"]
 
 
 class ProcessedRecordsDialog(QDialog):
@@ -84,16 +150,14 @@ class ProcessedRecordsDialog(QDialog):
         records = list(ledger.load_processed().values())
         records.sort(key=lambda r: str(r.get("processed_at") or ""), reverse=True)
         title = StrongBodyLabel(
-            self.tr(f"共 {len(records)} 条已处理记录（自动批量处理会跳过这些视频以及文件名以【旧日】开头的成片）"),
+            self.tr(f"共 {len(records)} 条已处理记录（自动批量处理会跳过这些文件以及文件名以【旧日】开头的成片）"),
             self,
         )
         layout.addWidget(title)
 
         table = TableWidget(self)
         table.setColumnCount(4)
-        table.setHorizontalHeaderLabels(
-            [self.tr("文件名"), self.tr("处理时间"), self.tr("来源"), self.tr("输出")]
-        )
+        table.setHorizontalHeaderLabels([self.tr("文件名"), self.tr("处理时间"), self.tr("来源"), self.tr("输出")])
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -124,7 +188,10 @@ class ProcessedRecordsDialog(QDialog):
 
 
 class AutoBatchInterface(BatchProcessInterface):
-    """自动批量处理：监听文件夹 → 自动读取未处理视频 → 手动或自动开始。"""
+    """自动批量处理：监听文件夹 → 自动读取未处理媒体 → 手动或自动开始。"""
+
+    # 供测试/外部观察设置变化（r16）
+    settingsChanged = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -138,6 +205,10 @@ class AutoBatchInterface(BatchProcessInterface):
         self._scan_interval_ms = SCAN_INTERVAL_MS
         self._scan_timer: Optional[QTimer] = None
         self._last_scan_at: float = 0.0
+        # r16：后缀标签与添加输入框
+        self._ext_chips: List[PillPushButton] = []
+        self._ext_flow: Optional[FlowLayout] = None
+        self._rebuilding_chips = False
         self._restructure_ui()
         self._scan_timer = QTimer(self)
         self._scan_timer.setInterval(self._scan_interval_ms)
@@ -147,13 +218,24 @@ class AutoBatchInterface(BatchProcessInterface):
         self.refresh_stats()
         # 启动后立即读一次（已保存的监听文件夹里若有未处理视频，直接列出来；自动开关默认关闭）
         QTimer.singleShot(0, self.scan_now)
+        try:
+            from qfluentwidgets.common.config import qconfig
 
-    # ------------------------------------------------------------------ UI
+            qconfig.themeChanged.connect(self._on_theme_changed)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ================================================================== 布局重建（r16）
     def _restructure_ui(self) -> None:
-        """在批量处理页布局基础上：添加文件夹按钮、监听文件夹列表、自动开始开关、底部统计栏。"""
-        # 0 号元素是顶部控制行（QHBoxLayout）
-        top_layout: QHBoxLayout = self.layout().itemAt(0).layout()  # type: ignore[assignment]
+        """在批量处理页布局基础上重排：顶部控制行 + 监听文件夹卡片（含设置行）+ 任务表 + 底部状态栏。"""
+        root_layout: QVBoxLayout = self.layout()  # type: ignore[assignment]
+        root_layout.setContentsMargins(20, 18, 20, 16)
+        root_layout.setSpacing(12)
 
+        top_layout: QHBoxLayout = root_layout.itemAt(0).layout()  # type: ignore[assignment]
+        top_layout.setSpacing(8)
+
+        # ---- 1) 顶部控制行 ----
         # 「添加文件」→「添加文件夹」
         try:
             self.add_file_btn.clicked.disconnect()
@@ -164,11 +246,13 @@ class AutoBatchInterface(BatchProcessInterface):
         self.add_file_btn.setToolTip(self.tr("选择一个或多个要监听的文件夹（可重复点击添加多个）"))
         self.add_file_btn.clicked.connect(self.on_add_folder_clicked)
 
-        self.remove_folder_btn = PushButton(self.tr("移除所选文件夹"), icon=FIF.REMOVE)
+        self.remove_folder_btn = PushButton(self.tr("移除所选"), icon=FIF.REMOVE)
         self.remove_folder_btn.setToolTip(self.tr("不再监听文件夹列表中选中的文件夹（其等待中的任务会一并移出）"))
         self.remove_folder_btn.clicked.connect(self.on_remove_folder_clicked)
-        # 放在「添加文件夹」右侧
         top_layout.insertWidget(top_layout.indexOf(self.add_file_btn) + 1, self.remove_folder_btn)
+
+        self.clear_btn.setIcon(FIF.BROOM)
+        self.clear_btn.setToolTip(self.tr("停止并清空当前任务列表（不影响监听文件夹、设置与处理记录）"))
 
         self.auto_start_btn = TogglePushButton(self.tr("自动开始"), icon=FIF.SYNC)
         self.auto_start_btn.setCheckable(True)
@@ -183,29 +267,166 @@ class AutoBatchInterface(BatchProcessInterface):
         top_layout.insertWidget(max(0, start_index), self.auto_start_btn)
         self.auto_start_btn.toggled.connect(self.on_auto_start_toggled)
 
-        # 监听文件夹列表（顶部控制行与任务表之间）
-        self.folder_panel = QWidget(self)
-        self.folder_panel.setObjectName("autoBatchFolderPanel")
-        folder_layout = QVBoxLayout(self.folder_panel)
-        folder_layout.setContentsMargins(0, 0, 0, 0)
-        folder_layout.setSpacing(4)
-        self.folder_title = CaptionLabel(self.tr("监听的文件夹"), self.folder_panel)
-        folder_layout.addWidget(self.folder_title)
-        self.folder_list = ListWidget(self.folder_panel)
-        self.folder_list.setFixedHeight(74)
-        self.folder_list.setSelectionMode(QAbstractItemView.SingleSelection if hasattr(QAbstractItemView, "SingleSelection") else QAbstractItemView.ExtendedSelection)
-        self.folder_list.setToolTip(self.tr("自动读取这些文件夹中的未处理视频（含子文件夹，最多 6 层）"))
-        folder_layout.addWidget(self.folder_list)
-        self.layout().insertWidget(1, self.folder_panel)
+        # 「开始处理」作为主操作：换成 qfluentwidgets 的强调按钮（跟随主题色，文字/图标对比度由组件保证）
+        try:
+            old_btn = self.start_all_btn
+            start_index = top_layout.indexOf(old_btn)
+            # 用 replaceWidget 原子替换（removeWidget 之后旧按钮仍会以未托管控件停留原位，遮挡新按钮）
+            primary_btn = PrimaryPushButton(self.tr("开始处理"), self, FIF.PLAY)
+            primary_btn.setObjectName("autoBatchStartButton")
+            primary_btn.setToolTip(self.tr("按当前任务类型处理列表里所有等待中的视频"))
+            old_btn.hide()
+            top_layout.replaceWidget(old_btn, primary_btn)
+            old_btn.setParent(None)
+            old_btn.deleteLater()
+            primary_btn.clicked.connect(self.start_all_tasks)
+            self.start_all_btn = primary_btn
+            _ = start_index
+        except Exception:  # noqa: BLE001
+            logger.exception("创建主操作按钮失败，回退为普通按钮")
+            try:
+                self.start_all_btn.setStyleSheet(
+                    "PushButton { background-color: rgb(14, 136, 104); color: white; font-weight: 600; }"
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
-        # 底部统计 / 记录表入口（在任务表之后）
+        # ---- 2) 监听文件夹卡片 ----
+        self.folder_panel = SimpleCardWidget(self)
+        self.folder_panel.setObjectName("autoBatchFolderPanel")
+        self.folder_panel.setBorderRadius(10)
+        self.folder_panel.setAcceptDrops(False)
+        card_layout = QVBoxLayout(self.folder_panel)
+        card_layout.setContentsMargins(16, 12, 16, 12)
+        card_layout.setSpacing(8)
+
+        # 2a) 卡片标题行
+        head_row = QHBoxLayout()
+        head_row.setSpacing(8)
+        self.folder_title_icon = TransparentToolButton(FIF.FOLDER, self.folder_panel)
+        self.folder_title_icon.setFixedSize(22, 22)
+        self.folder_title_icon.setStyleSheet("border: none; background: transparent;")
+        head_row.addWidget(self.folder_title_icon, 0, Qt.AlignVCenter)  # type: ignore
+        self.folder_title = StrongBodyLabel(self.tr("监听的文件夹"), self.folder_panel)
+        self.folder_title.setObjectName("autoBatchFolderTitle")
+        head_row.addWidget(self.folder_title, 0, Qt.AlignVCenter)  # type: ignore
+        self.folder_count_label = CaptionLabel(self.tr("0 个"), self.folder_panel)
+        self.folder_count_label.setObjectName("autoBatchFolderCount")
+        head_row.addWidget(self.folder_count_label, 0, Qt.AlignVCenter)  # type: ignore
+        head_row.addStretch(1)
+        self.folder_hint_label = CaptionLabel(
+            self.tr("自动读取其中未处理的视频 · 只列不处理，除非开启「自动开始」"), self.folder_panel
+        )
+        self.folder_hint_label.setObjectName("autoBatchFolderHint")
+        head_row.addWidget(self.folder_hint_label, 0, Qt.AlignVCenter)  # type: ignore
+        card_layout.addLayout(head_row)
+
+        # 2b) 文件夹列表（紧凑：最多显示 3 行）
+        self.folder_list = ListWidget(self.folder_panel)
+        self.folder_list.setObjectName("autoBatchFolderList")
+        self.folder_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.folder_list.setToolTip(self.tr("自动读取这些文件夹中的未处理视频；可多选后点「移除所选」"))
+        self.folder_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        self.folder_list.setFixedHeight(36 * MAX_FOLDER_LINES + 8)
+        self.folder_list.setStyleSheet("ListWidget { background: transparent; border: none; }")
+        card_layout.addWidget(self.folder_list)
+        # 空态提示（有文件夹时隐藏）
+        self.folder_empty_label = CaptionLabel(
+            self.tr("还没有监听文件夹 —— 点击上方「添加文件夹」选择一个或多个文件夹（也可以直接把文件夹拖进这个页面）。"),
+            self.folder_panel,
+        )
+        self.folder_empty_label.setObjectName("autoBatchFolderEmpty")
+        self.folder_empty_label.setWordWrap(True)
+        card_layout.addWidget(self.folder_empty_label)
+
+        # 2c) 细分隔线
+        self.folder_divider = QFrame(self.folder_panel)
+        self.folder_divider.setObjectName("autoBatchDivider")
+        self.folder_divider.setFrameShape(QFrame.HLine)
+        self.folder_divider.setFixedHeight(1)
+        card_layout.addWidget(self.folder_divider)
+
+        # 2d) 读取范围设置行：子文件夹层级 + 可识别后缀
+        settings_row = QHBoxLayout()
+        settings_row.setSpacing(6)
+
+        self.depth_caption = CaptionLabel(self.tr("子文件夹层级"), self.folder_panel)
+        self.depth_caption.setObjectName("autoBatchMutedCaption")
+        settings_row.addWidget(self.depth_caption, 0, Qt.AlignVCenter)  # type: ignore
+
+        self.depth_spin = SpinBox(self.folder_panel)
+        self.depth_spin.setObjectName("autoBatchDepthSpin")
+        self.depth_spin.setRange(0, DEPTH_SPIN_MAX)
+        self.depth_spin.setValue(int(ledger.load_depth() or 0))
+        self.depth_spin.setFixedWidth(96)
+        self.depth_spin.setToolTip(
+            self.tr(
+                "选择文件夹后往下读几层子文件夹：\n"
+                "  0 = 无限层（默认，所有嵌套子文件夹都读）\n"
+                "  1 = 只读根目录 + 第一层子文件夹\n"
+                "  2 = 再多读一层 …… 以此类推（最大 99）"
+            )
+        )
+        settings_row.addWidget(self.depth_spin, 0, Qt.AlignVCenter)  # type: ignore
+
+        self.depth_hint = CaptionLabel("", self.folder_panel)
+        self.depth_hint.setObjectName("autoBatchHintText")
+        settings_row.addWidget(self.depth_hint, 0, Qt.AlignVCenter)  # type: ignore
+
+        settings_row.addSpacing(14)
+
+        self.ext_caption = CaptionLabel(self.tr("可识别后缀"), self.folder_panel)
+        self.ext_caption.setObjectName("autoBatchMutedCaption")
+        settings_row.addWidget(self.ext_caption, 0, Qt.AlignVCenter)  # type: ignore
+
+        # 后缀添加区跟在后缀标签流之后：先用一个容器承载 FlowLayout（标签）+ 输入行
+        # 结构：[层级区] …… [后缀区：标题 标签流（可换行） + 输入框＋添加＋恢复默认]
+        self._settings_row = settings_row
+        card_layout.addLayout(settings_row)
+
+        # 标签流容器（可换行）
+        self.ext_chip_host = QWidget(self.folder_panel)
+        self.ext_chip_host.setObjectName("autoBatchExtChipHost")
+        self._ext_flow = FlowLayout(self.ext_chip_host, needAni=False, isTight=True)
+        self._ext_flow.setContentsMargins(0, 0, 0, 0)
+        self._ext_flow.setHorizontalSpacing(6)
+        self._ext_flow.setVerticalSpacing(6)
+        card_layout.addWidget(self.ext_chip_host)
+
+        # 添加后缀输入行
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        add_row.addWidget(BodyLabel(self.tr("添加后缀"), self.folder_panel), 0, Qt.AlignVCenter)  # type: ignore
+        self.ext_edit = LineEdit(self.folder_panel)
+        self.ext_edit.setObjectName("autoBatchExtEdit")
+        self.ext_edit.setPlaceholderText(self.tr("输入后缀，如 mkv、mp3、ts（多个用空格或逗号分隔）"))
+        self.ext_edit.setClearButtonEnabled(True)
+        self.ext_edit.setFixedWidth(360)
+        self.ext_edit.returnPressed.connect(self.on_add_extension_clicked)
+        add_row.addWidget(self.ext_edit, 0, Qt.AlignVCenter)  # type: ignore
+        self.add_ext_btn = PushButton(self.tr("添加"), icon=FIF.ADD, parent=self.folder_panel)
+        self.add_ext_btn.setObjectName("autoBatchAddExtBtn")
+        self.add_ext_btn.clicked.connect(self.on_add_extension_clicked)
+        add_row.addWidget(self.add_ext_btn, 0, Qt.AlignVCenter)  # type: ignore
+        self.reset_ext_btn = HyperlinkButton(url="", text=self.tr("恢复默认后缀"), parent=self.folder_panel)
+        self.reset_ext_btn.setObjectName("autoBatchResetExtBtn")
+        self.reset_ext_btn.clicked.connect(self.on_reset_extensions_clicked)
+        add_row.addWidget(self.reset_ext_btn, 0, Qt.AlignVCenter)  # type: ignore
+        add_row.addStretch(1)
+        card_layout.addLayout(add_row)
+
+        # 把卡片插在顶部控制行与任务表之间（index 1）
+        root_layout.insertWidget(1, self.folder_panel)
+
+        # ---- 3) 底部统计 / 记录表入口 ----
         self.status_bar = QWidget(self)
         self.status_bar.setObjectName("autoBatchStatusBar")
         status_layout = QHBoxLayout(self.status_bar)
-        status_layout.setContentsMargins(4, 2, 4, 0)
-        status_layout.setSpacing(12)
+        status_layout.setContentsMargins(4, 0, 4, 0)
+        status_layout.setSpacing(10)
         self.stats_label = CaptionLabel(self.tr("尚未添加监听文件夹"), self.status_bar)
-        status_layout.addWidget(self.stats_label, 0)
+        self.stats_label.setObjectName("autoBatchStats")
+        status_layout.addWidget(self.stats_label, 0, Qt.AlignVCenter)  # type: ignore
         status_layout.addStretch(1)
         self.records_button = HyperlinkButton(url="", text=self.tr("查看处理记录"), parent=self.status_bar)
         self.records_button.clicked.connect(self.on_view_records_clicked)
@@ -213,7 +434,79 @@ class AutoBatchInterface(BatchProcessInterface):
         self.clear_records_button = HyperlinkButton(url="", text=self.tr("清空处理记录"), parent=self.status_bar)
         self.clear_records_button.clicked.connect(self.on_clear_records_clicked)
         status_layout.addWidget(self.clear_records_button, 0, Qt.AlignVCenter)  # type: ignore
-        self.layout().addWidget(self.status_bar)
+        root_layout.addWidget(self.status_bar)
+
+        # 信号
+        self.depth_spin.valueChanged.connect(self.on_depth_changed)
+        self._apply_style()
+        self._update_depth_hint()
+        # r16：按当前设置（默认=内置视频+音频全集）生成后缀标签
+        self.refresh_extensions()
+
+    # ------------------------------------------------------------------ 主题样式
+    def _on_theme_changed(self, *_args) -> None:
+        self._apply_style()
+        self.refresh_extensions()
+
+    def _apply_style(self) -> None:
+        p = _palette()
+        self.folder_panel.setStyleSheet(
+            f"""
+            SimpleCardWidget#autoBatchFolderPanel {{
+                background-color: {p['card_bg']};
+                border: 1px solid {p['card_border']};
+                border-radius: 10px;
+            }}
+            """
+        )
+        self.folder_title.setStyleSheet(f"color: {p['title']}; font-size: 14px; font-weight: 600;")
+        self.folder_count_label.setStyleSheet(f"color: {p['muted']}; font-size: 11px;")
+        self.folder_hint_label.setStyleSheet(f"color: {p['hint']}; font-size: 11px;")
+        self.folder_empty_label.setStyleSheet(f"color: {p['hint']}; font-size: 12px;")
+        self.folder_divider.setStyleSheet(f"background-color: {p['divider']}; border: none;")
+        for label in (self.depth_caption, self.ext_caption):
+            label.setStyleSheet(f"color: {p['muted']}; font-size: 12px;")
+        self.depth_hint.setStyleSheet(f"color: {p['hint']}; font-size: 11px;")
+        self.folder_list.setStyleSheet(
+            f"ListWidget {{ background: transparent; border: none; color: {p['text']}; }}"
+            f"ListWidget::item {{ color: {p['text']}; padding: 5px 8px; border-radius: 6px; }}"
+            f"ListWidget::item:selected {{ background-color: {p['chip_bg']}; color: {p['title']}; }}"
+        )
+        if hasattr(self, "ext_edit"):
+            self.ext_edit.setStyleSheet(
+                f"LineEdit {{ color: {p['text']}; background-color: {p['input_bg']}; "
+                f"border: 1px solid {p['input_border']}; border-radius: 6px; padding: 4px 10px; font-size: 12px; }}"
+                f"LineEdit:hover {{ border: 1px solid {p['chip_border']}; }}"
+            )
+            self.ext_edit.setFixedHeight(31)
+        # SpinBox：qfluentwidgets 的 SpinBox 内部是一个 QLineEdit，直接用样式表给背景/文字着色
+        if hasattr(self, "depth_spin"):
+            self.depth_spin.setStyleSheet(
+                f"SpinBox {{ color: {p['title']}; background-color: {p['input_bg']}; "
+                f"border: 1px solid {p['input_border']}; border-radius: 6px; font-size: 13px; font-weight: 600; "
+                f"padding: 0px 34px 0 10px; }}"
+            )
+            try:
+                inner = self.depth_spin.lineEdit()
+                if inner is not None:
+                    inner.setStyleSheet(
+                        f"QLineEdit {{ color: {p['title']}; background: transparent; border: none; "
+                        f"font-size: 13px; font-weight: 600; selection-background-color: {p['chip_border']}; }}"
+                    )
+                    inner.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)  # type: ignore
+            except Exception:  # noqa: BLE001
+                pass
+        for chip in getattr(self, "_ext_chips", []):
+            chip.setStyleSheet(self._chip_style(p))
+
+    @staticmethod
+    def _chip_style(p: Dict[str, str]) -> str:
+        return (
+            f"PushButton {{ background-color: {p['chip_bg']}; color: {p['chip_text']}; "
+            f"border: 1px solid {p['chip_border']}; border-radius: 12px; padding: 3px 10px; "
+            f"font-size: 12px; font-weight: 600; }}"
+            f"PushButton:hover {{ background-color: rgba(36, 192, 134, 0.30); }}"
+        )
 
     # ------------------------------------------------------------------ 文件夹管理
     def on_add_folder_clicked(self) -> None:
@@ -234,10 +527,7 @@ class AutoBatchInterface(BatchProcessInterface):
         if added:
             self.refresh_folder_list()
             self.scan_now()
-            self._show_info(
-                "已添加监听文件夹",
-                f"新增 {added} 个文件夹，正在自动读取未处理的视频",
-            )
+            self._show_info("已添加监听文件夹", f"新增 {added} 个文件夹，正在自动读取未处理的视频")
         return added
 
     def on_remove_folder_clicked(self) -> None:
@@ -245,10 +535,12 @@ class AutoBatchInterface(BatchProcessInterface):
         if not items:
             self._show_warning("未选择文件夹", "请先在监听文件夹列表中选中要移除的文件夹")
             return
-        folder = items[0].data(Qt.UserRole) or items[0].text()
-        self.remove_folder(folder)
+        for item in items:
+            folder = item.data(Qt.UserRole) or item.text()
+            self.remove_folder(folder, scan=False)
+        self.scan_now()
 
-    def remove_folder(self, folder: str) -> bool:
+    def remove_folder(self, folder: str, scan: bool = True) -> bool:
         if not ledger.remove_folder(folder):
             return False
         # 该文件夹下仍在「等待中」的任务移出列表（运行中/已完成的保留显示）
@@ -285,16 +577,220 @@ class AutoBatchInterface(BatchProcessInterface):
             item = QListWidgetItem(folder)
             item.setToolTip(folder)
             item.setData(Qt.UserRole, folder)
+            item.setSizeHint(item.sizeHint().expandedTo(item.sizeHint()))
             self.folder_list.addItem(item)
-        if hasattr(self, "folder_title"):
-            self.folder_title.setText(self.tr(f"监听的文件夹（{len(folders)} 个，自动读取其中未处理的视频）"))
-        # 空列表的占位文字由上方 folder_title 的文案承担（ListWidget 没有 placeholderText）
-        if not folders and hasattr(self, "folder_title"):
-            self.folder_title.setText(
-                self.tr("还没有监听文件夹：点击「添加文件夹」选择一个或多个要监听的文件夹")
-            )
+        n = len(folders)
+        self.folder_title.setText(self.tr("监听的文件夹"))
+        self.folder_count_label.setText(self.tr(f"{n} 个"))
+        self.folder_list.setVisible(n > 0)
+        self.folder_empty_label.setVisible(n == 0)
+        # 卡片高度随行数收缩：1 个文件夹只占一行（36px），不再留大块空白
+        rows = max(1, min(n, MAX_FOLDER_LINES))
+        self.folder_list.setFixedHeight(36 * rows + 8)
 
-    # ------------------------------------------------------------------ 自动读取
+    # ================================================================== r16：层级
+    def _update_depth_hint(self) -> None:
+        depth = int(self.depth_spin.value())
+        self.depth_hint.setText(
+            self.tr("0 = 无限层（默认：读取所有嵌套子文件夹）") if depth == 0 else self.tr(f"层（当前往下读 {depth} 层；0 = 无限层）")
+        )
+
+    def on_depth_changed(self, value: int) -> None:
+        """层级 SpinBox 变化：保存 → 立即重扫（超出新层级的等待行会被移出列表）。"""
+        self._update_depth_hint()
+        ledger.set_depth(int(value))
+        self._rescan_after_settings_change()
+        self.settingsChanged.emit()
+
+    def set_depth(self, depth: int) -> int:
+        """程序化设置层级（测试/外部调用）：等价于用户拖动 SpinBox。"""
+        value = int(depth)
+        if self.depth_spin.value() != value:
+            self.depth_spin.setValue(value)  # 触发 on_depth_changed
+        else:
+            self.on_depth_changed(value)
+        return int(ledger.load_depth())
+
+    # ================================================================== r16：后缀
+    def _parse_extension_input(self, text: str) -> List[str]:
+        """把输入框内容拆成候选后缀列表（支持空格/逗号/分号/中文逗号分隔、带不带点都行）。"""
+        raw = str(text or "").replace(",", " ").replace("，", " ").replace(";", " ").replace("；", " ").replace("、", " ")
+        return [tok for tok in raw.split() if tok.strip()]
+
+    def refresh_extensions(self) -> None:
+        """按当前设置重建后缀标签（保留滚动/焦点行为；不触发扫描）。"""
+        if self._ext_flow is None:
+            return
+        self._rebuilding_chips = True
+        old_chips = list(getattr(self, "_ext_chips", []))
+        for old in old_chips:
+            try:
+                self._ext_flow.removeWidget(old)
+            except Exception:  # noqa: BLE001
+                pass
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
+        self._ext_chips = []
+        try:
+            p = _palette()
+            style = self._chip_style(p)
+            exts = ledger.load_extensions()
+            for ext in exts:
+                chip = PillPushButton(f"{ext}  ×", self.ext_chip_host)
+                chip.setObjectName(f"autoBatchExtChip_{ext}")
+                chip.setCheckable(False)
+                chip.setFocusPolicy(Qt.NoFocus)  # type: ignore
+                chip.setToolTip(self.tr(f"可识别后缀：.{ext} —— 点击移除（扫描文件夹时不再读取 .{ext} 文件）"))
+                chip.setStyleSheet(style)
+                chip.setCursor(Qt.PointingHandCursor)  # type: ignore
+                chip.clicked.connect(lambda _checked=False, e=ext: self.on_remove_extension(e))
+                self._ext_flow.addWidget(chip)
+                self._ext_chips.append(chip)
+            # 让标签流重新布局（FlowLayout 的 _doLayout 为 qt 实现内部接口；失败也不影响功能）
+            try:
+                self._ext_flow._doLayout(self.ext_chip_host.rect(), True)  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            self.ext_chip_host.adjustSize()
+            self.ext_chip_host.updateGeometry()
+        finally:
+            self._rebuilding_chips = False
+        self._update_extensions_caption()
+
+    def _update_extensions_caption(self) -> None:
+        try:
+            exts = ledger.load_extensions()
+        except Exception:  # noqa: BLE001
+            exts = []
+        if exts:
+            self.ext_caption.setText(self.tr(f"可识别后缀（{len(exts)} 个，点标签上的 × 可移除）"))
+        else:
+            self.ext_caption.setText(self.tr("可识别后缀（0 个 —— 当前不会读取任何文件，请添加至少一个后缀）"))
+
+    def _validate_new_extensions(self, tokens: List[str]) -> tuple:
+        """返回 (规范化后的合法新后缀, 非法输入列表, 已存在的列表)。"""
+        good: List[str] = []
+        bad: List[str] = []
+        existing = set(ledger.load_extensions())
+        already: List[str] = []
+        for tok in tokens:
+            e = normalize_extension(tok)
+            if not is_valid_extension(e):
+                bad.append(tok)
+            elif e in existing:
+                already.append(e)
+            elif e not in good:
+                good.append(e)
+        return good, bad, already
+
+    def on_add_extension_clicked(self) -> None:
+        text = self.ext_edit.text()
+        tokens = self._parse_extension_input(text)
+        if not tokens:
+            self._show_warning("没有输入后缀", "请先在输入框里填写要添加的后缀，例如 mp4、wav、ts")
+            return
+        good, bad, already = self._validate_new_extensions(tokens)
+        if bad:
+            self._show_warning(
+                "后缀格式不对",
+                "后缀只能由字母/数字组成（如 mp4、m2ts、wav），下面这些没有被添加：" + "、".join(bad[:5]),
+            )
+        if already:
+            self._show_info("后缀已存在", "这些后缀本来就在列表里：" + "、".join(already[:8]))
+        if good:
+            ledger.add_extensions(good)
+            self.ext_edit.clear()
+            self.refresh_extensions()
+            self._rescan_after_settings_change()
+            self.settingsChanged.emit()
+            self._show_success("已添加后缀", "新识别后缀：" + "、".join(good))
+        elif not bad and already:
+            pass
+
+    def on_remove_extension(self, ext: str) -> None:
+        ext = normalize_extension(ext)
+        before = ledger.load_extensions()
+        if ext not in before:
+            return
+        after = ledger.remove_extensions([ext])
+        self.refresh_extensions()
+        self._rescan_after_settings_change()
+        self.settingsChanged.emit()
+        self._show_info(
+            "已移除后缀",
+            f"扫描文件夹时不再读取 .{ext} 文件（剩余 {len(after)} 个可识别后缀）",
+        )
+
+    def on_reset_extensions_clicked(self) -> None:
+        ledger.reset_extensions()
+        self.refresh_extensions()
+        self._rescan_after_settings_change()
+        self.settingsChanged.emit()
+        self._show_success("已恢复默认后缀", f"已恢复内置的 {len(DEFAULT_MEDIA_EXTENSIONS)} 个视频/音频后缀")
+        # 清掉用户在输入框里残留的非法内容，避免误解
+        self.ext_edit.clear()
+
+    def _rescan_after_settings_change(self) -> None:
+        """层级或后缀改动后：先把不再匹配的等待行移出列表，再立即扫描补入新匹配的。"""
+        try:
+            self.drop_out_of_scope_waiting()
+        except Exception:  # noqa: BLE001
+            logger.exception("按新设置清理等待行失败")
+        try:
+            self.scan_now()
+        except Exception:  # noqa: BLE001
+            logger.exception("按新设置重新扫描失败")
+
+    def drop_out_of_scope_waiting(self) -> int:
+        """把「等待中」但已不符合当前层级/后缀设置的表格行移出列表；返回移出数量。
+
+        只动等待中的行：运行中/已完成/失败/取消的保留（它们已经开始或结束，不受设置回溯影响）。
+        """
+        exts = ledger.load_extensions()
+        depth = ledger.load_depth()
+        folders = ledger.load_folders()
+        removable: List[str] = []
+        for row in range(self.task_table.rowCount()):
+            status_item = self.task_table.item(row, 2)
+            name_item = self.task_table.item(row, 0)
+            if status_item is None or name_item is None:
+                continue
+            if status_item.text() != str(BatchTaskStatus.WAITING):
+                continue
+            path = name_item.toolTip()
+            if not self._path_in_scope(path, exts, depth, folders):
+                removable.append(path)
+        for path in removable:
+            row = self._find_row(path)
+            if row >= 0:
+                self.task_table.removeRow(row)
+        if removable:
+            logger.info("读取设置变更：%d 个等待中的文件已不在范围内，移出列表", len(removable))
+        return len(removable)
+
+    @staticmethod
+    def _path_in_scope(path: str, exts: List[str], depth: int, folders: List[str]) -> bool:
+        """文件是否仍属于当前监听范围（某监听文件夹内、层级内、后缀被识别）。"""
+        from videocaptioner.core.utils.auto_batch_scanner import is_recognized_media
+
+        if not is_recognized_media(path, exts):
+            return False
+        try:
+            p = os.path.normcase(os.path.abspath(path))
+            for folder in folders:
+                f = os.path.normcase(os.path.abspath(folder))
+                if p == f or not p.startswith(f.rstrip("\\/") + os.sep):
+                    continue
+                rel = os.path.relpath(os.path.abspath(path), os.path.abspath(folder))
+                levels = rel.count(os.sep)  # 根目录文件=0，第一层子目录=1…
+                if depth <= 0 or levels <= depth:
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
+    # ================================================================== 自动读取
     def _on_scan_timer(self) -> None:
         try:
             self.scan_now()
@@ -302,16 +798,18 @@ class AutoBatchInterface(BatchProcessInterface):
             logger.exception("自动批量处理定时扫描失败")
 
     def scan_now(self) -> List[str]:
-        """扫描全部监听文件夹，把未处理视频加入任务表；返回本次新加入的路径列表。
+        """扫描全部监听文件夹（按当前层级与后缀设置），把未处理文件加入任务表；返回本次新加入的路径。
 
         若「自动开始」已开启，扫描后还有等待中的任务会自动开始处理。
         """
         self._last_scan_at = time.monotonic()
         processed = ledger.processed_keys()
+        exts = ledger.load_extensions()
+        depth = ledger.load_depth()
         added: List[str] = []
         for folder in ledger.load_folders():
             try:
-                candidates = find_unprocessed_videos(folder, processed)
+                candidates = find_unprocessed_videos(folder, processed, extensions=exts, max_depth=depth)
             except Exception:  # noqa: BLE001
                 logger.exception("扫描文件夹失败：%s", folder)
                 continue

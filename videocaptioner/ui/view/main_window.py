@@ -38,6 +38,21 @@ from videocaptioner.ui.view.setting_interface import SettingInterface
 from videocaptioner.ui.view.subtitle_style_interface import SubtitleStyleInterface
 
 LOGO_PATH = ASSETS_PATH / "logo.png"
+
+
+def _app_window_icon():
+    """r16：主窗口 / 任务栏 / 标题栏统一使用的多尺寸应用图标（16..256 全档位，同一套像素来自 app.ico）。"""
+    try:
+        from scripts.make_app_icon import app_icon as _build
+
+        icon = _build(ASSETS_PATH)
+        if icon is not None and not icon.isNull():
+            return icon
+    except Exception:  # noqa: BLE001
+        pass
+    return QIcon(str(LOGO_PATH))
+
+
 logger = setup_logger("main_window")
 
 
@@ -251,7 +266,8 @@ class MainWindow(FluentWindow):
         """初始化窗口"""
         self.resize(1050, 800)
         self.setMinimumWidth(700)
-        self.setWindowIcon(QIcon(str(LOGO_PATH)))
+        # r16：任务栏/标题栏图标用全部档位（logo.ico + logo-<size>.png），不再用单张 256 PNG 让系统缩小
+        self.setWindowIcon(_app_window_icon())
         self.setWindowTitle(self.tr("旧日字幕助手 -- VideoCaptioner"))
 
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))

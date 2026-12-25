@@ -21,7 +21,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from videocaptioner.core.utils.logger import setup_logger
 
@@ -32,6 +32,13 @@ AUTO_BATCH_DIR_NAME = "auto_batch"
 STATE_FILE_NAME = "state.json"
 
 _LOCK = threading.RLock()
+
+
+def _scanner_module():
+    """延迟导入扫描模块（避免循环导入：scanner 依赖本模块的 normalize_key）。"""
+    from videocaptioner.core.utils import auto_batch_scanner
+
+    return auto_batch_scanner
 
 
 def _config_module():
@@ -55,7 +62,14 @@ def _now_iso() -> str:
 
 
 def _empty() -> dict:
-    return {"version": STATE_VERSION, "folders": [], "processed": {}}
+    return {
+        "version": STATE_VERSION,
+        "folders": [],
+        "processed": {},
+        # r16：自动批量处理设置 —— 层级 0 = 无限层（默认）；后缀 None = 内置默认（视频+音频全选）
+        "depth": 0,
+        "extensions": None,
+    }
 
 
 def _normalize(raw: object) -> dict:
@@ -93,7 +107,26 @@ def _normalize(raw: object) -> dict:
                 "output": str(item.get("output") or ""),
             }
             processed[nk] = rec
-    return {"version": STATE_VERSION, "folders": folders, "processed": processed}
+    # ---- r16: depth（0 = 无限层）
+    depth_raw = raw.get("depth", 0)
+    try:
+        depth = int(depth_raw or 0)
+    except (TypeError, ValueError):
+        depth = 0
+    if depth < 0:
+        depth = 0
+    # ---- r16: extensions（None = 内置默认；显式列表（可为空）= 用户自定义，保留用户删除/新增的结果）
+    ext_raw = raw.get("extensions", None)
+    extensions: Optional[List[str]] = None
+    if isinstance(ext_raw, list):
+        extensions = _scanner_module().normalize_extensions(ext_raw)
+    return {
+        "version": STATE_VERSION,
+        "folders": folders,
+        "processed": processed,
+        "depth": depth,
+        "extensions": extensions,
+    }
 
 
 def _load_raw() -> dict:
@@ -125,7 +158,7 @@ def _save_raw(data: dict) -> bool:
 
 
 def load_state() -> dict:
-    """返回当前状态副本：{"version", "folders": [...], "processed": {...}}。"""
+    """返回当前状态副本：{"version", "folders", "processed", "depth", "extensions"}。"""
     with _LOCK:
         return copy.deepcopy(_load_raw())
 
@@ -251,3 +284,88 @@ def clear_processed() -> int:
             data["processed"] = {}
             _save_raw(data)
         return n
+
+
+# --------------------------------------------------------------------- r16：扫描设置（层级 / 后缀）
+#
+# 两者保存在同一个 state.json 中（folders/processed 旁边），随用户数据一起由卸载程序清理。
+
+
+def _normalized_depth(value: object) -> int:
+    try:
+        d = int(value or 0)
+    except (TypeError, ValueError):
+        d = 0
+    if d < 0:
+        d = 0
+    return min(d, 99)  # 界面 SpinBox 上限 99；0 表示无限层
+
+
+def load_depth() -> int:
+    """往下读的子文件夹层数：0 = 无限层（默认）。"""
+    with _LOCK:
+        return _normalized_depth(_load_raw().get("depth", 0))
+
+
+def set_depth(depth: object) -> int:
+    """保存层级设置（0 = 无限层），返回规范化后实际保存的值。"""
+    value = _normalized_depth(depth)
+    with _LOCK:
+        data = _load_raw()
+        data["depth"] = value
+        _save_raw(data)
+        return value
+
+
+def load_extensions() -> List[str]:
+    """当前生效的「可识别后缀」表（小写、不带点、去重）。
+
+    默认（未自定义过）= 内置的视频+音频后缀全集；用户删过/加过 = 保存后的那份列表。
+    """
+    with _LOCK:
+        raw = _load_raw().get("extensions", None)
+        scanner = _scanner_module()
+        if isinstance(raw, list):
+            return list(raw)
+        return list(scanner.DEFAULT_MEDIA_EXTENSIONS)
+
+
+def is_extensions_customized() -> bool:
+    with _LOCK:
+        return isinstance(_load_raw().get("extensions", None), list)
+
+
+def save_extensions(extensions: Iterable[object]) -> List[str]:
+    """保存自定义后缀表（保留顺序、规范化、去重；可为空列表），返回实际保存的列表。"""
+    normalized = _scanner_module().normalize_extensions(extensions)
+    with _LOCK:
+        data = _load_raw()
+        data["extensions"] = list(normalized)
+        _save_raw(data)
+        return normalized
+
+
+def add_extensions(extensions: Iterable[object]) -> List[str]:
+    """向当前后缀表追加（已存在的忽略），返回追加后的完整列表。"""
+    current = load_extensions()
+    seen = set(current)
+    for ext in _scanner_module().normalize_extensions(extensions):
+        if ext not in seen:
+            seen.add(ext)
+            current.append(ext)
+    return save_extensions(current)
+
+
+def remove_extensions(extensions: Iterable[object]) -> List[str]:
+    """从当前后缀表删除给定后缀（不存在的忽略），返回删除后的列表。"""
+    drop = set(_scanner_module().normalize_extensions(extensions))
+    return save_extensions([e for e in load_extensions() if e not in drop])
+
+
+def reset_extensions() -> List[str]:
+    """恢复内置默认后缀表（视频+音频全部启用）。"""
+    with _LOCK:
+        data = _load_raw()
+        data["extensions"] = None
+        _save_raw(data)
+    return load_extensions()

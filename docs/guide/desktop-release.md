@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r15
-uv run python scripts/build_installer.py --version 1.4.2-r15 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r16
+uv run python scripts/build_installer.py --version 1.4.2-r16 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r15
+uv run python scripts/build_installer.py --version 1.4.2-r16
 ```
 
 Outputs:
@@ -111,7 +111,7 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 The GUI still asks upstream for its latest announcement, but fork builds never
 honour `update_required` (upstream can no longer disable pages) and the
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r15`.
+such as `1.4.2-r16`.
 
 ### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
 
@@ -151,6 +151,46 @@ esource/assets/logo.png (256px), logo-big.png (1000px),
     ui/view/auto_batch_interface.py (page, inherits the classic page's table,
     context menu, progress and retry behaviour but does not write crash-resume
     journal entries).
+
+### r16: previous-install detection & in-place upgrade, auto batch layout + depth + suffixes, taskbar icon fix
+
+- **Installer: reliable previous-version detection and in-place overwrite.**
+  - At start-up (`InitializeSetup`/`InitializeWizard`) the wizard looks for an existing installation:
+    1. Inno uninstall key `DisplayVersion` (the authoritative source);
+    2. fallback `FindPreviousInstallAnywhere`: our own `HKCU\Software\OldDayVideoCaptioner\InstallDir`
+       marker (written on install, removed on uninstall), then every uninstall key whose name contains
+       `videocaptioner` (HKCU / HKLM / 32-bit view), then the default install directory
+       `%LOCALAPPDATA%\Programs\VideoCaptioner` if it still holds `VideoCaptioner.exe`/`unins000.exe`.
+    - Version comes from registry `DisplayVersion`, else `<dir>\_internal\resource\version.txt`
+      (new, shipped in the bundle), else the exe's PE FileVersion (new: PyInstaller version resource).
+    - When an old version is found the window title becomes
+      `安装 旧日字幕助手 VideoCaptioner <new> — 覆盖升级（已安装 <old>）`, the Ready page shows
+      `检测到已安装旧版本 … 原位覆盖升级（保留设置与用户数据）`, and before copying files the interactive
+      wizard asks the user to confirm in-place overwrite (silent installs just log it). The same
+      `AppId` + `UsePreviousAppDir=yes` keeps the old install directory and reuses the previous
+      uninstaller log; user data under `%LOCALAPPDATA%\VideoCaptioner` is never touched by install.
+  - `scripts/build_desktop.py` now also writes `resource/version.txt` and
+    `build/version_windows.txt` (PyInstaller VSVersionInfo); `VideoCaptioner.spec` embeds it into both exes.
+- **Taskbar icon fix.** `scripts/make_app_icon.py` now renders every size separately with small-size
+  stroke thickening/brightening and writes the ICO as classic 32-bit BMP/DIB entries (not PNG-in-ICO,
+  and no longer a single 256px PNG resized by Windows). It also exports `logo-<size>.png` (16..256)
+  and `logo.ico`; `MainWindow` sets the multi-size `QIcon` for window/taskbar/title bar/splash, and the
+  tray loads the same multi-size set. The exe icon resource is rebuilt from the new `app.ico`.
+- **Auto batch page redesign** (`ui/view/auto_batch_interface.py`): compact folder card
+  (title + count + hint, list of watched folders that only takes as many rows as needed, one-line
+  empty-state hint), read-scope settings row (depth spin box + suffix chips), full-height task table,
+  slim status bar; `开始处理` is now a primary (accent) button.
+  - **Folder depth**: `子文件夹层级` spin box, `0` = unlimited (default), `1..99` limits how many
+    nested sub-folder levels are scanned (root files always included). Persisted as `depth` in
+    `auto_batch/state.json`; changing it re-scans immediately and drops waiting rows that are out of scope.
+  - **Recognised suffixes**: default set = all supported video + audio formats plus common video
+    containers (51 suffixes: mp4, mkv, ts, m2ts, mov, avi, wmv, webm, flv, wav, mp3, flac, m4a, …).
+    Shown as removable chips (click × to remove, e.g. remove `mp4` → mp4 files are no longer picked up);
+    an input + `添加` accepts new suffixes (lower-cased, leading dots stripped, several at once) and
+    `恢复默认后缀` resets. Persisted as `extensions` (null = defaults); changes re-scan immediately.
+  - Scanning rules (`core/utils/auto_batch_scanner.py`): recursive walk without hidden dirs or
+    junction/symlink loops; skip names starting with `【旧日】`; skip entries in the processed ledger;
+    only suffixes currently enabled. An empty suffix set reads nothing.
 
 ## CI and releases
 

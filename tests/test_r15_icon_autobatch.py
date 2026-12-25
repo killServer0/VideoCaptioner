@@ -97,7 +97,8 @@ class TestNewAppIcon:
         原生 exe 图标由 PyInstaller 嵌入 app.ico（见 VideoCaptioner.spec）。"""
         mw = (ROOT / "videocaptioner" / "ui" / "view" / "main_window.py").read_text(encoding="utf-8")
         assert 'LOGO_PATH = ASSETS_PATH / "logo.png"' in mw
-        assert "self.setWindowIcon(QIcon(str(LOGO_PATH)))" in mw
+        # r16：窗口/任务栏图标改为多档位 _app_window_icon()（由同一 logo.png/logo.ico/logo-<size>.png 构建）
+        assert "self.setWindowIcon(_app_window_icon())" in mw and "def _app_window_icon" in mw
         assert "create_tray(QApplication.instance(), str(LOGO_PATH))" in mw
         tci = (ROOT / "videocaptioner" / "ui" / "view" / "task_creation_interface.py").read_text(encoding="utf-8")
         assert 'LOGO_PATH = ASSETS_PATH / "logo.png"' in tci
@@ -254,7 +255,10 @@ class TestProcessedLedger:
         from videocaptioner.core.utils import processed_ledger as ledger
 
         assert ledger.state_path() == isolated_appdata / "auto_batch" / "state.json"
-        assert ledger.load_state() == {"version": 1, "folders": [], "processed": {}}
+        # r16 起 state.json 多了 depth(默认 0=无限层) 与 extensions(None=内置默认视频+音频后缀)
+        state = ledger.load_state()
+        assert state["folders"] == [] and state["processed"] == {}
+        assert state["depth"] == 0 and state["extensions"] is None
 
     def test_folders_add_dedupe_remove_clear(self, isolated_appdata, tmp_path):
         from videocaptioner.core.utils import processed_ledger as ledger
@@ -340,8 +344,8 @@ class TestAutoBatchScanner:
         processed = {normalize_key(str(root / "b.mp4"))}
         found = find_unprocessed_videos(str(root), processed)
         names = [os.path.basename(p) for p in found]
-        # 含子文件夹；跳过【旧日】输出、已处理、非视频、隐藏目录
-        assert names == ["a.MP4", "c.mkv", "d.webm", "e.avi"], names
+        # 含子文件夹；跳过【旧日】输出、已处理、非媒体(.txt)、隐藏目录；r16 起音频(mp3/wav…)也是可识别后缀
+        assert names == ["a.MP4", "audio.mp3", "c.mkv", "d.webm", "e.avi"], names
         # 返回绝对路径
         assert all(os.path.isabs(p) for p in found)
 
@@ -376,10 +380,14 @@ class TestAutoBatchScanner:
         for i in range(9):
             d = root.joinpath(*[f"l{j}" for j in range(i + 1)])
             (d / f"v{i}.mp4").write_bytes(b"v")
+        # r16：默认无限层（0）——9 层嵌套里的视频全部读到
         names = {os.path.basename(p) for p in iter_video_files(str(root))}
-        # 根目录为深度 0，可进入 6 层子目录（MAX_SCAN_DEPTH=6）：l0..l5 内的视频可见，l6/l7 不可见
-        assert {"v0.mp4", "v1.mp4", "v5.mp4"} <= names
-        assert "v6.mp4" not in names and "v7.mp4" not in names and "v8.mp4" not in names
+        assert {f"v{i}.mp4" for i in range(9)} <= names
+        # 显式限制层数：1 = 根目录 + 第一层子文件夹（v0 在 root/l0 = 深度 1；v1 在 root/l0/l1 = 深度 2）
+        names1 = {os.path.basename(p) for p in iter_video_files(str(root), max_depth=1)}
+        assert names1 == {"v0.mp4"}, names1
+        names2 = {os.path.basename(p) for p in iter_video_files(str(root), max_depth=2)}
+        assert names2 == {"v0.mp4", "v1.mp4"}, names2
         assert find_unprocessed_videos(str(tmp_path / "no_such_dir"), set()) == []
 
     def test_output_name_rule(self):
@@ -437,8 +445,11 @@ class TestAutoBatchInterface:
             # 监听文件夹列表在任务表上方、统计栏在下方
             lay = w.layout()
             kinds = [type(lay.itemAt(i).widget() or lay.itemAt(i).layout()).__name__ for i in range(lay.count())]
-            assert kinds == ["QHBoxLayout", "QWidget", "TableWidget", "QWidget"], kinds
+            # r16：顶部控制行 → 监听文件夹卡片(SimpleCardWidget，内含设置行) → 任务表 → 底部状态栏
+            assert kinds == ["QHBoxLayout", "SimpleCardWidget", "TableWidget", "QWidget"], kinds
             assert w.folder_list.count() == 0
+            # 空态：不显示空白列表，改为一行提示（isHidden 反映显式 setVisible 状态）
+            assert w.folder_list.isHidden() is True and w.folder_empty_label.isHidden() is False
         finally:
             self._close(w)
 
@@ -556,10 +567,11 @@ class TestAutoBatchInterface:
         try:
             w.add_folders([str(watch)])
             assert w.task_table.rowCount() == 1 and w.folder_list.count() == 1
-            assert "监听的文件夹（1 个" in w.folder_title.text()
+            assert w.folder_title.text() == "监听的文件夹" and w.folder_count_label.text() == "1 个"
+            assert w.folder_list.isHidden() is False and w.folder_empty_label.isHidden() is True
             assert w.remove_folder(str(watch)) is True
             assert w.folder_list.count() == 0 and w.task_table.rowCount() == 0
-            assert "还没有监听文件夹" in w.folder_title.text()
+            assert "还没有监听文件夹" in w.folder_empty_label.text()
             assert ledger.load_folders() == []
         finally:
             self._close(w)
