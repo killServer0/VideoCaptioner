@@ -54,6 +54,8 @@ class BatchProcessInterface(QWidget):
         self.batch_thread = BatchProcessThread()
         # r7：打开任务日志，崩溃后主窗口据此恢复未完成的批量任务
         self.batch_thread.enable_journal(True)
+        # r18：暂停状态（由本页的「暂停处理」按钮控制；暂停期间「开始处理」会转为恢复）
+        self._paused = False
 
         self.init_ui()
         self.setup_connections()
@@ -84,6 +86,12 @@ class BatchProcessInterface(QWidget):
         # 控制按钮
         self.add_file_btn = PushButton(self.tr("添加文件"), icon=FIF.ADD)
         self.start_all_btn = PushButton(self.tr("开始处理"), icon=FIF.PLAY)
+        # r18：「暂停处理」——暂时停下当前所有正在批量处理的任务（不丢任务，可恢复继续）
+        self.pause_btn = PushButton(self.tr("暂停处理"), icon=FIF.PAUSE)
+        self.pause_btn.setObjectName("batchPauseButton")
+        self.pause_btn.setToolTip(
+            self.tr("暂停当前所有正在批量处理的任务：正在跑的任务在最近的检查点停下，等待中的任务保持排队；再次点击「开始处理」可继续")
+        )
         self.clear_btn = PushButton(self.tr("清空列表"), icon=FIF.DELETE)
 
         # 添加到顶部布局
@@ -92,6 +100,7 @@ class BatchProcessInterface(QWidget):
         top_layout.addWidget(self.clear_btn)
 
         top_layout.addStretch()
+        top_layout.addWidget(self.pause_btn)
         top_layout.addWidget(self.start_all_btn)
 
         # 创建任务表格
@@ -130,8 +139,11 @@ class BatchProcessInterface(QWidget):
         # 连接信号
         self.add_file_btn.clicked.connect(self.on_add_file_clicked)
         self.start_all_btn.clicked.connect(self.start_all_tasks)
+        self.pause_btn.clicked.connect(self.toggle_pause)
         self.clear_btn.clicked.connect(self.clear_tasks)
         self.task_type_combo.currentTextChanged.connect(self.on_task_type_changed)
+        # r18：初始化「暂停处理」按钮状态
+        self._refresh_pause_ui()
 
     def setup_connections(self):
         # 批处理线程信号连接（cross-thread：AutoConnection 会排队到主线程执行槽）
@@ -139,6 +151,8 @@ class BatchProcessInterface(QWidget):
         self.batch_thread.task_error.connect(self.on_task_error)
         self.batch_thread.task_completed.connect(self.on_task_completed)
         self.batch_thread.task_cancelled.connect(self.on_task_cancelled)
+        self.batch_thread.task_paused.connect(self.on_task_paused)
+        self.batch_thread.pause_changed.connect(self.on_pause_changed)
         self.batch_thread.concurrency_changed.connect(self.on_concurrency_changed)
 
         # 表格右键菜单
@@ -373,8 +387,8 @@ class BatchProcessInterface(QWidget):
 
         if status != str(BatchTaskStatus.WAITING):
             start_action.setEnabled(False)
-        # 只有等待中/处理中的任务能取消（已完成、失败、已取消的不行）
-        if status not in (str(BatchTaskStatus.WAITING), str(BatchTaskStatus.RUNNING)):
+        # r18：等待中/处理中/已暂停的任务都可以取消（已完成、失败、已取消的不行）
+        if status not in (str(BatchTaskStatus.WAITING), str(BatchTaskStatus.RUNNING), str(BatchTaskStatus.PAUSED)):
             cancel_action.setEnabled(False)
 
         menu.exec_(self.task_table.viewport().mapToGlobal(pos))
@@ -415,6 +429,14 @@ class BatchProcessInterface(QWidget):
             if str(status).startswith("正在重试") or str(status).startswith("出错，"):
                 status_item.setForeground(QColor("#0078D4"))
                 status_item.setToolTip(status)
+            elif str(status) == str(BatchTaskStatus.RUNNING):
+                # r18：新派发的任务恢复默认文字颜色（之前可能被置为暂停的橙色/取消的灰色）
+                # 不覆盖 qfluentwidgets 主题颜色时用 palette 的 Text 色
+                try:
+                    status_item.setForeground(QColor("#000000") if self.palette().window().color().lightness() > 128 else QColor("#E6E6E6"))
+                except Exception:  # noqa: BLE001
+                    pass
+                status_item.setToolTip("")
 
     def on_task_error(self, file_path: str, error: str):
         row = self._find_row(file_path)
@@ -441,6 +463,7 @@ class BatchProcessInterface(QWidget):
         progress_bar = self.task_table.cellWidget(row, 1)
         if progress_bar is not None:
             progress_bar.setValue(100)
+        self._refresh_pause_ui()
 
     def on_task_cancelled(self, file_path: str):
         row = self._find_row(file_path)
@@ -452,6 +475,195 @@ class BatchProcessInterface(QWidget):
         progress_bar = self.task_table.cellWidget(row, 1)
         if progress_bar is not None:
             progress_bar.setValue(0)
+        self._refresh_pause_ui()
+
+    def on_task_paused(self, file_path: str):
+        """r18：某个任务被暂停 —— 状态列显示「已暂停」，进度条保留暂停时的进度。"""
+        row = self._find_row(file_path)
+        if row < 0:
+            return
+        status_item = self.task_table.item(row, 2)
+        if status_item is not None:
+            status_item.setText(str(BatchTaskStatus.PAUSED))
+            status_item.setForeground(QColor("#9A6700"))
+            status_item.setToolTip(self.tr("已暂停：点击「开始处理」恢复后，该任务会重新排队并从头处理"))
+        self._refresh_pause_ui()
+
+    def on_pause_changed(self, paused: bool):
+        """调度器暂停状态变化（pause_all / resume_all 发出）。"""
+        self._paused = bool(paused)
+        self._refresh_pause_ui()
+
+    # ------------------------------------------------------------------ r18：暂停 / 恢复
+    def is_pause_enabled(self) -> bool:
+        """「暂停处理」按钮当前是否可用。子类（自动批量处理页）在自动开始开启时覆盖为不可用。"""
+        return True
+
+    def any_active_tasks(self) -> bool:
+        """是否还有可被暂停的任务（运行中/等待中/已暂停）。"""
+        for row in range(self.task_table.rowCount()):
+            item = self.task_table.item(row, 2)
+            if item is None:
+                continue
+            if item.text() in (
+                str(BatchTaskStatus.RUNNING),
+                str(BatchTaskStatus.WAITING),
+                str(BatchTaskStatus.PAUSED),
+                self.tr("暂停中…"),
+            ):
+                return True
+        try:
+            return bool(self.batch_thread.is_paused)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _refresh_pause_ui(self) -> None:
+        btn = getattr(self, "pause_btn", None)
+        if btn is None:
+            return
+        try:
+            enabled = self.is_pause_enabled()
+            btn.setEnabled(enabled)
+            paused = bool(getattr(self, "_paused", False))
+            if paused:
+                btn.setText(self.tr("已暂停"))
+                btn.setToolTip(self.tr("任务已暂停。点击「开始处理」继续处理（会从暂停处重新排队）"))
+            else:
+                btn.setText(self.tr("暂停处理"))
+                if not enabled:
+                    btn.setToolTip(str(self._pause_disabled_reason()))
+                else:
+                    btn.setToolTip(
+                        self.tr("暂停当前所有正在批量处理的任务：正在跑的任务在最近的检查点停下，等待中的任务保持排队；再次点击「开始处理」可继续")
+                    )
+            start_btn = getattr(self, "start_all_btn", None)
+            if start_btn is not None:
+                start_btn.setText(self.tr("继续处理") if paused else self.tr("开始处理"))
+        except Exception:  # noqa: BLE001
+            pass
+        hook = getattr(self, "_after_pause_ui_refresh", None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _pause_disabled_reason(self) -> str:
+        return self.tr("当前没有需要暂停的说明")
+
+    def toggle_pause(self) -> None:
+        """「暂停处理」按钮：暂停 → 全部停下并标记为已暂停；再次点击（或点「继续处理」）→ 恢复。"""
+        if self._paused:
+            self.resume_processing()
+        else:
+            self.pause_processing()
+
+    def pause_processing(self) -> bool:
+        """暂停当前页面的所有批量任务。返回是否执行了暂停。
+
+        * 「暂停处理」不可用时（如自动批量处理页开启了自动开始）不做任何事；
+        * 没有运行中/等待中的任务时提示并返回 False；
+        * 暂停不是取消：任务不丢、不写失败/处理记录，恢复后继续。
+        """
+        if not self.is_pause_enabled():
+            return False
+        active = self._count_active_tasks()
+        if active == 0 and not self.batch_thread.is_paused:
+            self._show_pause_info(self.tr("没有可暂停的任务"), self.tr("当前没有正在处理或等待中的任务"))
+            return False
+        self._set_paused_local(True)
+        try:
+            self.batch_thread.pause_all()
+        except Exception:  # noqa: BLE001
+            self._set_paused_local(False)
+            raise
+        return True
+
+    def resume_processing(self) -> bool:
+        """恢复被暂停的任务：已暂停的任务重新排队，等待中的任务继续按并发上限派发。"""
+        if not self.batch_thread.is_paused and not self._paused:
+            return False
+        self._set_paused_local(False)
+        try:
+            requeued = self.batch_thread.resume_all()
+        except Exception:  # noqa: BLE001
+            self._set_paused_local(True)
+            raise
+        extra = self._resume_waiting_rows()
+        self._show_pause_info(
+            self.tr("继续处理"),
+            self.tr(f"已恢复处理：{requeued} 个被暂停的任务重新排队，{extra} 个等待中的任务开始处理"),
+        )
+        return True
+
+    def _resume_waiting_rows(self) -> int:
+        """恢复时把表里仍是「等待中」但还没交给调度器的行一并入队（相当于补点一次开始）。"""
+        task_type_text = self.task_type_combo.currentText()
+        try:
+            task_type = BatchTaskType(task_type_text)
+        except ValueError:
+            task_type = BatchTaskType.FULL_PROCESS
+        enqueued = 0
+        for row in range(self.task_table.rowCount()):
+            name_item = self.task_table.item(row, 0)
+            status_item = self.task_table.item(row, 2)
+            if name_item is None or status_item is None:
+                continue
+            if status_item.text() != str(BatchTaskStatus.WAITING):
+                continue
+            file_path = name_item.toolTip()
+            existing = self.batch_thread.current_tasks.get(file_path)
+            if existing is not None and existing.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING):
+                continue
+            self.batch_thread.add_task(BatchTask(file_path, task_type))
+            enqueued += 1
+        return enqueued
+
+    def _set_paused_local(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        if not paused:
+            # 恢复：把表里所有「已暂停」行改回「等待中」，与调度器重新入队对应
+            for row in range(self.task_table.rowCount()):
+                item = self.task_table.item(row, 2)
+                if item is not None and item.text() == str(BatchTaskStatus.PAUSED):
+                    item.setText(str(BatchTaskStatus.WAITING))
+                    item.setForeground(Qt.gray)  # type: ignore
+                    progress_bar = self.task_table.cellWidget(row, 1)
+                    if progress_bar is not None:
+                        progress_bar.setValue(0)
+        else:
+            # 暂停：尚在「等待中」的任务保持等待中（不再派发）；「处理中」的行稍后由 task_paused 信号改为已暂停
+            pass
+        self._refresh_pause_ui()
+
+    def _count_active_tasks(self) -> int:
+        n = 0
+        for row in range(self.task_table.rowCount()):
+            item = self.task_table.item(row, 2)
+            if item is not None and item.text() in (str(BatchTaskStatus.RUNNING), str(BatchTaskStatus.WAITING)):
+                n += 1
+        try:
+            n_sched = sum(
+                1
+                for t in self.batch_thread.current_tasks.values()
+                if t.status in (BatchTaskStatus.RUNNING, BatchTaskStatus.WAITING)
+            )
+            n = max(n, n_sched)
+        except Exception:  # noqa: BLE001
+            pass
+        return n
+
+    def _show_pause_info(self, title: str, content: str) -> None:
+        try:
+            InfoBar.success(
+                title=title,
+                content=content,
+                duration=INFOBAR_DURATION_SUCCESS,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def on_concurrency_changed(self, value: int):
         # 并发数改了：只是显示一个轻提示（不打断正在跑的任务）
@@ -465,6 +677,10 @@ class BatchProcessInterface(QWidget):
             )
 
     def start_all_tasks(self):
+        # r18：暂停状态下点「开始处理」= 恢复 （子类自动批量处理页有自己的实现，同样遵守）
+        if self._paused:
+            self.resume_processing()
+            return
         # 检查是否有任务
         if self.task_table.rowCount() == 0:
             InfoBar.warning(
@@ -518,6 +734,7 @@ class BatchProcessInterface(QWidget):
                 task_type = BatchTaskType(self.task_type_combo.currentText())
                 batch_task = BatchTask(file_path, task_type)
                 self.batch_thread.add_task(batch_task)
+        self._refresh_pause_ui()
 
     def start_task(self, file_path: str):
         # 显示开始处理的提示
@@ -559,6 +776,9 @@ class BatchProcessInterface(QWidget):
     def clear_tasks(self):
         self.batch_thread.stop_all()
         self.task_table.setRowCount(0)
+        # r18：清空列表后暂停状态一并解除
+        self._paused = False
+        self._refresh_pause_ui()
 
     def on_task_type_changed(self, task_type: str):
         # 显示任务类型说明

@@ -873,6 +873,8 @@ class BatchTaskStatus(Enum):
 
     WAITING = "等待中"
     RUNNING = "处理中"
+    # r18：暂停 —— 任务已开始过但被用户暂停；恢复后从 WAITING 重新排队（等价于等待中，可被开始/自动开始重新入队）
+    PAUSED = "已暂停"
     COMPLETED = "已完成"
     FAILED = "失败"
     CANCELLED = "已取消"

@@ -437,8 +437,11 @@ class TestAutoBatchInterface:
             assert isinstance(w.auto_start_btn, TogglePushButton)
             assert w.auto_start_btn.isCheckable() and w.auto_start_btn.isChecked() is False  # 默认关闭
             idx_auto = next(i for i, x in enumerate(widgets) if x is w.auto_start_btn)
+            idx_pause = next(i for i, x in enumerate(widgets) if x is w.pause_btn)
             idx_start = next(i for i, x in enumerate(widgets) if x is w.start_all_btn)
-            assert idx_auto == idx_start - 1, (idx_auto, idx_start)  # 紧挨在「开始处理」左边
+            # r18：「自动开始」「暂停处理」「开始处理」三个紧挨着（暂停夹在自动开始与开始处理之间）
+            assert (idx_auto, idx_pause, idx_start) == (idx_start - 2, idx_start - 1, idx_start), (idx_auto, idx_pause, idx_start)
+            assert "暂停处理" in texts
             # 与批量处理页相同的任务表结构（3 列 文件名/进度/状态）
             assert w.task_table.columnCount() == 3
             assert [w.task_table.horizontalHeaderItem(i).text() for i in range(3)] == ["文件名", "进度", "状态"]

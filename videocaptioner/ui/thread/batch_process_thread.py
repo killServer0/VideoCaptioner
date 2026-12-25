@@ -80,6 +80,9 @@ class BatchTask:
         self.subtitle_output: str = ""
         # r15：任务成功完成后的最终输出文件（写入「已处理视频记录表」时一并记录）
         self.last_output_path: str = ""
+        # r18：暂停。pause_requested=True 表示本次 cancel_event 是「暂停」而不是「取消」；
+        # 恢复后重新入队时清空（从头跑）。
+        self.pause_requested: bool = False
 
     def is_running(self) -> bool:
         return self.status == BatchTaskStatus.RUNNING
@@ -123,6 +126,8 @@ class BatchProcessThread(QThread):
     task_error = pyqtSignal(str, str)  # file_path, error_message
     task_completed = pyqtSignal(str)  # file_path
     task_cancelled = pyqtSignal(str)  # file_path
+    task_paused = pyqtSignal(str)  # r18: file_path —— 任务已暂停（线程已停止，可被恢复）
+    pause_changed = pyqtSignal(bool)  # r18: True=已暂停（调度器不再派发新任务）；False=已恢复
     concurrency_changed = pyqtSignal(int)  # 生效中的并发数
 
     def __init__(self):
@@ -148,6 +153,12 @@ class BatchProcessThread(QThread):
         # r15：成功后是否写入「已处理视频记录表」以及来源标记（GUI 页面开启；单元测试默认关闭）
         self._ledger_enabled = False
         self._ledger_source = "batch"
+        # r18：暂停。暂停不取消、不丢任务：运行中的任务发协作取消让线程尽快退出（不计失败/不写失败日志），
+        # 线程退出后状态记为 PAUSED；等待中的任务原地保持 WAITING 但不再被派发。
+        # 恢复后：PAUSED 任务重新放回等待队列（从头/无残留状态），调度器继续派发。
+        self._paused = False
+        self._pausing = False  # 正在暂停过程中（等待运行中的线程停下来）
+        self._pausing_tasks: List[BatchTask] = []  # 正在等待退出的暂停任务（区别于用户取消）
 
     def enable_ledger(self, enabled: bool = True, source: str = "batch") -> None:
         """打开/关闭成功任务写入已处理视频记录表，并设置来源标记（batch / auto）。"""
@@ -252,6 +263,9 @@ class BatchProcessThread(QThread):
             task.error_message = ""
             task.cancel_event = threading.Event()
             task.cancel_requested_at = None
+            task.pause_requested = False
+            task.error_message = ""
+            task._pause_thread_stopped_at = None  # type: ignore[attr-defined]
             # 若是重跑（旧任务已结束），换一个绑定到新任务的信号桥
             self._bridges.pop(task.file_path, None)
             self.current_tasks[task.file_path] = task
@@ -304,6 +318,10 @@ class BatchProcessThread(QThread):
         try:
             self._prune_threads()
             self._check_cancel_timeouts()
+            self._finish_pausing_tasks()
+            if self._paused or self._pausing:
+                # r18：暂停中/已暂停：不派发新任务、不派发重试（运行中的任务由 _finish_pausing_tasks 收尾）
+                return
             self._dispatch_retries()
             self._dispatch_pending()
         except Exception:  # noqa: BLE001 - 调度器不能因为单个任务崩掉
@@ -353,6 +371,10 @@ class BatchProcessThread(QThread):
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
             return
         batch_task.error_message = error
+        if self._paused or self._pausing or batch_task.pause_requested:
+            # r18：暂停期间任务出错（例如被暂停时线程抛出的异常）不算失败、不进入重试
+            self._settle_paused_after_error(batch_task)
+            return
         if batch_task.retries_used < batch_task.max_retries:
             batch_task.retries_used += 1
             batch_task.retry_pending = True
@@ -412,6 +434,8 @@ class BatchProcessThread(QThread):
     def _dispatch_pending(self) -> None:
         while True:
             with self._lock:
+                if self._paused or self._pausing:
+                    return
                 if not self._pending:
                     return
                 if self._running_count() >= self.max_concurrent_tasks:
@@ -431,6 +455,9 @@ class BatchProcessThread(QThread):
             tasks = list(self.current_tasks.values())
         for task in tasks:
             if not task.is_running() or not task.cancel_event.is_set():
+                continue
+            if getattr(task, "pause_requested", False):
+                # r18：暂停任务由 _finish_pausing_tasks 按 PAUSED 结算，不走取消超时
                 continue
             thread = task.current_thread
             if thread is None or not thread.isRunning():
@@ -454,7 +481,15 @@ class BatchProcessThread(QThread):
     # ---------------- 任务执行 ----------------
 
     def _start_task(self, batch_task: BatchTask) -> None:
-        batch_task.status = BatchTaskStatus.RUNNING
+        with self._lock:
+            if self._paused or self._pausing:
+                # r18：派发同时被暂停 —— 把任务放回队首，等恢复后再派发（不启动线程）
+                if batch_task not in self._pending:
+                    self._pending.insert(0, batch_task)
+                return
+            batch_task.status = BatchTaskStatus.RUNNING
+            batch_task.pause_requested = False
+            batch_task._pause_thread_stopped_at = None  # type: ignore[attr-defined]
         batch_task.progress = 0
         batch_task.cancel_requested_at = None
         self.task_progress.emit(batch_task.file_path, 0, str(BatchTaskStatus.RUNNING))
@@ -616,6 +651,9 @@ class BatchProcessThread(QThread):
             return
         self._detach_thread(batch_task)
         if batch_task.cancel_event.is_set():
+            if getattr(batch_task, "pause_requested", False):
+                self._pause_after_stage_finished(batch_task, "transcribe", task)
+                return
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
             return
         if batch_task.task_type == BatchTaskType.TRANSCRIBE:
@@ -659,6 +697,9 @@ class BatchProcessThread(QThread):
             return
         self._detach_thread(batch_task)
         if batch_task.cancel_event.is_set():
+            if getattr(batch_task, "pause_requested", False):
+                self._pause_after_stage_finished(batch_task, "subtitle", (video_path, subtitle_path))
+                return
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
             return
         if batch_task.task_type == BatchTaskType.SUBTITLE:
@@ -690,6 +731,9 @@ class BatchProcessThread(QThread):
             return
         self._detach_thread(batch_task)
         if batch_task.cancel_event.is_set():
+            if getattr(batch_task, "pause_requested", False):
+                self._pause_after_stage_finished(batch_task, "synthesis", task)
+                return
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
             return
         try:
@@ -706,8 +750,22 @@ class BatchProcessThread(QThread):
         batch_task.current_thread = None
 
     def _finalize(self, batch_task: BatchTask, status: BatchTaskStatus) -> None:
+        # r18：暂停走的是同一条协作退出通道（cancel_event），但语义是「暂停」而不是「取消」：
+        # 任何以 CANCELLED 收尾的暂停任务在这里改记为 PAUSED（保留进度、不发 task_cancelled）。
+        if status == BatchTaskStatus.CANCELLED and getattr(batch_task, "pause_requested", False):
+            status = BatchTaskStatus.PAUSED
+        # 暂停结算时用户已经点了恢复 → 直接放回队列（不再通知界面显示已暂停）
+        auto_requeue = status == BatchTaskStatus.PAUSED and not self._paused and not self._pausing
         batch_task.status = status
         batch_task.retry_pending = False
+        if status == BatchTaskStatus.PAUSED:
+            # 暂停任务先移出「正在暂停」名单，再判断 auto_requeue 的最终形态
+            try:
+                if batch_task in self._pausing_tasks:
+                    self._pausing_tasks.remove(batch_task)
+            except Exception:  # noqa: BLE001
+                pass
+            auto_requeue = not self._paused and not self._pausing
         if status == BatchTaskStatus.COMPLETED:
             batch_task.progress = 100
             self._notify_completed(batch_task)
@@ -718,8 +776,42 @@ class BatchProcessThread(QThread):
         elif status == BatchTaskStatus.CANCELLED:
             batch_task.progress = 0
             self._notify_cancelled(batch_task)
+        elif status == BatchTaskStatus.PAUSED and not auto_requeue:
+            # r18：暂停不是失败/取消：保留当前进度，只通知界面改状态（不写失败日志、不记处理记录）
+            self._notify_paused(batch_task)
         self._detach_thread(batch_task)
-        self._journal_finish(batch_task, status)
+        if status == BatchTaskStatus.PAUSED:
+            # 暂停的任务在日志里记成 cancelled（不算 running，重启不会被当成崩溃续跑反复拉起）；
+            # 用户恢复时 _requeue_paused_task → _journal_begin 会重新标 running。
+            try:
+                if self._journal_enabled:
+                    job_journal.finish_job(self._journal_id(batch_task), "cancelled")
+            except Exception:  # noqa: BLE001
+                logger.exception("结束暂停任务日志失败")
+        else:
+            self._journal_finish(batch_task, status)
+        if status == BatchTaskStatus.PAUSED:
+            if auto_requeue:
+                self._requeue_paused_task(batch_task)
+            self._maybe_finish_pausing()
+
+    def _requeue_paused_task(self, batch_task: BatchTask) -> None:
+        """把已暂停的任务重新放回等待队列（不派发；由调度器 _tick 按并发派发）。"""
+        with self._lock:
+            batch_task.status = BatchTaskStatus.WAITING
+            batch_task.progress = 0
+            batch_task.cancel_event = threading.Event()
+            batch_task.cancel_requested_at = None
+            batch_task.pause_requested = False
+            batch_task.retry_pending = False
+            batch_task.retries_used = 0  # 恢复后从头跑，重试预算重新计
+            batch_task.error_message = ""
+            batch_task._pause_thread_stopped_at = None  # type: ignore[attr-defined]
+            self._bridges.pop(batch_task.file_path, None)
+            if batch_task not in self._pending:
+                self._pending.append(batch_task)
+        self._journal_begin(batch_task)
+        self.task_progress.emit(batch_task.file_path, 0, str(BatchTaskStatus.WAITING))
 
     def _notify_completed(self, batch_task: BatchTask) -> None:
         self.task_completed.emit(batch_task.file_path)
@@ -747,6 +839,188 @@ class BatchProcessThread(QThread):
     def _notify_cancelled(self, batch_task: BatchTask) -> None:
         self.task_cancelled.emit(batch_task.file_path)
 
+    def _notify_paused(self, batch_task: BatchTask) -> None:
+        self.task_paused.emit(batch_task.file_path)
+
+    # ---------------- r18：暂停 / 恢复 ----------------
+
+    @property
+    def is_paused(self) -> bool:
+        """调度器当前是否处于暂停状态（已暂停或正在暂停过程中）。"""
+        return bool(self._paused or self._pausing)
+
+    def pause_all(self) -> int:
+        """暂停当前队列里的所有任务，返回受影响的任务数（运行中 + 等待中）。
+
+        * 运行中的任务：发协作信号让工作线程在最近的检查点退出（不记为失败/取消，不写处理记录）；
+          线程退出后状态变为「已暂停」（PAUSED），保留进度；
+        * 等待中的任务：原地保持「等待中」，不再被派发（恢复后继续按原并发上限派发）；
+        * 之后 add_task 进来的新任务也只排队不派发，直到 resume_all()。
+        """
+        with self._lock:
+            self._paused = True
+            tasks = list(self.current_tasks.values())
+            now = time.monotonic()
+            affected = 0
+            for task in tasks:
+                if task.status == BatchTaskStatus.WAITING:
+                    affected += 1  # 等待中的原地冻结（不派发）
+                elif task.status == BatchTaskStatus.RUNNING:
+                    affected += 1
+                    task.pause_requested = True
+                    task.retry_pending = False
+                    task._pause_thread_stopped_at = None  # type: ignore[attr-defined]
+                    if task not in self._pausing_tasks:
+                        self._pausing_tasks.append(task)
+                    task.cancel_event.set()
+                    task.cancel_requested_at = now
+                    thread = task.current_thread
+                    if thread is None or not thread.isRunning():
+                        # 还没真正启动线程（或线程刚退出）：直接记为已暂停
+                        pass
+            self._retry_queue = [x for x in self._retry_queue if x[1].status == BatchTaskStatus.RUNNING]
+            pending = list(tasks)
+        # 清理重试标记：暂停期间不再派发重试；恢复后按需继续
+        for task in pending:
+            if task.status == BatchTaskStatus.RUNNING and task.pause_requested:
+                task.retry_pending = False
+        if affected:
+            self._pausing = any(t.status == BatchTaskStatus.RUNNING for t in pending)
+        else:
+            self._pausing = False
+        # 具体结算（PAUSED）统一由调度器线程在 _tick → _finish_pausing_tasks 里完成（约 100~300ms 内）
+        logger.info("批量处理已暂停：%d 个任务受影响（运行中 %d）", affected, sum(1 for t in pending if t.pause_requested))
+        self.pause_changed.emit(True)
+        return affected
+
+    def _finish_pausing_tasks(self) -> None:
+        """把已经停止工作线程的暂停任务结算为 PAUSED。
+
+        工作线程收到 cancel_event 后自行退出；但「真正做完」的任务也会先结束线程、再由排队的 finished
+        信号通知调度器。因此线程刚停下的头 0.15s 先让 finished 事件派发（完成的任务按完成结算），
+        超过这个宽限仍未结算的才作为「暂停」收尾；超过取消宽限期线程仍不退出的兜底 terminate。
+        """
+        with self._lock:
+            candidates = list(self._pausing_tasks)
+        now = time.monotonic()
+        for task in candidates:
+            if task.status != BatchTaskStatus.RUNNING:
+                continue
+            if not task.pause_requested:
+                # 暂停过程中用户又显式取消了这个任务：交给取消流程处理，不再当暂停结算
+                continue
+            thread = task.current_thread
+            if thread is None:
+                self._finalize(task, BatchTaskStatus.PAUSED)
+                continue
+            if not thread.isRunning():
+                stopped_at = getattr(task, "_pause_thread_stopped_at", None)
+                if stopped_at is None:
+                    task._pause_thread_stopped_at = now  # type: ignore[attr-defined]
+                    continue
+                if now - stopped_at >= 0.15:
+                    self._finalize(task, BatchTaskStatus.PAUSED)
+                continue
+            if task.cancel_requested_at is None:
+                task.cancel_requested_at = now
+                continue
+            grace = self._cancel_grace
+            if now - task.cancel_requested_at < grace:
+                continue
+            logger.warning("暂停等待超时（%.0fs），强制终止线程：%s", grace, task.file_path)
+            try:
+                thread.terminate()
+                thread.wait(3000)
+            except Exception:
+                logger.exception("强制终止线程失败：%s", task.file_path)
+            self._finalize(task, BatchTaskStatus.PAUSED)
+        self._maybe_finish_pausing()
+
+    def _pause_after_stage_finished(self, batch_task: BatchTask, kind: str, payload) -> None:
+        """r18：暂停请求发出时某个阶段的工作线程已经正常做完 —— 已完成的成果不浪费：
+        * 这是整条任务的最后一个阶段 → 直接按「已完成」结算（写入处理记录）；
+        * 还有后续阶段 → 记下阶段产物并设置 resume_stage，状态记为 PAUSED；恢复后从下一阶段继续。
+        """
+        try:
+            if kind == "transcribe":
+                task = payload
+                out = str(getattr(task, "output_path", "") or "") if task is not None else ""
+                if batch_task.task_type == BatchTaskType.TRANSCRIBE:
+                    self._finalize(batch_task, BatchTaskStatus.COMPLETED)
+                    return
+                if out and os.path.exists(out):
+                    batch_task.transcribe_output = out
+                    batch_task.last_output_path = out
+                    batch_task.progress = max(batch_task.progress, 50 if batch_task.task_type == BatchTaskType.TRANS_SUB else 33)
+                    batch_task.resume_stage = job_journal.STAGE_SUBTITLE
+                    batch_task.resume_payload = {"transcribe_output": out}
+                self._finalize(batch_task, BatchTaskStatus.PAUSED)
+                return
+            if kind == "subtitle":
+                video_path, subtitle_path = payload
+                if batch_task.task_type in (BatchTaskType.SUBTITLE, BatchTaskType.TRANS_SUB):
+                    if subtitle_path:
+                        batch_task.last_output_path = str(subtitle_path)
+                    self._finalize(batch_task, BatchTaskStatus.COMPLETED)
+                    return
+                # FULL_PROCESS：字幕做完了，下一步合成
+                if subtitle_path:
+                    batch_task.subtitle_output = str(subtitle_path)
+                    batch_task.last_output_path = str(subtitle_path)
+                    batch_task.progress = max(batch_task.progress, 66)
+                if video_path and subtitle_path and os.path.exists(video_path) and os.path.exists(subtitle_path):
+                    batch_task.resume_stage = job_journal.STAGE_SYNTHESIS
+                    batch_task.resume_payload = {"video_path": str(video_path), "subtitle_path": str(subtitle_path)}
+                self._finalize(batch_task, BatchTaskStatus.PAUSED)
+                return
+            # synthesis：最后阶段完成 → 任务完成
+            out = getattr(payload, "output_path", "") or ""
+            if out:
+                batch_task.last_output_path = str(out)
+            self._finalize(batch_task, BatchTaskStatus.COMPLETED)
+        except Exception:  # noqa: BLE001
+            logger.exception("暂停收尾处理失败：%s", batch_task.file_path)
+            self._finalize(batch_task, BatchTaskStatus.PAUSED)
+
+    def _maybe_finish_pausing(self) -> None:
+        with self._lock:
+            still = [t for t in self._pausing_tasks if t.status == BatchTaskStatus.RUNNING]
+            self._pausing_tasks = still
+            if not still:
+                self._pausing = False
+
+    def _settle_paused_after_error(self, batch_task: BatchTask) -> None:
+        """暂停期间任务报错：等线程退出后结算为 PAUSED（不算失败，不重试）。"""
+        if batch_task.status == BatchTaskStatus.RUNNING:
+            thread = batch_task.current_thread
+            if thread is None or not thread.isRunning():
+                self._finalize(batch_task, BatchTaskStatus.PAUSED)
+
+    def resume_all(self) -> int:
+        """恢复被 pause_all 暂停的任务：PAUSED → WAITING 重新入队，并按原并发继续派发。
+        返回重新放回队列的任务数。"""
+        requeued = 0
+        to_requeue = []
+        with self._lock:
+            self._paused = False
+            self._pausing = False
+            # 注意：不强行清空 _pausing_tasks —— 仍在退出途中的线程由 _finish_pausing_tasks 结算，
+            # 结算时因 _paused/_pausing 已为 False 会立即自动重新入队（_finalize → auto_requeue）。
+            for task in list(self.current_tasks.values()):
+                if task.status == BatchTaskStatus.PAUSED:
+                    to_requeue.append(task)
+                    requeued += 1
+        for task in to_requeue:
+            self._requeue_paused_task(task)
+        logger.info("批量处理已恢复：%d 个已暂停任务重新排队", requeued)
+        with self._lock:
+            pending_exists = bool(self._pending)
+            running = any(t.status == BatchTaskStatus.RUNNING for t in self.current_tasks.values())
+        if pending_exists or running:
+            self._ensure_started()
+        self.pause_changed.emit(False)
+        return requeued
+
     # ---------------- 对外操作 ----------------
 
     def stop_task(self, file_path: str):
@@ -760,6 +1034,7 @@ class BatchProcessThread(QThread):
                 pending_only = True
             else:
                 pending_only = False
+        task.pause_requested = False  # r18：显式取消优先于暂停
         if pending_only and task.status == BatchTaskStatus.WAITING:
             task.status = BatchTaskStatus.CANCELLED
             self._finalize(task, BatchTaskStatus.CANCELLED)
@@ -784,6 +1059,12 @@ class BatchProcessThread(QThread):
                 task.cancel_requested_at = task.cancel_requested_at or now
         self._quitting = True
         self.is_running = False
+        # r18：清空列表/退出时同时解除暂停状态
+        self._paused = False
+        self._pausing = False
+        self._pausing_tasks = []
+        for task in tasks:
+            task.pause_requested = False
         if self.isRunning():
             # quit() 线程安全：调度器线程的 exec_() 会返回
             self.quit()
