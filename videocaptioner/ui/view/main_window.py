@@ -30,6 +30,7 @@ from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.components.DonateDialog import DonateDialog
 from videocaptioner.ui.components.tray_icon import create_tray
 from videocaptioner.ui.thread.version_checker_thread import VersionChecker
+from videocaptioner.ui.view.auto_batch_interface import AutoBatchInterface
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
 from videocaptioner.ui.view.llm_logs_interface import LLMLogsInterface
@@ -58,6 +59,12 @@ class MainWindow(FluentWindow):
         self.settingInterface = SettingInterface(self)
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
+        # r15：自动批量处理（布局同批量处理；位于其下方；成功任务记入已处理视频记录表）
+        self.autoBatchInterface = AutoBatchInterface(self)
+        try:
+            self.batchProcessInterface.batch_thread.enable_ledger(True, "batch")
+        except Exception:  # noqa: BLE001
+            logger.exception("开启批量处理处理记录失败")
         self.llmLogsInterface = LLMLogsInterface(self)
 
         # 初始化版本检查器
@@ -134,6 +141,10 @@ class MainWindow(FluentWindow):
         except Exception:  # noqa: BLE001
             logger.exception("退出时停止批量任务失败")
         try:
+            self.autoBatchInterface.shutdown()
+        except Exception:  # noqa: BLE001
+            logger.exception("退出时停止自动批量任务失败")
+        try:
             self.homeInterface.close()
         except Exception:  # noqa: BLE001
             logger.exception("退出时停止主界面任务失败")
@@ -205,6 +216,7 @@ class MainWindow(FluentWindow):
         # 添加导航项
         self.addSubInterface(self.homeInterface, FIF.HOME, self.tr("主页"))
         self.addSubInterface(self.batchProcessInterface, FIF.VIDEO, self.tr("批量处理"))
+        self.addSubInterface(self.autoBatchInterface, FIF.SYNC, self.tr("自动批量处理"))
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
         self.addSubInterface(self.llmLogsInterface, FIF.HISTORY, self.tr("请求日志"))
 

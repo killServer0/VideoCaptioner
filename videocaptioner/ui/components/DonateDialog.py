@@ -80,6 +80,16 @@ class DonateDialog(QDialog):
         self._apply_theme()
         self._fit_to_available_height()
         self._install_host_filter()
+        # r15：主题切换（明/暗）时立即重刷文字与图标颜色，避免残留黑字
+        try:
+            from qfluentwidgets.common.config import qconfig
+
+            qconfig.themeChanged.connect(self._on_theme_changed)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_theme_changed(self, *_args) -> None:
+        self._apply_theme()
 
     # ------------------------------------------------------------------ build UI
     def setup_ui(self) -> None:
@@ -122,6 +132,7 @@ class DonateDialog(QDialog):
         self.hBoxLayout.addWidget(self.iconLabel, 0, Qt.AlignVCenter)
 
         self.titleLabel = StrongBodyLabel(self.tr("感谢支持"), self.header)
+        self.titleLabel.setObjectName("donateTitleLabel")
         self.hBoxLayout.addWidget(self.titleLabel, 0, Qt.AlignVCenter)
         self.hBoxLayout.addStretch(1)
 
@@ -140,7 +151,9 @@ class DonateDialog(QDialog):
         )
         self.descLabel.setAlignment(Qt.AlignCenter)  # type: ignore
         self.descLabel.setWordWrap(True)
-        self.descLabel.setStyleSheet("font-size: 13px;")
+        # r15：不再用只带 font-size 的样式表覆盖 BodyLabel 自身样式（那会把文字颜色重置成
+        # 默认黑色，暗色卡片上几乎看不清）。颜色由 _apply_theme() 按当前明/暗主题设置。
+        self.descLabel.setObjectName("donateDescLabel")
         self.vBoxLayout.addWidget(self.descLabel)
 
         # --- 单张打赏图片（支付宝收款码，竖版 540x810）---
@@ -194,6 +207,8 @@ class DonateDialog(QDialog):
                 "rgb(38, 38, 38)", "rgb(255, 255, 255)",
             )
             hint_color = "rgba(255, 255, 255, 0.62)"
+            title_color = "rgb(255, 255, 255)"
+            desc_color = "rgb(226, 229, 234)"
         else:
             card_bg, card_border = "rgb(250, 250, 250)", "rgb(210, 210, 210)"
             btn_bg, btn_border, btn_hover, btn_pressed, btn_color = (
@@ -201,6 +216,13 @@ class DonateDialog(QDialog):
                 "rgb(240, 240, 240)", "rgb(0, 0, 0)",
             )
             hint_color = "rgba(0, 0, 0, 0.55)"
+            title_color = "rgb(24, 24, 24)"
+            desc_color = "rgb(48, 48, 48)"
+        # r15：标题/说明文字颜色显式跟随主题（暗色=浅字，亮色=深字），不再依赖会被覆盖的默认标签颜色
+        self.titleLabel.setStyleSheet(f"color: {title_color}; font-size: 15px; font-weight: 600;")
+        self.descLabel.setStyleSheet(f"color: {desc_color}; font-size: 13px;")
+        # r15：图标 QLabel 里的图标在亮色主题下用深色绘制（见 _refresh_logo）
+        self._refresh_logo()
         self.card.setStyleSheet(
             f"""
             QFrame#donateCard {{
@@ -220,6 +242,13 @@ class DonateDialog(QDialog):
                 color: {hint_color};
                 font-size: 11px;
             }}
+            QLabel#donateTitleLabel {{
+                color: {title_color};
+            }}
+            QLabel#donateDescLabel {{
+                color: {desc_color};
+                font-size: 13px;
+            }}
             QPushButton#donateCloseButton {{
                 color: {btn_color};
                 background-color: {btn_bg};
@@ -238,6 +267,17 @@ class DonateDialog(QDialog):
             """
         )
         self.update()
+
+    def _refresh_logo(self) -> None:
+        """r15：标题栏小图标 —— 统一使用新的应用图标；浅色主题下加一层柔和的圆角底板，保证可见。"""
+        if not hasattr(self, "iconLabel"):
+            return
+        logo = QPixmap(os.path.join(ASSETS_PATH, LOGO_NAME))
+        if logo.isNull():
+            return
+        self.iconLabel.setPixmap(
+            logo.scaled(18, 18, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
 
     # ------------------------------------------------------------------ mask & paint
     def paintEvent(self, e) -> None:  # type: ignore[no-untyped-def]

@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r14
-uv run python scripts/build_installer.py --version 1.4.2-r14 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r15
+uv run python scripts/build_installer.py --version 1.4.2-r15 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r14
+uv run python scripts/build_installer.py --version 1.4.2-r15
 ```
 
 Outputs:
@@ -111,7 +111,46 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 The GUI still asks upstream for its latest announcement, but fork builds never
 honour `update_required` (upstream can no longer disable pages) and the
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r14`.
+such as `1.4.2-r15`.
+
+### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
+
+- **One new app icon everywhere**: scripts/make_app_icon.py renders a jade-green
+  diagonal-gradient rounded square with a white film strip (five perforation
+  holes top and bottom) and a centred cut-out play triangle. It is the single
+  source for 
+esource/assets/logo.png (256px), logo-big.png (1000px),
+  pp.ico (16..256 nine sizes, embedded in the GUI executable), the docs logos,
+  scripts/installer_assets/UNINSTALL.ico (compiled into UNINSTALL.exe) and the
+  Inno Setup wizard images (wizard_side.bmp, wizard_small.bmp). The main
+  window, splash/taskbar/tray icon, video widget window icon and donate dialog
+  header all read logo.png, so no surface keeps the old scissors mark.
+  Regenerate with python scripts/make_installer_assets.py.
+- **Donate dialog text is readable on dark cards**: the body text no longer uses
+  a font-size-only stylesheet that reset the label colour to black; title/body
+  colours follow the active theme (light text on dark, dark text on light) and
+  are refreshed on qconfig.themeChanged.
+- **Auto batch processing page** (自动批量处理, right below 批量处理):
+  - add one or more watched folders (persisted under
+    %LOCALAPPDATA%/VideoCaptioner/auto_batch/state.json, together with the
+    processed records); every 4 s the page scans them recursively (max 6 levels,
+    no hidden/junction dirs) and lists supported video files that are **not** in
+    the processed table and whose name does **not** start with 【旧日】;
+  - the manual 开始处理 button is the default: nothing runs until it is clicked;
+  - a 自动开始 toggle sits immediately to the left of 开始处理 and is **off**
+    by default; when switched on, any waiting video (existing or newly found)
+    starts automatically (bounded by the configured batch concurrency);
+  - a video is written into the processed table only after its task succeeds
+    (auto page source uto, classic batch page atch, single-file flow
+    single once its synthesis stage completes); failures/cancellations are not
+    recorded; outputs already on disk next to a source (legacy 【旧日】 renders)
+    are detected and skipped. 查看处理记录 lists the table; 清空处理记录
+    clears only the table.
+  - Implementation: core/utils/processed_ledger.py (state), 
+    core/utils/auto_batch_scanner.py (scan rules),
+    ui/view/auto_batch_interface.py (page, inherits the classic page's table,
+    context menu, progress and retry behaviour but does not write crash-resume
+    journal entries).
 
 ## CI and releases
 
