@@ -824,6 +824,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return EXIT.USAGE_ERROR
 
+    # r12：真实命令执行期间持有应用运行互斥量（安装器检测用）；gui 由 ui.main 自己持有，watchdog 是辅助进程不持有
+    if args.command not in ("gui", "watchdog"):
+        try:
+            from videocaptioner.core.utils.single_instance import attach_to_process_lifetime
+
+            attach_to_process_lifetime()
+        except Exception:  # noqa: BLE001
+            pass
+
     # Control core logger output for CLI: quiet=CRITICAL, default=WARNING, verbose=DEBUG
     import logging
     quiet = getattr(args, "quiet", False)
