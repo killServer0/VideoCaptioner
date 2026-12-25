@@ -27,7 +27,7 @@ from videocaptioner.core.entities import (
     BatchTaskType,
     TranscribeTask,
 )
-from videocaptioner.core.utils import job_journal
+from videocaptioner.core.utils import job_journal, task_retry
 from videocaptioner.core.utils.cancel import TaskCancelledError
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.task_factory import TaskFactory
@@ -70,6 +70,14 @@ class BatchTask:
         # 正常新建的任务这两个字段为空（从头跑）。
         self.resume_stage: str = ""
         self.resume_payload: dict = {}
+        # r13：普通报错自动重试（与崩溃重启是两套独立机制；崩溃重启计数在 job_journal 里）。
+        self.max_retries: int = task_retry.MAX_TASK_RETRIES
+        self.retries_used: int = 0
+        self.retry_pending: bool = False
+        self.last_retry_message: str = ""
+        # 流水线阶段产物（重试时从失败的那个阶段继续，而不是重跑已经成功的阶段）
+        self.transcribe_output: str = ""
+        self.subtitle_output: str = ""
 
     def is_running(self) -> bool:
         return self.status == BatchTaskStatus.RUNNING
@@ -132,6 +140,9 @@ class BatchProcessThread(QThread):
         self._journal_enabled = False
         self.max_concurrent_tasks = self._read_concurrency_from_settings()
         self._cancel_grace = CANCEL_GRACE_SECONDS
+        # r13：报错重试队列 [(ready_at_monotonic, task)] 与重试间隔（测试可把间隔调小）
+        self._retry_queue: List[tuple] = []
+        self._retry_delay = float(task_retry.TASK_RETRY_DELAY_SECONDS)
 
     # ---------------- 任务日志（崩溃续跑） ----------------
 
@@ -283,9 +294,105 @@ class BatchProcessThread(QThread):
         try:
             self._prune_threads()
             self._check_cancel_timeouts()
+            self._dispatch_retries()
             self._dispatch_pending()
         except Exception:  # noqa: BLE001 - 调度器不能因为单个任务崩掉
             logger.exception("批量处理调度失败")
+
+    # ---------------- r13：报错自动重试 ----------------
+
+    def _dispatch_retries(self) -> None:
+        """到期且仍有效的重试任务重新启动（占用原来的并发名额，状态仍是 RUNNING）。"""
+        now = time.monotonic()
+        due = []
+        with self._lock:
+            keep = []
+            for ready_at, task in self._retry_queue:
+                if ready_at <= now:
+                    due.append(task)
+                else:
+                    keep.append((ready_at, task))
+            self._retry_queue = keep
+        for task in due:
+            if task.status != BatchTaskStatus.RUNNING or not task.retry_pending:
+                continue
+            task.retry_pending = False
+            if task.cancel_event.is_set():
+                self._finalize(task, BatchTaskStatus.CANCELLED)
+                continue
+            logger.info(
+                "开始自动重试（第 %d/%d 次）：%s（%s）",
+                task.retries_used,
+                task.max_retries,
+                task.file_path,
+                task.task_type,
+            )
+            self.task_progress.emit(
+                task.file_path,
+                task.progress,
+                f"正在重试（{task.retries_used}/{task.max_retries}）：{task.error_message}",
+            )
+            self._run_task_attempt(task)
+
+    def _schedule_retry_or_fail(self, batch_task: BatchTask, error: str, kind: str = "") -> None:
+        """决定是安排一次重试还是最终失败。kind = 失败时正在执行的阶段（transcribe/subtitle/synthesis）。"""
+        if batch_task.status != BatchTaskStatus.RUNNING:
+            return
+        if batch_task.cancel_event.is_set():
+            # 用户取消/应用退出触发的异常不算故障，不重试
+            self._finalize(batch_task, BatchTaskStatus.CANCELLED)
+            return
+        batch_task.error_message = error
+        if batch_task.retries_used < batch_task.max_retries:
+            batch_task.retries_used += 1
+            batch_task.retry_pending = True
+            # 让重试从失败的阶段继续：
+            if (
+                kind == "subtitle"
+                and batch_task.task_type in (BatchTaskType.TRANS_SUB, BatchTaskType.FULL_PROCESS)
+                and batch_task.transcribe_output
+            ):
+                batch_task.resume_stage = job_journal.STAGE_SUBTITLE
+                batch_task.resume_payload = {"transcribe_output": batch_task.transcribe_output}
+            elif (
+                kind == "synthesis"
+                and batch_task.task_type == BatchTaskType.FULL_PROCESS
+                and batch_task.subtitle_output
+            ):
+                batch_task.resume_stage = job_journal.STAGE_SYNTHESIS
+                batch_task.resume_payload = {
+                    "video_path": batch_task.file_path,
+                    "subtitle_path": batch_task.subtitle_output,
+                }
+            else:
+                batch_task.resume_stage = ""
+                batch_task.resume_payload = {}
+            msg = task_retry.retry_message(batch_task.retries_used, error, batch_task.max_retries)
+            batch_task.last_retry_message = msg
+            logger.warning(
+                "任务出错，将在 %s 秒后自动重试（第 %d/%d 次）：%s（%s）；错误：%s",
+                self._retry_delay,
+                batch_task.retries_used,
+                batch_task.max_retries,
+                batch_task.file_path,
+                batch_task.task_type,
+                error,
+            )
+            with self._lock:
+                self._retry_queue.append((time.monotonic() + self._retry_delay, batch_task))
+            self.task_progress.emit(batch_task.file_path, batch_task.progress, msg)
+            return
+        # 重试预算用尽 → 最终失败（错误信息保留最后一次）
+        if batch_task.retries_used > 0:
+            logger.error(
+                "任务在 %d 次自动重试后仍然失败：%s（%s）；最后一次错误：%s",
+                batch_task.retries_used,
+                batch_task.file_path,
+                batch_task.task_type,
+                error,
+            )
+        batch_task.retry_pending = False
+        self._finalize(batch_task, BatchTaskStatus.FAILED)
 
     def _prune_threads(self) -> None:
         """丢掉已经结束的工作线程引用（线程在收尾时仍需保留引用，否则 Qt 会报 Destroyed while running）。"""
@@ -341,6 +448,10 @@ class BatchProcessThread(QThread):
         batch_task.progress = 0
         batch_task.cancel_requested_at = None
         self.task_progress.emit(batch_task.file_path, 0, str(BatchTaskStatus.RUNNING))
+        self._run_task_attempt(batch_task)
+
+    def _run_task_attempt(self, batch_task: BatchTask) -> None:
+        """执行一次尝试：可能是首次运行，也可能是报错后的第 N 次重试（从失败的阶段继续）。"""
         logger.info("开始任务：%s（%s）", batch_task.file_path, batch_task.task_type)
         try:
             # ---- r7 崩溃续跑：若上次已做到字幕/合成阶段且中间产物仍在，从该阶段继续 ----
@@ -363,8 +474,7 @@ class BatchProcessThread(QThread):
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
         except Exception as e:  # noqa: BLE001 - 单个任务失败不影响其它任务
             logger.exception("处理任务失败: %s", e)
-            batch_task.error_message = str(e)
-            self._finalize(batch_task, BatchTaskStatus.FAILED)
+            self._schedule_retry_or_fail(batch_task, str(e))
 
     def _try_resume_from_stage(self, batch_task: BatchTask, stage: str, payload: dict) -> bool:
         """从上次中断的阶段继续。成功接管返回 True；数据缺失/文件已不存在返回 False（调用方从头跑）。"""
@@ -413,6 +523,7 @@ class BatchProcessThread(QThread):
         bridge = self._bridge_for(batch_task)
         batch_task.current_thread = thread
         thread._batch_stage = stage  # type: ignore[attr-defined]  # 进度映射用：first/second/last
+        thread._batch_kind = kind  # type: ignore[attr-defined]  # r13：报错重试时判断失败在哪个阶段
         # 把本任务的取消事件交给工作线程（线程本地 cancel_event，检查点会读它）
         set_cancel_event_for_worker = getattr(thread, "set_cancel_event", None)
         if callable(set_cancel_event_for_worker):
@@ -484,8 +595,11 @@ class BatchProcessThread(QThread):
         if batch_task.cancel_event.is_set():
             # 取消引发的异常不当作错误：等线程真正退出后由 _check_cancel_timeouts 记为已取消
             return
-        batch_task.error_message = error
-        self._finalize(batch_task, BatchTaskStatus.FAILED)
+        thread = batch_task.current_thread
+        kind = getattr(thread, "_batch_kind", "") if thread is not None else ""
+        self._detach_thread(batch_task)
+        # r13：普通报错自动重试（最多 task_retry.MAX_TASK_RETRIES 次）；用尽才标 FAILED
+        self._schedule_retry_or_fail(batch_task, error, kind)
 
     def _on_transcribe_finished(self, batch_task: BatchTask, task: TranscribeTask) -> None:
         if batch_task.status != BatchTaskStatus.RUNNING:
@@ -501,6 +615,7 @@ class BatchProcessThread(QThread):
         try:
             if not task or not task.output_path:
                 raise ValueError("Task output_path is None")
+            batch_task.transcribe_output = str(task.output_path)
             batch_task.progress = max(batch_task.progress, 33)
             if batch_task.task_type == BatchTaskType.TRANS_SUB:
                 subtitle_task = self.factory.create_subtitle_task(
@@ -524,8 +639,7 @@ class BatchProcessThread(QThread):
             self._finalize(batch_task, BatchTaskStatus.CANCELLED)
         except Exception as e:  # noqa: BLE001
             logger.exception("创建字幕任务失败: %s", e)
-            batch_task.error_message = str(e)
-            self._finalize(batch_task, BatchTaskStatus.FAILED)
+            self._schedule_retry_or_fail(batch_task, str(e), "subtitle")
 
     def _on_subtitle_finished(
         self, batch_task: BatchTask, video_path: str, subtitle_path: str
@@ -545,6 +659,7 @@ class BatchProcessThread(QThread):
         # FULL_PROCESS：字幕完成后合成视频
         try:
             batch_task.progress = max(batch_task.progress, 66)
+            batch_task.subtitle_output = str(subtitle_path or "")
             # 字幕产物已落盘：日志推进到合成阶段，崩溃后可直接从合成继续
             self._journal_update(
                 batch_task,
@@ -556,8 +671,7 @@ class BatchProcessThread(QThread):
             self._launch(batch_task, VideoSynthesisThread(synthesis_task), "synthesis", stage="last")
         except Exception as e:  # noqa: BLE001
             logger.exception("创建视频合成任务失败: %s", e)
-            batch_task.error_message = str(e)
-            self._finalize(batch_task, BatchTaskStatus.FAILED)
+            self._schedule_retry_or_fail(batch_task, str(e), "synthesis")
 
     def _on_synthesis_finished(self, batch_task: BatchTask, task) -> None:
         if batch_task.status != BatchTaskStatus.RUNNING:
@@ -575,10 +689,12 @@ class BatchProcessThread(QThread):
 
     def _finalize(self, batch_task: BatchTask, status: BatchTaskStatus) -> None:
         batch_task.status = status
+        batch_task.retry_pending = False
         if status == BatchTaskStatus.COMPLETED:
             batch_task.progress = 100
             self._notify_completed(batch_task)
         elif status == BatchTaskStatus.FAILED:
+            # 最终失败：error_message 保持最后一次的原始错误（r6 契约：task_error 第二参就是错误文本）
             self._notify_error(batch_task)
         elif status == BatchTaskStatus.CANCELLED:
             batch_task.progress = 0
@@ -623,8 +739,10 @@ class BatchProcessThread(QThread):
         with self._lock:
             tasks = list(self.current_tasks.values())
             self._pending.clear()
+            self._retry_queue.clear()
         now = time.monotonic()
         for task in tasks:
+            task.retry_pending = False
             if task.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING):
                 task.cancel_event.set()
                 task.cancel_requested_at = task.cancel_requested_at or now

@@ -411,6 +411,10 @@ class BatchProcessInterface(QWidget):
         status_item = self.task_table.item(row, 2)
         if status_item is not None:
             status_item.setText(status)
+            # r13：报错后自动重试期间行仍属“处理中”，恢复蓝色；提示文案带重试次数与错误
+            if str(status).startswith("正在重试") or str(status).startswith("出错，"):
+                status_item.setForeground(QColor("#0078D4"))
+                status_item.setToolTip(status)
 
     def on_task_error(self, file_path: str, error: str):
         row = self._find_row(file_path)
@@ -432,6 +436,8 @@ class BatchProcessInterface(QWidget):
         status_item = self.task_table.item(row, 2)
         status_item.setText(str(BatchTaskStatus.COMPLETED))
         status_item.setForeground(QColor("#13A10E"))
+        # r13：重试后最终成功 → 清掉之前失败/重试的提示
+        status_item.setToolTip("")
         progress_bar = self.task_table.cellWidget(row, 1)
         if progress_bar is not None:
             progress_bar.setValue(100)

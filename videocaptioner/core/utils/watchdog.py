@@ -6,7 +6,9 @@ GUI 进程启动时用 ``spawn_watchdog(parent_pid, app_exe)`` 拉起一个独�
 
 看门狗轮询父进程：父进程退出码为 0 视为正常退出（不重启）；非 0（崩溃 / 被强杀）
 且任务日志里仍有 running 任务、且最近重启次数未超上限时，重新拉起 GUI 并带
-``--resume-job <id>`` 让它继续未完成的任务。看门狗自身 12 小时后自动退出。
+``--resume-job <id>`` 让它继续未完成的任务。
+r13：看门狗与父进程同生命周期——不再有 12 小时上限，父进程活着就一直守着；
+父进程退出后看着门狗完成“清理孤儿 + 决定是否重启”后自行退出。
 """
 
 from __future__ import annotations
@@ -24,7 +26,8 @@ from videocaptioner.core.utils.logger import setup_logger
 logger = setup_logger("watchdog")
 
 WATCHDOG_CLI_MODULE = "videocaptioner.cli.main"
-WATCHDOG_MAX_SECONDS = 12 * 3600
+# r13：默认不设上限（与父进程同生命周期）。仅测试/特殊场景可显式传 max_seconds 限制。
+WATCHDOG_MAX_SECONDS: Optional[float] = None
 
 # r9：GUI 被硬杀（崩溃 / 任务管理器结束进程）时，它启动的 ffmpeg、faster-whisper 等子进程不会随之退出，
 # 会变成孤儿继续写输出文件、占着显存。看门狗在重新拉起 GUI 之前先把这些孤儿清理掉，否则续跑时：
@@ -333,13 +336,16 @@ def run_watchdog(
     app_exe: str,
     resume: bool = True,
     poll_seconds: float = 1.0,
-    max_seconds: float = WATCHDOG_MAX_SECONDS,
+    max_seconds: Optional[float] = WATCHDOG_MAX_SECONDS,
     jobs_mode: str = "gui",
     pid_file_name: str = "watchdog.pid",
 ) -> int:
     """看门狗主循环（阻塞，给 CLI 子命令用）。
 
     返回 0：父进程正常退出（退出码 0）或超时；1：父进程异常退出但未重启/无需重启。
+
+    r13：``max_seconds`` 默认 ``None`` 表示不限制监视时长——父进程活多久就守多久（同生命周期）；
+    只有调用方显式传入正数时才在超过该秒数后退出（供测试/特例使用）。
     """
     started = time.monotonic()
     try:
@@ -369,8 +375,8 @@ def run_watchdog(
             pass
 
     while True:
-        if time.monotonic() - started > max_seconds:
-            logger.info("看门狗达到最长监视时间，退出")
+        if max_seconds is not None and time.monotonic() - started > max_seconds:
+            logger.info("看门狗达到调用方指定的最长监视时间 %.1f 秒，退出", float(max_seconds))
             return 0
         try:
             alive = proc.is_running() and _exit_code_of(proc) is None
