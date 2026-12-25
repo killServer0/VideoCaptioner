@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r16
-uv run python scripts/build_installer.py --version 1.4.2-r16 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r17
+uv run python scripts/build_installer.py --version 1.4.2-r17 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r16
+uv run python scripts/build_installer.py --version 1.4.2-r17
 ```
 
 Outputs:
@@ -111,7 +111,7 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 The GUI still asks upstream for its latest announcement, but fork builds never
 honour `update_required` (upstream can no longer disable pages) and the
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r16`.
+such as `1.4.2-r17`.
 
 ### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
 
@@ -191,6 +191,21 @@ esource/assets/logo.png (256px), logo-big.png (1000px),
   - Scanning rules (`core/utils/auto_batch_scanner.py`): recursive walk without hidden dirs or
     junction/symlink loops; skip names starting with `【旧日】`; skip entries in the processed ledger;
     only suffixes currently enabled. An empty suffix set reads nothing.
+
+### r17: collapsible watched-folders / depth / suffix settings on the auto batch page
+
+- The watched folders list, the sub-folder depth spin box and the recognised suffix chips (plus add/reset
+  row) are wrapped in one collapsible panel at the top of the auto batch page (`监听的文件夹 2 个
+  子文件夹层级：无限层 · 可识别后缀 51 个`). Clicking the header row, the chevron, or the `收起/展开`
+  hint toggles it; the collapsible body is hidden as a whole, leaving a single summary row above the
+  pending-files table, which takes the freed height.
+- Persistence: `auto_batch/state.json` gains `settings_collapsed` (`null` until first toggled).
+  First visit to the page always expands the panel; afterwards the panel opens in the state it was in
+  when the page was last left (toggle writes immediately; `hideEvent` also saves the state). Adding a
+  folder while collapsed expands the panel so the new folder is visible. The summary row (folder count,
+  depth, suffix count) stays visible while collapsed; scanning, auto-start and the task table keep working.
+- State helpers: `processed_ledger.load_settings_collapsed()` / `save_settings_collapsed()`.
+  Tests: `tests/test_r17_collapse_settings.py`.
 
 ## CI and releases
 

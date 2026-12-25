@@ -69,6 +69,8 @@ def _empty() -> dict:
         # r16：自动批量处理设置 —— 层级 0 = 无限层（默认）；后缀 None = 内置默认（视频+音频全选）
         "depth": 0,
         "extensions": None,
+        # r17：读取设置面板是否折叠（None = 从没进入过页面 → 首次默认展开；True/False = 上次离开时的状态）
+        "settings_collapsed": None,
     }
 
 
@@ -120,12 +122,16 @@ def _normalize(raw: object) -> dict:
     extensions: Optional[List[str]] = None
     if isinstance(ext_raw, list):
         extensions = _scanner_module().normalize_extensions(ext_raw)
+    # ---- r17：折叠状态（只有明确的布尔值才算「进入过」；旧状态文件/缺失 → None）
+    collapsed_raw = raw.get("settings_collapsed", None)
+    collapsed = collapsed_raw if isinstance(collapsed_raw, bool) else None
     return {
         "version": STATE_VERSION,
         "folders": folders,
         "processed": processed,
         "depth": depth,
         "extensions": extensions,
+        "settings_collapsed": collapsed,
     }
 
 
@@ -369,3 +375,27 @@ def reset_extensions() -> List[str]:
         data["extensions"] = None
         _save_raw(data)
     return load_extensions()
+
+
+# --------------------------------------------------------------------- r17：读取设置面板折叠状态
+#
+# 语义（与用户需求一一对应）：
+#   * 第一次进入页面（state 里还没有折叠记录，值为 None）→ 默认展开（不折叠）；
+#   * 用户折叠/展开后 → 立即保存；下次进入页面（包括重启软件、重新打开软件）按上次离开时的状态：
+#       True = 折叠，False = 展开；
+#   * 只记录用户实际看到的最终状态（点 tab 切换 / 点「收起/展开」都会写入），不靠关闭窗口时补写。
+
+
+def load_settings_collapsed() -> Optional[bool]:
+    """上次离开页面时读取设置面板是否折叠；从未记录过（第一次进入）返回 None。"""
+    with _LOCK:
+        value = _load_raw().get("settings_collapsed", None)
+        return value if isinstance(value, bool) else None
+
+
+def save_settings_collapsed(collapsed: bool) -> bool:
+    """保存折叠状态（True = 折叠，False = 展开）。返回是否写入成功。"""
+    with _LOCK:
+        data = _load_raw()
+        data["settings_collapsed"] = bool(collapsed)
+        return _save_raw(data)

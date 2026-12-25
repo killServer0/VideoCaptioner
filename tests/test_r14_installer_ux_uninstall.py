@@ -258,7 +258,10 @@ class TestDocsAndVersion:
         for rel in (".github/workflows/build-desktop.yml", "docs/guide/desktop-release.md"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             # r14 起版本号随迭代递增：只要求 ≥ r14 的 rNN（r15 起 bump 为 1.4.2-r15）
-            assert "1.4.2-r14" in text or "1.4.2-r15" in text or "1.4.2-r16" in text, rel
+            # r14 起版本号随迭代递增：只要求 >= r14 的 1.4.2-rNN（r15→r16→r17… 均算通过）
+            import re as _re
+
+            assert _re.search(r"1\.4\.2-r(1[4-9]|[2-9]\d)", text), rel
 
     def test_release_doc_describes_optional_data_removal(self):
         s = (ROOT / "docs" / "guide" / "desktop-release.md").read_text(encoding="utf-8")
