@@ -5,8 +5,15 @@
 ; Per-user install into %LOCALAPPDATA%\Programs\VideoCaptioner (no admin/UAC).
 ; Desktop shortcut points to the windowed GUI (VideoCaptioner.exe, no console).
 ; The CLI (videocaptioner-cli.exe) is installed in the same folder but is not
-; placed on the desktop.  User data in %LOCALAPPDATA%\VideoCaptioner is never
-; touched by install/uninstall.
+; placed on the desktop.
+;
+; r14: Simplified-Chinese-first wizard (official Inno ChineseSimplified.isl, vendored under
+; scripts/installer_assets), branded wizard side/small images, custom copy for the welcome /
+; dir / tasks / ready / finished pages.  The install folder gets UNINSTALL.exe (tiny launcher
+; that starts Inno's unins000.exe next to it).
+; Uninstalling stops a running app (after confirmation), asks whether to also remove user data
+; (settings/models/cache/logs) — default keeps data — and removes program files, shortcuts
+; and the registry uninstall entry. 用户数据默认保留（可选择一并清除）。
 ;
 ; Build with scripts/build_installer.py (passes the /D defines below).
 
@@ -32,16 +39,16 @@
 [Setup]
 ; Stable AppId so upgrades replace the previous install in place.
 AppId={{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}
-AppName=VideoCaptioner
+AppName=旧日字幕助手 VideoCaptioner
 AppVersion={#AppVersion}
-AppVerName=VideoCaptioner {#AppVersion}
-AppPublisher=Weifeng (fork build by killServer0)
+AppVerName=旧日字幕助手 VideoCaptioner {#AppVersion}
+AppPublisher=旧日字幕助手（killServer0 fork，基于 Weifeng2333 原版）
 AppPublisherURL=https://github.com/killServer0/VideoCaptioner
 AppSupportURL=https://github.com/killServer0/VideoCaptioner
 AppUpdatesURL=https://github.com/killServer0/VideoCaptioner/releases
 VersionInfoVersion={#AppVersionNumeric}
 VersionInfoProductVersion={#AppVersionNumeric}
-VersionInfoDescription=VideoCaptioner {#AppVersion} installer (fork build)
+VersionInfoDescription=旧日字幕助手 VideoCaptioner {#AppVersion} 安装程序
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 DefaultDirName={localappdata}\Programs\VideoCaptioner
@@ -63,6 +70,12 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
+; r14: 品牌化向导图（由 scripts/make_installer_assets.py 生成，产物已随仓库提交到 scripts/installer_assets）
+WizardImageFile={#SourcePath}\installer_assets\wizard_side.bmp
+WizardSmallImageFile={#SourcePath}\installer_assets\wizard_small.bmp
+WizardImageStretch=no
+WizardImageAlphaFormat=none
+SetupIconFile={#SourcePath}\installer_assets\UNINSTALL.ico
 ; ---- upgrade / running-app handling ----
 ; r12: 不再让 RestartManager 自动关闭旧版本（CloseApplications=no）。
 ; 旧版本（含 r11 及更早，它们不创建任何命名互斥量）是否在运行由 [Code] 里的
@@ -72,15 +85,48 @@ CloseApplications=no
 RestartApplications=no
 AllowUNCPath=no
 ; No code signing (unsigned build); SmartScreen may warn on first run.
-UninstallDisplayName=VideoCaptioner {#AppVersion}
+UninstallDisplayName=旧日字幕助手 VideoCaptioner {#AppVersion}
 UninstallDisplayIcon={app}\VideoCaptioner.exe
+; r14: 卸载向导弹窗图标与向导图沿用 Setup 的品牌资源
+UninstallStyle=modern
+Uninstallable=yes
 ; Data written by the app lives in %LOCALAPPDATA%\VideoCaptioner; the
 ; uninstaller must not delete anything outside {app}.
 [Languages]
+; r14: 简体中文为主语言（官方中文翻译，已 vendor 到 scripts/installer_assets/ChineseSimplified.isl）
+Name: "chinesesimplified"; MessagesFile: "{#SourcePath}\installer_assets\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+; r14: 界面文案（只对简体中文生效；english 使用 Inno 默认英文文案）
+[Messages]
+chinesesimplified.WelcomeLabel1=欢迎安装 [name] 安装向导
+chinesesimplified.WelcomeLabel2=即将在您的计算机上安装 [name/ver]。[name] 是开源的本地语音转录、字幕翻译与字幕视频合成工具，内置 ffmpeg，开箱即用。%n%n安装不需要管理员权限，只写入当前用户目录，不会改动系统目录。%n%n建议您在继续前关闭其他正在运行的应用程序。
+chinesesimplified.WizardSelectDir=选择安装位置
+chinesesimplified.SelectDirDesc=要把 旧日字幕助手 VideoCaptioner 安装到哪里？
+chinesesimplified.SelectDirTitle=选择安装位置
+chinesesimplified.SelectDirLabel3=安装程序将把 旧日字幕助手 VideoCaptioner 安装到下面的文件夹。%n%n默认位置不需要管理员权限；如果 C 盘空间紧张，可以改到其它磁盘（安装完成后请不要手动移动安装目录）。
+chinesesimplified.SelectDirBrowseLabel=点击“下一步”继续；要安装到其它位置，请点击“浏览”。
+chinesesimplified.WizardSelectTasks=选择附加任务
+chinesesimplified.SelectTasksDesc=安装时还需要做哪些附加设置？
+chinesesimplified.SelectTasksLabel2=选择安装 旧日字幕助手 VideoCaptioner 时要执行的附加任务，然后点击“下一步”。%n%n开始菜单快捷方式、卸载入口（安装目录下的 UNINSTALL.exe）与命令行工具会始终安装。
+chinesesimplified.TasksDesc=附加任务
+chinesesimplified.WizardReady=准备安装
+chinesesimplified.ReadyLabel1=安装程序已备好，现在可以把 旧日字幕助手 VideoCaptioner 安装到您的计算机。
+chinesesimplified.ReadyLabel2a=点击“安装”开始安装；如需修改任何设置，请点击“上一步”。
+chinesesimplified.ReadyLabel2b=点击“安装”开始安装。
+chinesesimplified.WizardInstalling=正在安装
+chinesesimplified.InstallingLabel=正在把 旧日字幕助手 VideoCaptioner 安装到您的计算机，请稍候……
+chinesesimplified.ClickNext=点击“下一步”继续，或点击“取消”退出安装。
+chinesesimplified.FinishedHeadingLabel=旧日字幕助手 VideoCaptioner 安装完成
+chinesesimplified.FinishedLabel=旧日字幕助手 VideoCaptioner 已安装到您的计算机。%n%n· 桌面与开始菜单的「VideoCaptioner」启动图形界面%n· 命令行工具 videocaptioner-cli.exe 位于安装目录，可在终端中直接运行%n· 需要卸载时，运行安装目录下的 UNINSTALL.exe（或开始菜单里的「卸载 VideoCaptioner」）
+chinesesimplified.ClickFinish=点击“完成”退出安装程序。
+chinesesimplified.ConfirmUninstall=确定要卸载 旧日字幕助手 VideoCaptioner 吗？%n%n卸载会移除安装目录下的程序文件、开始菜单与桌面快捷方式以及系统“已安装的应用”中的登记项。%n%n接下来会询问您如何处理用户数据（设置、模型与缓存）。
+chinesesimplified.UninstallStatusLabel=正在从您的计算机中移除 旧日字幕助手 VideoCaptioner，请稍候……
+chinesesimplified.StatusUninstalling=正在卸载 旧日字幕助手 VideoCaptioner...
+chinesesimplified.UninstallAppFullTitle=卸载 旧日字幕助手 VideoCaptioner
+
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式 / Create a desktop shortcut (VideoCaptioner GUI)"; GroupDescription: "附加任务 / Additional tasks:"; Flags: checkedonce
+Name: "desktopicon"; Description: "创建桌面快捷方式（VideoCaptioner 图形界面）"; GroupDescription: "附加任务："; Flags: checkedonce
 
 [Files]
 ; Entire onedir bundle: VideoCaptioner.exe (GUI), videocaptioner-cli.exe, _internal\...
@@ -88,7 +134,13 @@ Source: "{#AppDir}\*"; DestDir: "{app}"; Excludes: "*.log"; Flags: ignoreversion
 ; r12: helper used only after the user confirms "stop running app". dontcopy = embedded in the
 ; Setup EXE only; extracted to {tmp} on demand by ExtractTemporaryFile in RunStopHelper
 ; (PrepareToInstall runs before normal [Files] install, so deleteafterinstall would be too late).
+; r14: 卸载器也要先停止运行中的程序；卸载阶段不能用 ExtractTemporaryFile，所以随安装目录带一份停进程脚本
+Source: "{#SourcePath}\installer_stop_app.ps1"; DestDir: "{app}\_internal\_uninst"; Flags: ignoreversion
 Source: "{#SourcePath}\installer_stop_app.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+; r14: 一键卸载入口（构建产物已提交；源码 scripts/uninstall_launcher/UNINSTALL.cs，由 build_installer.py 重新编译）
+Source: "{#SourcePath}\installer_assets\UNINSTALL.exe"; DestDir: "{app}"; Flags: ignoreversion
+; r14: 卸载时“一并清除用户数据”的可选清理脚本（纯 ASCII；只在卸载器里由用户选择「是」/静默 /PURGEDATA 时运行）
+Source: "{#SourcePath}\uninstall_purge.ps1"; DestDir: "{app}\_internal\_uninst"; Flags: ignoreversion
 
 [Icons]
 ; Desktop + Start menu shortcuts point ONLY to the windowed GUI executable.
@@ -100,14 +152,15 @@ Source: "{#SourcePath}\installer_stop_app.ps1"; DestDir: "{tmp}"; Flags: dontcop
 ; if a bilingual label is needed use brackets like "卸载 VideoCaptioner (Uninstall)".
 Name: "{autodesktop}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 旧日字幕助手（图形界面，无控制台窗口）"; Tasks: desktopicon
 Name: "{group}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 旧日字幕助手（图形界面）"
-Name: "{group}\卸载 VideoCaptioner (Uninstall)"; Filename: "{uninstallexe}"; Comment: "卸载 VideoCaptioner（不会删除用户数据）"
+Name: "{group}\卸载 VideoCaptioner (Uninstall)"; Filename: "{app}\UNINSTALL.exe"; WorkingDir: "{app}"; Comment: "一键卸载 VideoCaptioner（会先确认，并可选择是否保留用户数据）"
 Name: "{group}\VideoCaptioner 命令行帮助 (CLI help)"; Filename: "{app}\videocaptioner-cli.exe"; Parameters: "--help"; WorkingDir: "{app}"; Comment: "查看 videocaptioner-cli 帮助"; Flags: runminimized
 
 [Run]
-Filename: "{app}\VideoCaptioner.exe"; Description: "立即启动 VideoCaptioner / Launch VideoCaptioner now"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\VideoCaptioner.exe"; Description: "立即启动 旧日字幕助手 VideoCaptioner"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; nothing to run: uninstall only removes files installed under {app}.
+; (r14) The purge helper runs from [Code] CurUninstallStepChanged after the user chooses to remove
+; user data; only files installed under {app} plus the in-app launcher copy are handled by Inno.
 
 [Code]
 function GetFreeSpaceMB(const Dir: String): Int64;
@@ -222,7 +275,8 @@ begin
   // 优先用系统自带 PowerShell（Win10/11 必有）；不用 pwsh 以免未安装的机器失败
   CmdLine := '/C ""' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') + '" ' + Params + ' >NUL 2>&1"';
   Log('RunStopHelper: running helper');
-  if Exec(ExpandConstant('{cmd}'), CmdLine, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  // 必须用 {sys}（64 位系统上的 64 位 cmd）：{tmp} 是 64 位进程的临时目录，32 位 cmd 会被重定向到 SysWOW64 的 Temp
+  if Exec(ExpandConstant('{sys}\cmd.exe'), CmdLine, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     Log('RunStopHelper: helper exit code=' + IntToStr(ResultCode));
     Result := (ResultCode = 0);
@@ -374,4 +428,218 @@ begin
             '          内置 ffmpeg / ffprobe 与字幕样式、字体' + NewLine +
             '用户数据保留在 %LOCALAPPDATA%\VideoCaptioner，升级与卸载都不会删除。' + NewLine + NewLine +
             MemoTasksInfo;
+end;
+
+// ===========================================================================
+// r14: 卸载流程 —— 停止运行中的程序 → 确认 → 可选清除用户数据 → 清理快捷方式/注册表
+// ===========================================================================
+
+// 卸载器里把 {app}\_internal\_uninst 下的脚本解出到 {tmp} 再执行（初始化阶段 {tmp} 变量尚不可用）。
+const
+  UNINSTALL_PURGE_NAME = 'uninstall_purge.ps1';
+
+function ReadCommandTail: String;
+begin
+  // 第二阶段（/SECONDPHASE=...）命令行尾部；可用于读取用户传入的 /PURGEDATA 等开关
+  Result := GetCmdTail;
+end;
+
+function TailHasSwitch(const Tail, SwitchName: String): Boolean;
+var
+  Upper, Needle1, Needle2: String;
+begin
+  Upper := UpperCase(Tail);
+  Needle1 := UpperCase(SwitchName) + ' ';
+  Needle2 := UpperCase(SwitchName) + '"';
+  Result := False;
+  if Pos(Needle1, Upper) > 0 then
+    Result := True;
+  if Pos(Needle2, Upper) > 0 then
+    Result := True;
+end;
+
+// 把内嵌于安装目录 _internal\_uninst\ 的清理脚本解出到 {tmp}\r14_uninst\，返回脚本完整路径（失败返回 ''）。
+function EnsurePurgeHelper: String;
+var
+  SrcDir, TmpDir, DstFile, Marker: String;
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := '';
+  SrcDir := ExpandConstant('{app}\_internal\_uninst');
+  TmpDir := ExpandConstant('{tmp}\r14_uninst');
+  DstFile := TmpDir + '\' + UNINSTALL_PURGE_NAME;
+  if not FileExists(SrcDir + '\' + UNINSTALL_PURGE_NAME) then
+  begin
+    Log('UninstallPurge: helper missing in ' + SrcDir);
+    exit;
+  end;
+  if not DirExists(TmpDir) then
+    ForceDirectories(TmpDir);
+  // 每次重新复制，保证用的是本次安装自带的版本
+  if CopyFile(SrcDir + '\' + UNINSTALL_PURGE_NAME, DstFile, False) then
+  begin
+    Log('UninstallPurge: helper staged at ' + DstFile);
+    Result := DstFile;
+  end
+  else
+    Log('UninstallPurge: failed to copy helper from ' + SrcDir);
+end;
+
+// 启动清理脚本（隐藏窗口，同步等待），日志写入 {tmp}\vc_purge.log 并在卸载日志里回报结果。
+// 返回 True 表示脚本退出码为 0（用户数据目录已被移除或本来就不存在）。
+function RunPurgeHelper(const ScriptFile: String): Boolean;
+var
+  Params, CmdLine, LogPath: String;
+  Lines: TArrayOfString;
+  I: Integer;
+  ResultCode: Integer;
+begin
+  Result := False;
+  if ScriptFile = '' then
+  begin
+    Log('RunPurgeHelper: no script');
+    exit;
+  end;
+  LogPath := ExpandConstant('{tmp}\vc_purge.log');
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ScriptFile + '" -LogFile "' + LogPath + '"';
+  CmdLine := '/C ""' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') + '" ' + Params + ' >NUL 2>&1"';
+  Log('RunPurgeHelper: running ' + ScriptFile);
+  if Exec(ExpandConstant('{sys}\cmd.exe'), CmdLine, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := (ResultCode = 0);
+    Log('RunPurgeHelper: exit code=' + IntToStr(ResultCode));
+  end
+  else
+    Log('RunPurgeHelper: failed to launch cmd/powershell');
+  if FileExists(LogPath) then
+  begin
+    if LoadStringsFromFile(LogPath, Lines) then
+      for I := 0 to GetArrayLength(Lines) - 1 do
+        Log('PurgeLog: ' + Lines[I]);
+  end;
+end;
+
+// 卸载器在剔除自身/清理 {app} 之前需要确保 VideoCaptioner 已退出：否则文件被占用会留下残留。
+// 卸载阶段不能用 ExtractTemporaryFile（Inno 会报 fatal），因此改为运行随安装目录携带的
+// {app}\_internal\_uninst\installer_stop_app.ps1（与安装器用的是同一份脚本）。
+function RunStopHelperForUninstall(const LogPath: String): Boolean;
+var
+  PsFile, Params, CmdLine: String;
+  ResultCode: Integer;
+begin
+  Result := False;
+  PsFile := ExpandConstant('{app}\_internal\_uninst\installer_stop_app.ps1');
+  if not FileExists(PsFile) then
+  begin
+    Log('RunStopHelperForUninstall: helper script missing: ' + PsFile);
+    exit;
+  end;
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + PsFile + '"';
+  if LogPath <> '' then
+    Params := Params + ' -LogFile "' + LogPath + '"';
+  CmdLine := '/C ""' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') + '" ' + Params + ' >NUL 2>&1"';
+  Log('RunStopHelperForUninstall: running helper from app dir');
+  if Exec(ExpandConstant('{sys}\cmd.exe'), CmdLine, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('RunStopHelperForUninstall: helper exit code=' + IntToStr(ResultCode));
+    Result := (ResultCode = 0);
+  end
+  else
+    Log('RunStopHelperForUninstall: failed to launch cmd/powershell');
+end;
+
+// 交互式卸载已由 Inno 自带提示确认（中文），用户点「确定」即代表同意；这里只做停止，不再二次询问。
+// 静默卸载（/VERYSILENT）也遵循用户已下达的卸载指令停止程序（与安装时的“静默不代杀”不同：
+// 卸载若不带 /PURGEKEEPDATA 之外的操作都会明确停止本程序，避免半卸载状态）。
+procedure StopRunningAppForUninstall;
+var
+  LogPath: String;
+  Attempt: Integer;
+begin
+  LogPath := ExpandConstant('{tmp}\vc_stop_app.log');
+  for Attempt := 1 to 3 do
+  begin
+    if not IsAppRunning then
+    begin
+      Log('Uninstall: no running VideoCaptioner instance (attempt ' + IntToStr(Attempt) + ')');
+      exit;
+    end;
+    Log('Uninstall: VideoCaptioner is running -> stopping it (attempt ' + IntToStr(Attempt) + ')');
+    if RunStopHelperForUninstall(LogPath) then
+    begin
+      Sleep(600);
+      if not IsAppRunning then
+      begin
+        Log('Uninstall: running instance stopped');
+        exit;
+      end;
+    end
+    else
+      Sleep(700);
+  end;
+  Log('Uninstall: WARNING some VideoCaptioner processes may still be running');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataChoice: Integer;
+  Tail: String;
+  ScriptFile: String;
+  OK: Boolean;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // 用户已确认卸载（或处于静默卸载）：先停掉正在运行的 GUI/CLI/看门狗，避免文件被占用留下残留
+    StopRunningAppForUninstall;
+    Tail := ReadCommandTail;
+    Log('CurUninstallStepChanged(usUninstall): UninstallSilent=' + IntToStr(Ord(UninstallSilent)) + ' /PURGEDATA=' + IntToStr(Ord(TailHasSwitch(Tail, '/PURGEDATA'))));
+    if UninstallSilent then
+    begin
+      if TailHasSwitch(Tail, '/PURGEDATA') then
+      begin
+        Log('Uninstall: silent with /PURGEDATA -> removing user data');
+        ScriptFile := EnsurePurgeHelper;
+        OK := RunPurgeHelper(ScriptFile);
+        if not OK then
+          Log('Uninstall: WARNING purge helper reported failure');
+      end
+      else
+        Log('Uninstall: silent without /PURGEDATA -> keeping user data');
+      exit;
+    end;
+    DataChoice := MsgBox(
+      '是否同时删除 旧日字幕助手 VideoCaptioner 的用户数据？' + #13#10 + #13#10 +
+      '将删除：%LOCALAPPDATA%\VideoCaptioner\videocaptioner 下的' + #13#10 +
+      '  设置、已下载的语音模型与 Faster-Whisper 程序、字幕样式与字体、缓存、任务日志。' + #13#10 +
+      '（模型与内置程序约 6 GB，可彻底释放磁盘空间）' + #13#10 + #13#10 +
+      '不会删除：您的视频、字幕与输出文件，以及工作目录 %USERPROFILE%\VideoCaptioner 中的文件。' + #13#10 + #13#10 +
+      '  「是」 = 卸载并一并删除用户数据（干净卸载，推荐）' + #13#10 +
+      '  「否」 = 卸载程序但保留用户数据（以后重装可直接沿用设置和模型）',
+      mbConfirmation, MB_YESNO);
+    if DataChoice = IDYES then
+    begin
+      Log('Uninstall: user chose to REMOVE user data');
+      ScriptFile := EnsurePurgeHelper;
+      OK := RunPurgeHelper(ScriptFile);
+      if not OK then
+        MsgBox('未能完全清除用户数据目录：' + #13#10 +
+               '%LOCALAPPDATA%\VideoCaptioner\videocaptioner' + #13#10 + #13#10 +
+               '可能有个别文件正被其它程序占用。程序本身的卸载已完成；' + #13#10 +
+               '您可以稍后关闭占用程序并手动删除该文件夹，或重新运行卸载程序再选择一次。',
+               mbError, MB_OK);
+    end
+    else
+      Log('Uninstall: user chose to KEEP user data');
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    Log('Uninstall: post-uninstall cleanup done');
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  Log('InitializeUninstall: 旧日字幕助手 VideoCaptioner uninstaller starting');
 end;

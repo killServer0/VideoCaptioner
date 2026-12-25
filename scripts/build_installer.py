@@ -3,8 +3,11 @@
 
 Steps:
   1. (optional) run ``scripts/build_desktop.py`` to produce ``dist/VideoCaptioner``
-  2. compile ``scripts/installer.iss`` with ``ISCC.exe`` -> ``artifacts/VideoCaptioner-Setup-win64-<ver>.exe``
-  3. verify the installer exists and print its size / sha256
+  2. (r14) make sure branding assets exist (``scripts/make_installer_assets.py``, Pillow)
+     and (re)compile the one-click launcher ``scripts/installer_assets/UNINSTALL.exe``
+     from ``scripts/uninstall_launcher/UNINSTALL.cs`` with the .NET Framework ``csc.exe``
+  3. compile ``scripts/installer.iss`` with ``ISCC.exe`` -> ``artifacts/VideoCaptioner-Setup-win64-<ver>.exe``
+  4. verify the installer exists and print its size / sha256
 
 Usage:
     python scripts/build_installer.py [--version 1.4.2-r1] [--skip-bundle] [--iscc PATH]
@@ -25,6 +28,60 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist" / "VideoCaptioner"
 ARTIFACT_DIR = ROOT / "artifacts"
 ISS_FILE = ROOT / "scripts" / "installer.iss"
+ASSETS_DIR = ROOT / "scripts" / "installer_assets"
+LAUNCHER_SRC = ROOT / "scripts" / "uninstall_launcher" / "UNINSTALL.cs"
+LAUNCHER_EXE = ASSETS_DIR / "UNINSTALL.exe"
+
+
+def _find_csc() -> Path:
+    """Locate the .NET Framework 4 C# compiler shipped with Windows 10/11."""
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+    for rel in ("Microsoft.NET/Framework64/v4.0.30319/csc.exe", "Microsoft.NET/Framework/v4.0.30319/csc.exe"):
+        p = Path(windir) / rel
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        "csc.exe (.NET Framework 4) not found; it is required to compile "
+        "scripts/uninstall_launcher/UNINSTALL.cs into scripts/installer_assets/UNINSTALL.exe"
+    )
+
+
+def _prepare_assets() -> None:
+    """r14: make branding images + compile the UNINSTALL.exe launcher (idempotent)."""
+    needed = [
+        ASSETS_DIR / "wizard_side.bmp",
+        ASSETS_DIR / "wizard_small.bmp",
+        ASSETS_DIR / "UNINSTALL.ico",
+        ASSETS_DIR / "ChineseSimplified.isl",
+        ROOT / "resource" / "assets" / "app.ico",
+    ]
+    if any(not p.is_file() for p in needed):
+        print("[r14] generating branding assets with scripts/make_installer_assets.py")
+        rc = subprocess.run([sys.executable, str(ROOT / "scripts" / "make_installer_assets.py")], cwd=str(ROOT)).returncode
+        if rc != 0:
+            raise RuntimeError("make_installer_assets.py failed; pip install Pillow to regenerate the committed assets")
+        missing = [str(p) for p in needed if not p.is_file()]
+        if missing:
+            raise RuntimeError("branding assets missing: " + ", ".join(missing))
+    if LAUNCHER_SRC.is_file():
+        csc = _find_csc()
+        ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        out_tmp = LAUNCHER_EXE.with_suffix(".exe.tmp")
+        cmd = [
+            str(csc),
+            "/nologo",
+            "/target:winexe",
+            "/optimize+",
+            "/platform:anycpu",
+            f"/out:{out_tmp}",
+            f"/win32icon:{ASSETS_DIR / 'UNINSTALL.ico'}",
+            str(LAUNCHER_SRC),
+        ]
+        print("[r14] compiling UNINSTALL.exe launcher")
+        rc = subprocess.run(cmd, cwd=str(ROOT)).returncode
+        if rc != 0 or not out_tmp.is_file():
+            raise RuntimeError(f"failed to compile UNINSTALL.exe launcher (csc exit {rc})")
+        out_tmp.replace(LAUNCHER_EXE)
 
 
 def _find_iscc(explicit: str = "") -> Path:
@@ -103,6 +160,7 @@ def main() -> int:
 
     iscc = _find_iscc(args.iscc)
     print(f"ISCC: {iscc}")
+    _prepare_assets()
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     size_mb = max(1, round(_dir_size_bytes(DIST_DIR) / (1024 * 1024)))
     defines = [

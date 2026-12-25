@@ -69,8 +69,8 @@ class TestInstallerShortcuts:
         lines = _icon_lines()
         # GUI shortcut -> {app}\VideoCaptioner.exe
         assert any("VideoCaptioner.exe" in line and "{{" not in line for line in lines)
-        # uninstaller -> {uninstallexe}; cli help -> {app}\videocaptioner-cli.exe
-        assert any("{uninstallexe}" in line for line in lines)
+        # uninstaller shortcut: r12 pointed at {uninstallexe}; r14 routes through the in-app UNINSTALL.exe launcher
+        assert any(("{uninstallexe}" in line) or ("UNINSTALL.exe" in line) for line in lines)
         assert any("videocaptioner-cli.exe" in line and "--help" in line for line in lines)
 
 
@@ -131,9 +131,15 @@ class TestInstallerUpgradeSemantics:
         m = re.search(r"^\[Files\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
         files = m.group(1)
         helper_lines = [ln for ln in files.splitlines() if "installer_stop_app.ps1" in ln and not ln.strip().startswith(";")]
-        assert helper_lines and "dontcopy" in helper_lines[0]
-        # must not land in {app}
-        assert "DestDir: \"{app}\"" not in helper_lines[0]
+        # r12: the install-time helper is embedded (dontcopy) and extracted to {tmp} only on demand.
+        embedded = [ln for ln in helper_lines if "dontcopy" in ln]
+        assert embedded, helper_lines
+        assert 'DestDir: "{tmp}"' in embedded[0]
+        # r14: the uninstaller cannot call ExtractTemporaryFile, so one extra copy is shipped under
+        # {app}\_internal\_uninst only (never loose in the {app} root).
+        for ln in helper_lines:
+            if ln not in embedded:
+                assert 'DestDir: "{app}\\_internal\\_uninst"' in ln, ln
         assert "ExtractTemporaryFile('installer_stop_app.ps1')" in text
 
     def test_helper_invocation_uses_hidden_window_and_log(self):
