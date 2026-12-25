@@ -42,6 +42,12 @@ ENV_MAP: Dict[str, str] = {
     "VIDEOCAPTIONER_LLM_API_BASE": "llm.api_base",
     "VIDEOCAPTIONER_LLM_MODEL": "llm.model",
     "VIDEOCAPTIONER_LLM_SERVICE": "llm.service",
+    "VIDEOCAPTIONER_OLD_DAY_API_KEY": "llm.old_day_api_key",
+    "VIDEOCAPTIONER_OLD_DAY_API_BASE": "llm.old_day_api_base",
+    "VIDEOCAPTIONER_OLD_DAY_MODEL": "llm.old_day_model",
+    "VIDEOCAPTIONER_CACHE_ENABLED": "cache.enabled",
+    "VIDEOCAPTIONER_SYNTHESIZE_NEED_VIDEO": "synthesize.need_video",
+    "VIDEOCAPTIONER_SUBTITLE_CUSTOM_PROMPT": "subtitle.custom_prompt",
     "VIDEOCAPTIONER_PUBLIC_API_BASE": "llm.public_api_base",
     "VIDEOCAPTIONER_PUBLIC_API_KEY": "llm.public_api_key",
     "VIDEOCAPTIONER_PUBLIC_MODEL": "llm.public_model",
@@ -105,6 +111,9 @@ DEFAULTS: Dict[str, Any] = {
             "vad_threshold": 0.5,
             "voice_extraction": False,
             "prompt": "",
+            "program": "faster-whisper-xxl.exe",
+            "model_dir": "",
+            "one_word": True,
         },
         "whisper_cpp": {
             "model": "large-v2",
@@ -120,6 +129,7 @@ DEFAULTS: Dict[str, Any] = {
         "batch_size": 20,
         "split_type": "sentence",
         "remove_punctuation": True,
+        "custom_prompt": "",
     },
     "translate": {
         "service": "bing",
@@ -133,6 +143,13 @@ DEFAULTS: Dict[str, Any] = {
         "layout": "target-above",
         "render_mode": "ass",
         "style": "default",
+        "need_video": True,
+        "use_style": True,
+        "style_override": "",
+        "font_file": "",
+    },
+    "cache": {
+        "enabled": True,
     },
     "dubbing": {
         "provider": "edge",
@@ -251,6 +268,16 @@ def build_config(
     # Layer 3: CLI argument overrides
     if cli_overrides:
         config = _deep_merge(config, cli_overrides)
+    # 命令行显式给出的 llm 连接参数（--api-key / --api-base / --model）优先级最高，必须在
+    # 下面两个 provider 解析器之后恢复，否则 old-day/public 解析会覆盖它们（r11）。
+    # 只算 CLI 层：config.toml 里常见由 onboarding 写入的 llm.* 占位/旧值不应压过用户
+    # 在 GUI 里选的 old-day/public；环境变量同理（可能是给别的工具用的 OPENAI_*）。
+    high_llm: dict = {}
+    _cli_llm = (cli_overrides or {}).get("llm") if isinstance(cli_overrides, dict) else None
+    if isinstance(_cli_llm, dict):
+        for _k in ("api_base", "api_key", "model"):
+            if _cli_llm.get(_k) is not None:
+                high_llm[_k] = _cli_llm[_k]
     # Resolve the restored 软件公益模型 provider (public_* -> api_base/key/model)
     from videocaptioner.core.llm.public_service import apply_public_service
 
@@ -259,6 +286,14 @@ def build_config(
     from videocaptioner.core.llm.old_day_channel import apply_old_day_channel
 
     apply_old_day_channel(config)
+    for _k, _v in high_llm.items():
+        config["llm"][_k] = _v
+    if str(config.get("llm", {}).get("service", "") or "").strip().lower() == "public":
+        from videocaptioner.core.llm.public_service import is_default_public_endpoint
+
+        config["llm"]["_public_effective"] = is_default_public_endpoint(
+            str(config["llm"].get("api_base", ""))
+        )
     return config
 
 

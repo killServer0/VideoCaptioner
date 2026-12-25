@@ -19,6 +19,9 @@ def run(args: Namespace, config: dict) -> int:
     no_translate = not get(config, "subtitle.translate", False)
     no_split = not get(config, "subtitle.split", True)
     no_synthesize = getattr(args, "no_synthesize", False)
+    # r11：GUI「需要合成视频」(Video.NeedVideo) 关闭时只产出字幕/配音，不合成新视频
+    if not get(config, "synthesize.need_video", True):
+        no_synthesize = True
     do_dub = getattr(args, "dub", False) or getattr(args, "dub_only", False)
     if getattr(args, "dub_only", False):
         no_synthesize = True

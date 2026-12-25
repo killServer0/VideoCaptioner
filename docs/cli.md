@@ -274,7 +274,7 @@ videocaptioner doctor --json   # Agent/CI 友好的 JSON 输出
 
 ## 配置
 
-配置优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。
+配置优先级：命令行参数 > 环境变量 > 配置文件 > 桌面 GUI 设置（GUI 保存的 settings.json，r10 起自动继承）> 默认值。设 VIDEOCAPTIONER_NO_GUI_SETTINGS=1 可关闭 GUI 设置继承；VIDEOCAPTIONER_GUI_SETTINGS 可指定另一份 settings.json。
 
 ### 环境变量
 

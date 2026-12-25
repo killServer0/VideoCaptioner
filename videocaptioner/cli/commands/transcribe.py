@@ -7,6 +7,7 @@ from pathlib import Path
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
+from videocaptioner.cli.env_guard import restore_env_after_run
 from videocaptioner.cli.validators import validate_transcribe
 
 
@@ -20,6 +21,7 @@ def _default_fw_model_dir() -> str:
         return ""
 
 
+@restore_env_after_run
 def run(args: Namespace, config: dict) -> int:
     from videocaptioner.cli.validators import validate_media_input
 
