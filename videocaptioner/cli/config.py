@@ -4,7 +4,8 @@ Config priority (highest to lowest):
   1. Command-line arguments
   2. Environment variables (VIDEOCAPTIONER_*)
   3. User config file (~/.config/videocaptioner/config.toml)
-  4. Built-in defaults
+  4. GUI settings.json (r10: the same settings the desktop app edits, see cli/gui_settings.py)
+  5. Built-in defaults
 """
 
 import os
@@ -233,8 +234,14 @@ def build_config(
     cli_overrides: Optional[dict] = None,
     config_path: Optional[Path] = None,
 ) -> dict:
-    """Build final config by merging all sources (priority: cli > env > file > defaults)."""
+    """Build final config by merging all sources (priority: cli > env > config.toml > GUI settings.json > defaults)."""
     config = deepcopy(DEFAULTS)
+    # Layer 0 (r10): settings saved by the GUI (same settings.json the desktop app edits)
+    from videocaptioner.cli.gui_settings import load_gui_settings, map_gui_settings
+
+    gui_mapped = map_gui_settings(load_gui_settings())
+    if gui_mapped:
+        config = _deep_merge(config, gui_mapped)
     # Layer 1: config file
     file_config = load_config_file(config_path)
     config = _deep_merge(config, file_config)

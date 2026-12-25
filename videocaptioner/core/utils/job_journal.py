@@ -29,6 +29,11 @@ STAGE_SUBTITLE = "subtitle"
 STAGE_SYNTHESIS = "synthesis"
 KIND_SINGLE = "single"
 KIND_BATCH = "batch"
+KIND_CLI = "cli"
+
+# r10：单个任务在窗口期内最多自动重启 5 次（按任务 id 单独计数，不再是所有任务共用一份计数）
+MAX_AUTO_RESTARTS = 5
+RESTART_WINDOW_SECONDS = 600
 
 _LOCK = threading.RLock()
 
@@ -121,6 +126,31 @@ def _to_record(job_id: str, item: dict) -> JobRecord:
     )
 
 
+def _parse_stamps(stamps: object) -> list:
+    out = []
+    if isinstance(stamps, list):
+        for stamp in stamps:
+            try:
+                out.append(datetime.fromisoformat(str(stamp)))
+            except Exception:  # noqa: BLE001
+                continue
+    return out
+
+
+def _window_stamps(stamps: object, cutoff: datetime) -> list:
+    return [dt for dt in _parse_stamps(stamps) if dt >= cutoff]
+
+
+def job_restarts(job_id: str) -> List[str]:
+    """某个任务自己记录的崩溃重启时间戳列表（含窗口外的，原样返回）。"""
+    with _LOCK:
+        data = _load_raw()
+        item = data["jobs"].get(job_id)
+        if not isinstance(item, dict):
+            return []
+        return [str(x) for x in item.get("restarts", []) if isinstance(x, str)]
+
+
 def load_journal() -> dict:
     """返回原始结构（jobs 是 dict：id -> dict）。"""
     with _LOCK:
@@ -134,21 +164,29 @@ def begin_job(job_id: str, kind: str, stage: str, payload: Optional[dict] = None
         data = _load_raw()
         old = data["jobs"].get(job_id) if isinstance(data["jobs"].get(job_id), dict) else {}
         attempts = int(old.get("attempts") or 0)
-        if old and old.get("status") == "running":
+        resuming = bool(old and old.get("status") == "running")
+        if resuming:
             # 同一任务再次开始（恢复后重新入队）：记一次尝试
             attempts += 1
+        # r10：按任务保存防崩溃循环计数；同一任务续跑时保留，结束后的全新一轮从 0 开始
+        restart_stamps = [str(x) for x in (old.get("restarts") or []) if isinstance(x, str)] if resuming else []
+        merged_payload = dict(old.get("payload") or {}) if resuming else {}
+        merged_payload.update(dict(payload or {}))
         item = {
             "id": job_id,
             "kind": kind,
             "stage": stage,
-            "payload": dict(payload or {}),
+            "payload": merged_payload,
             "status": "running",
             "updated_at": now,
             "attempts": attempts,
             "created_at": str(old.get("created_at") or now),
+            "restarts": restart_stamps,
         }
         data["jobs"][job_id] = item
-        data["clean_exit"] = False
+        # r10：CLI 任务的开始/结束不改变 GUI 的「正常退出」标记（两者共用一份 journal）
+        if kind != KIND_CLI:
+            data["clean_exit"] = False
         _save_raw(data)
         return _to_record(job_id, item)
 
@@ -208,26 +246,44 @@ def was_clean_exit() -> bool:
     return bool(_load_raw().get("clean_exit", True))
 
 
-def pending_jobs() -> List[JobRecord]:
-    """status == 'running' 的任务，按 updated_at 升序（最旧的先）。"""
+def pending_jobs(kinds: Optional[list] = None) -> List[JobRecord]:
+    """status == 'running' 的任务，按 updated_at 升序（最旧的先）。
+
+    ``kinds`` 非空时只返回这些 kind（GUI 看门狗只看 single/batch，CLI 看门狗只看 cli）。
+    """
     data = _load_raw()
     records = [
         _to_record(job_id, item)
         for job_id, item in data["jobs"].items()
         if isinstance(item, dict) and item.get("status") == "running"
+        and (not kinds or item.get("kind") in kinds)
     ]
     records.sort(key=lambda r: r.updated_at or "")
     return records
 
 
-def reset_all_running_jobs(status: str = "failed") -> int:
-    """把所有 running 任务改成指定状态（退出时清理孤儿）。返回改动条数。"""
+def get_job(job_id: str) -> Optional[JobRecord]:
+    """按 id 读取单条任务记录（不论状态）；不存在返回 None。"""
+    data = _load_raw()
+    item = data["jobs"].get(job_id)
+    if not isinstance(item, dict):
+        return None
+    return _to_record(job_id, item)
+
+
+def reset_all_running_jobs(status: str = "failed", kinds: Optional[list] = None) -> int:
+    """把所有 running 任务改成指定状态（退出时清理孤儿）。返回改动条数。
+
+    r10：``kinds`` 非空时只改这些 kind（GUI 托盘退出只清 GUI 的 single/batch，不碰 CLI 任务）。
+    """
     with _LOCK:
         data = _load_raw()
         changed = 0
         now = _now()
         for item in data["jobs"].values():
             if isinstance(item, dict) and item.get("status") == "running":
+                if kinds and item.get("kind") not in kinds:
+                    continue
                 item["status"] = status
                 item["updated_at"] = now
                 changed += 1
@@ -243,10 +299,15 @@ def reset_job(job_id: str, status: str = "cancelled") -> None:
 # ---------------- 崩溃重启防抖 ----------------
 
 
-def register_restart_attempt(window_seconds: int = 600) -> int:
-    """记录一次崩溃重启尝试，返回窗口期内的尝试次数（含本次）。"""
+def register_restart_attempt(window_seconds: int = RESTART_WINDOW_SECONDS, job_id: Optional[str] = None) -> int:
+    """记录一次崩溃重启尝试，返回窗口期内该任务的尝试次数（含本次）。
+
+    r10：``job_id`` 给定时按任务单独记在 ``jobs[job_id]["restarts"]``（同时仍写入全局
+    ``restarts`` 审计列表，仅作记录，不再用于判断）；不给 ``job_id`` 时沿用旧的全局计数。
+    """
     now = datetime.now()
     cutoff = now - timedelta(seconds=window_seconds)
+    now_text = now.isoformat(timespec="seconds")
     with _LOCK:
         data = _load_raw()
         kept = []
@@ -256,24 +317,42 @@ def register_restart_attempt(window_seconds: int = 600) -> int:
                     kept.append(stamp)
             except Exception:  # noqa: BLE001
                 continue
-        kept.append(now.isoformat(timespec="seconds"))
+        kept.append(now_text)
         data["restarts"] = kept
+        if job_id:
+            item = data["jobs"].get(job_id)
+            if not isinstance(item, dict):
+                _save_raw(data)
+                return 0
+            job_kept = [dt.isoformat(timespec="seconds") for dt in _window_stamps(item.get("restarts"), cutoff)]
+            job_kept.append(now_text)
+            item["restarts"] = job_kept
+            _save_raw(data)
+            return len(job_kept)
         _save_raw(data)
         return len(kept)
 
 
-def should_auto_restart(max_attempts: int = 3, window_seconds: int = 600) -> bool:
-    """窗口期内已记录的崩溃重启次数 < max_attempts 才允许再自动重启（防止崩溃循环）。"""
+def should_auto_restart(
+    max_attempts: int = MAX_AUTO_RESTARTS,
+    window_seconds: int = RESTART_WINDOW_SECONDS,
+    job_id: Optional[str] = None,
+) -> bool:
+    """窗口期内该任务的崩溃重启次数 < max_attempts 才允许再自动重启（防止崩溃循环）。
+
+    r10：默认每个任务最多 5 次；传 ``job_id`` 时只看该任务自己的计数。不传 ``job_id``
+    保持旧的全局计数（兼容旧调用/测试）。
+    """
     now = datetime.now()
     cutoff = now - timedelta(seconds=window_seconds)
     data = _load_raw()
-    count = 0
-    for stamp in data.get("restarts", []):
-        try:
-            if datetime.fromisoformat(stamp) >= cutoff:
-                count += 1
-        except Exception:  # noqa: BLE001
-            continue
+    if job_id:
+        item = data["jobs"].get(job_id)
+        if not isinstance(item, dict):
+            return True
+        count = len(_window_stamps(item.get("restarts"), cutoff))
+    else:
+        count = len(_window_stamps(data.get("restarts"), cutoff))
     return count < max_attempts
 
 

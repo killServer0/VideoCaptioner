@@ -86,8 +86,8 @@ Source: "{#AppDir}\*"; DestDir: "{app}"; Excludes: "*.log"; Flags: ignoreversion
 
 [Icons]
 ; Desktop + Start menu shortcuts point ONLY to the windowed GUI executable.
-Name: "{autodesktop}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 卡卡字幕助手（图形界面，无控制台窗口）"; Tasks: desktopicon
-Name: "{group}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 卡卡字幕助手（图形界面）"
+Name: "{autodesktop}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 旧日字幕助手（图形界面，无控制台窗口）"; Tasks: desktopicon
+Name: "{group}\VideoCaptioner"; Filename: "{app}\VideoCaptioner.exe"; WorkingDir: "{app}"; Comment: "VideoCaptioner 旧日字幕助手（图形界面）"
 Name: "{group}\卸载 VideoCaptioner / Uninstall VideoCaptioner"; Filename: "{uninstallexe}"
 Name: "{group}\VideoCaptioner 命令行帮助 / CLI help"; Filename: "{app}\videocaptioner-cli.exe"; Parameters: "--help"; WorkingDir: "{app}"; Flags: runminimized
 

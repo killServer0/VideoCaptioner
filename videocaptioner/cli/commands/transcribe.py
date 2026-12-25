@@ -106,6 +106,7 @@ def run(args: Namespace, config: dict) -> int:
     wcpp_model_str = get(config, "transcribe.whisper_cpp.model", "large-v2")
     wcpp_model_enum = next((m for m in WhisperModelEnum if m.value == wcpp_model_str), None)
 
+    fw_model_dir_override = get(config, "transcribe.faster_whisper.model_dir", "")
     transcribe_config = TranscribeConfig(
         transcribe_model=asr_map.get(asr_engine),
         transcribe_language=language if language != "auto" else "",
@@ -113,14 +114,14 @@ def run(args: Namespace, config: dict) -> int:
         use_asr_cache=get(config, "transcribe.use_asr_cache", True),
         # FasterWhisper options
         faster_whisper_model=fw_model_enum,
-        faster_whisper_model_dir=_default_fw_model_dir(),
+        faster_whisper_model_dir=_default_fw_model_dir() if not fw_model_dir_override else fw_model_dir_override,
         faster_whisper_program=get(config, "transcribe.faster_whisper.program", ""),
         faster_whisper_device=get(config, "transcribe.faster_whisper.device", "auto"),
         faster_whisper_vad_filter=get(config, "transcribe.faster_whisper.vad_filter", True),
         faster_whisper_vad_method=vad_enum,
         faster_whisper_vad_threshold=get(config, "transcribe.faster_whisper.vad_threshold", 0.5),
         faster_whisper_ff_mdx_kim2=get(config, "transcribe.faster_whisper.voice_extraction", False),
-        faster_whisper_one_word=True,
+        faster_whisper_one_word=bool(get(config, "transcribe.faster_whisper.one_word", True)),
         faster_whisper_prompt=get(config, "transcribe.faster_whisper.prompt", ""),
         # WhisperCpp options
         whisper_model=wcpp_model_enum,
@@ -168,11 +169,20 @@ def run(args: Namespace, config: dict) -> int:
                 return EXIT.RUNTIME_ERROR
             audio_path = temp_audio.name
 
+        from videocaptioner.cli import recovery as cli_recovery
+
+        cli_recovery.update_stage(
+            cli_recovery.job_journal.STAGE_TRANSCRIBE, input_path=str(input_path), output_path=str(output_path)
+        )
         from videocaptioner.core.asr import transcribe
         asr_data = transcribe(audio_path, transcribe_config, callback=callback)
 
         # Save output
         asr_data.save(save_path=output_path)
+        # r10：仅有 word 时间戳的转录结果才能被字幕优化/断句，记住阶段完成
+        cli_recovery.update_stage(
+            cli_recovery.job_journal.STAGE_SUBTITLE, input_path=str(input_path), output_path=str(output_path)
+        )
 
         if progress:
             n = len(asr_data.segments)

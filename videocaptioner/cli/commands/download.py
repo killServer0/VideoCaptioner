@@ -14,6 +14,13 @@ def run(args: Namespace, config: dict) -> int:
     quiet = getattr(args, "quiet", False)
 
     try:
+        from videocaptioner.cli import recovery as cli_recovery
+
+        cli_recovery.update_stage("download", url=url, output_dir=str(out_dir))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
         import yt_dlp
     except ImportError:
         output.error("yt-dlp is not available")

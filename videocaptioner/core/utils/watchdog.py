@@ -147,10 +147,10 @@ def cleanup_orphan_helpers(
     return killed
 
 
-def watchdog_pid_path() -> Path:
+def watchdog_pid_path(pid_file_name: str = "watchdog.pid") -> Path:
     from videocaptioner.config import APPDATA_PATH
 
-    return Path(APPDATA_PATH) / "jobs" / "watchdog.pid"
+    return Path(APPDATA_PATH) / "jobs" / pid_file_name
 
 
 def _pid_file_alive(pid: int) -> bool:
@@ -185,8 +185,8 @@ def is_watchdog_running() -> bool:
         return False
 
 
-def _write_pid_file(pid: int) -> None:
-    path = watchdog_pid_path()
+def _write_pid_file(pid: int, pid_file_name: str = "watchdog.pid") -> None:
+    path = watchdog_pid_path(pid_file_name)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(pid), encoding="utf-8")
@@ -205,7 +205,11 @@ def watchdog_exe(app_exe: str) -> str:
 
 
 def build_watchdog_command(
-    parent_pid: int, app_exe: str, resume: bool = True
+    parent_pid: int,
+    app_exe: str,
+    resume: bool = True,
+    jobs_mode: str = "gui",
+    pid_file_name: Optional[str] = None,
 ) -> List[str]:
     """构造看门狗启动命令（冻结态用 console 版 cli exe；源码态用 python -m）。"""
     if getattr(sys, "frozen", False):
@@ -224,12 +228,28 @@ def build_watchdog_command(
         ]
     if not resume:
         cmd.append("--no-resume")
+    # r10：CLI 进程也由看门狗守护——用 --jobs cli 让它只恢复 CLI 任务，pid 文件按 CLI 进程独立
+    if jobs_mode == "cli":
+        cmd += ["--jobs", "cli"]
+        if pid_file_name:
+            cmd += ["--pid-file", pid_file_name]
     return cmd
 
 
-def relaunch_command(app_exe: str, resume_job_id: Optional[str] = None) -> List[str]:
-    """重启 GUI 的命令。冻结态直接启动 exe；源码态用 python -m videocaptioner.gui_entry。"""
-    if getattr(sys, "frozen", False):
+def relaunch_command(
+    app_exe: str,
+    resume_job_id: Optional[str] = None,
+    resume_prefix: Optional[List[str]] = None,
+) -> List[str]:
+    """重启 GUI/CLI 的命令。
+
+    冻结态直接启动 exe；源码态用 python -m videocaptioner.gui_entry。
+    r10：``resume_prefix`` 非空时用它作为命令前缀（CLI 任务在 payload 里保存了原始命令），
+    再追加 ``--resume-job <id>``。
+    """
+    if resume_prefix:
+        cmd = list(resume_prefix)
+    elif getattr(sys, "frozen", False):
         cmd = [app_exe]
     else:
         cmd = [sys.executable, "-m", "videocaptioner.gui_entry"]
@@ -248,13 +268,23 @@ def _detach_flags() -> int:
     )
 
 
-def spawn_watchdog(parent_pid: int, app_exe: str, resume: bool = True) -> Optional[int]:
-    """分离启动看门狗，返回其 pid；已有看门狗或失败返回 None（失败只记日志）。"""
+def spawn_watchdog(
+    parent_pid: int,
+    app_exe: str,
+    resume: bool = True,
+    jobs_mode: str = "gui",
+    pid_file_name: str = "watchdog.pid",
+) -> Optional[int]:
+    """分离启动看门狗，返回其 pid；已有看门狗或失败返回 None（失败只记日志）。
+
+    GUI 用默认 ``jobs_mode='gui'``（单例，由 watchdog.pid 去重）；CLI 传 ``jobs_mode='cli'``
+    与独立的 pid 文件名（每个 CLI 进程一个看门狗，互不覆盖）。
+    """
     try:
-        if is_watchdog_running():
+        if jobs_mode != "cli" and is_watchdog_running():
             logger.info("看门狗已在运行，不重复启动")
             return None
-        cmd = build_watchdog_command(parent_pid, app_exe, resume=resume)
+        cmd = build_watchdog_command(parent_pid, app_exe, resume=resume, jobs_mode=jobs_mode, pid_file_name=pid_file_name)
         kwargs: dict = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -266,7 +296,7 @@ def spawn_watchdog(parent_pid: int, app_exe: str, resume: bool = True) -> Option
         else:
             kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, **kwargs)
-        _write_pid_file(proc.pid)
+        _write_pid_file(proc.pid, pid_file_name)
         logger.info("已启动崩溃看门狗 pid=%s: %s", proc.pid, cmd)
         return proc.pid
     except Exception:  # noqa: BLE001
@@ -304,6 +334,8 @@ def run_watchdog(
     resume: bool = True,
     poll_seconds: float = 1.0,
     max_seconds: float = WATCHDOG_MAX_SECONDS,
+    jobs_mode: str = "gui",
+    pid_file_name: str = "watchdog.pid",
 ) -> int:
     """看门狗主循环（阻塞，给 CLI 子命令用）。
 
@@ -354,23 +386,35 @@ def run_watchdog(
             code = -1
         logger.info("父进程已退出，exit code=%s", code)
         if code == 0:
-            # 退出码 0：只有任务日志也记录为「正常退出」才算正常；否则仍按异常处理（可能崩溃在 0 退出路径上）
-            try:
-                clean = job_journal.was_clean_exit()
-            except Exception:  # noqa: BLE001
-                clean = True
-            if clean:
-                return 0
-            logger.warning("父进程退出码为 0，但任务日志未标记正常退出 → 按异常退出处理")
+            if jobs_mode == "cli":
+                # r10：CLI 正常结束（含任务失败返回非 0）时会先把任务 finish_job；退出码 0 且没有
+                # 挂起的 CLI 任务就是正常结束（全局 clean_exit 属于 GUI，不参与 CLI 判定）。
+                pass
+            else:
+                # 退出码 0：只有任务日志也记录为「正常退出」才算正常；否则仍按异常处理（可能崩溃在 0 退出路径上）
+                try:
+                    clean = job_journal.was_clean_exit()
+                except Exception:  # noqa: BLE001
+                    clean = True
+                if clean:
+                    return 0
+                logger.warning("父进程退出码为 0，但任务日志未标记正常退出 → 按异常退出处理")
         if not resume:
             logger.info("--no-resume：不自动重启")
             return 1
+        # r10：GUI 看门狗只看 GUI 的 single/batch 任务；CLI 看门狗只看 CLI 任务
+        if jobs_mode == "cli":
+            kinds = [job_journal.KIND_CLI]
+        else:
+            kinds = [job_journal.KIND_SINGLE, job_journal.KIND_BATCH]
         try:
-            pending = job_journal.pending_jobs()
+            pending = job_journal.pending_jobs(kinds=kinds)
         except Exception:  # noqa: BLE001
             pending = []
         if not pending:
             logger.info("没有未完成任务，不重启")
+            if jobs_mode == "cli":
+                _clear_own_pid_file(pid_file_name)
             return 0
         # r9：先清理崩溃 GUI 留下的 ffmpeg / faster-whisper 孤儿，避免与续跑的新进程抢显存 / 抢输出文件
         try:
@@ -379,19 +423,59 @@ def run_watchdog(
                 logger.info("已清理 %d 个崩溃遗留的 worker 子进程：%s", len(killed), killed)
         except Exception as e:  # noqa: BLE001
             logger.debug("清理孤儿进程异常（继续重启）：%s", e)
+        # r10：按任务单独计数（每个任务 10 分钟内最多自动重启 5 次），不是所有任务共用次数
+        eligible = []
+        for candidate in pending:
+            try:
+                if job_journal.should_auto_restart(
+                    max_attempts=job_journal.MAX_AUTO_RESTARTS,
+                    window_seconds=job_journal.RESTART_WINDOW_SECONDS,
+                    job_id=candidate.id,
+                ):
+                    eligible.append(candidate)
+                else:
+                    # r10：该任务自己的预算已用满 → 标记为 failed（不再续跑），其它任务仍各自重启
+                    logger.warning(
+                        "任务 %s 最近 %d 秒内已达 %d 次崩溃重启上限，停止自动重启该任务",
+                        candidate.id,
+                        job_journal.RESTART_WINDOW_SECONDS,
+                        job_journal.MAX_AUTO_RESTARTS,
+                    )
+                    try:
+                        job_journal.finish_job(candidate.id, "failed")
+                        job_journal.update_job(
+                            candidate.id,
+                            payload={"auto_restart_limit_reached": True},
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception("标记任务失败状态出错：%s", candidate.id)
+            except Exception:  # noqa: BLE001
+                logger.exception("读取任务重启次数失败：%s", candidate.id)
+        if not eligible:
+            logger.warning(
+                "未完成任务在最近 %d 秒内各自已达到 %d 次崩溃重启上限，停止自动重启（防止崩溃循环）",
+                job_journal.RESTART_WINDOW_SECONDS,
+                job_journal.MAX_AUTO_RESTARTS,
+            )
+            return 1
+        job = eligible[0]
         try:
-            if not job_journal.should_auto_restart():
-                logger.warning("最近崩溃重启次数过多，停止自动重启（防止崩溃循环）")
-                return 1
-            job_journal.register_restart_attempt()
+            count = job_journal.register_restart_attempt(
+                window_seconds=job_journal.RESTART_WINDOW_SECONDS, job_id=job.id
+            )
+            logger.info("任务 %s 最近 %d 秒内第 %d 次崩溃重启", job.id, job_journal.RESTART_WINDOW_SECONDS, count)
         except Exception:  # noqa: BLE001
             logger.exception("记录重启尝试失败")
         # r9：本看门狗即将退出，先把 watchdog.pid 里自己的记录清掉——否则新 GUI 启动时
         # is_watchdog_running() 可能读到这个即将退出的旧 pid，误以为看门狗还在而不拉起新的。
-        _clear_own_pid_file()
-        job = pending[0]
+        _clear_own_pid_file(pid_file_name)
         try:
-            cmd = relaunch_command(app_exe, job.id)
+            resume_prefix = None
+            if jobs_mode == "cli":
+                prefix = (job.payload or {}).get("resume_command")
+                if isinstance(prefix, list) and prefix and all(isinstance(x, str) for x in prefix):
+                    resume_prefix = prefix
+            cmd = relaunch_command(app_exe, job.id, resume_prefix=resume_prefix)
             kwargs: dict = {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
@@ -413,14 +497,14 @@ def run_watchdog(
             return 1
 
 
-def _clear_own_pid_file() -> None:
+def _clear_own_pid_file(pid_file_name: str = "watchdog.pid") -> None:
     """r9：重启完成、本看门狗即将退出时，如果 watchdog.pid 里仍写着自己，就把文件清掉。
 
     否则新 GUI 启动时调用 ``is_watchdog_running()`` 可能读到一个刚退出（Windows 上短暂仍存在于进程表）
     的旧看门狗 pid，误以为看门狗还在而不再拉起新的——旧看门狗随后退出，新 GUI 就再也没有守护了。
     """
     try:
-        path = watchdog_pid_path()
+        path = watchdog_pid_path(pid_file_name)
         if path.exists() and path.read_text(encoding="utf-8").strip() == str(os.getpid()):
             path.unlink(missing_ok=True)
     except Exception:  # noqa: BLE001

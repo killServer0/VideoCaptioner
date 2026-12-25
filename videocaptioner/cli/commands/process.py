@@ -7,6 +7,7 @@ from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
 from videocaptioner.cli.validators import resolve_subtitle_stages
+from videocaptioner.core.utils import job_journal
 
 
 def run(args: Namespace, config: dict) -> int:
@@ -103,36 +104,82 @@ def run(args: Namespace, config: dict) -> int:
     final_output_path = _resolve_final_output_path(out_arg, out_dir, path, do_dub, no_synthesize, is_audio_input)
     dubbed_video_path: str | None = None
 
-    # Step 1: Transcribe
-    if not quiet:
-        output.info(f"Step {current_step}/{total_steps}: Transcribing...")
-    subtitle_path = str(out_dir / f"{path.stem}.srt")
+    # r10：崩溃重启后从记录阶段继续——已完成阶段（且产物落盘存在）跳过，当前阶段照旧执行（ffmpeg -y 覆盖半截输出）
+    from videocaptioner.cli import recovery as cli_recovery
 
-    # Word timestamps are useful for semantic splitting/optimization, but bad for
-    # direct dubbing because they create word-level TTS fragments.
-    need_word_ts = not (no_optimize and no_split)
-    tr_args = Namespace(
-        input=str(path), output=subtitle_path, format="srt", word_timestamps=need_word_ts,
-        verbose=verbose, quiet=quiet, config=getattr(args, "config", None),
-        asr=getattr(args, "asr", None), language=getattr(args, "language", None),
-        fw_model=None, fw_device=None, fw_vad_method=None, fw_vad_threshold=None,
-        fw_voice_extraction=False, fw_prompt=None,
-        whisper_api_key=getattr(args, "whisper_api_key", None),
-        whisper_api_base=getattr(args, "whisper_api_base", None),
-        whisper_model=None, whisper_prompt=None,
-    )
-    from videocaptioner.cli.commands.transcribe import run as transcribe_run
-    ret = transcribe_run(tr_args, config)
-    if ret != 0:
-        return ret
-    current_step += 1
+    r_stage = cli_recovery.resume_stage(getattr(args, "resume_job", None)) or ""
+    r_payload = cli_recovery.resume_payload(getattr(args, "resume_job", None)) or {}
+    # 流水线阶段：transcribe(0) → subtitle(1) → dub / synthesis(2)。stage 记录「正在进行的阶段」，
+    # 完成后推进到下一阶段；重启时 rank ≥ 下一阶段才跳过已完成阶段。
+    _STAGE_ORDER = {
+        job_journal.STAGE_TRANSCRIBE: 0,
+        job_journal.STAGE_SUBTITLE: 1,
+        "dub": 2,
+        job_journal.STAGE_SYNTHESIS: 2,
+        "dub_done": 3,
+    }
+    r_rank = _STAGE_ORDER.get(r_stage, -1)
+    subtitle_path = str(out_dir / f"{path.stem}.srt")
+    processed_path = str(out_dir / f"{path.stem}_processed.srt")
+
+    def _nonempty(path_str: object) -> bool:
+        try:
+            p = Path(str(path_str or ""))
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
+    # Step 1: Transcribe
+    skip_transcribe = False
+    if r_rank >= _STAGE_ORDER[job_journal.STAGE_SUBTITLE]:
+        recorded = r_payload.get("transcript_path") or (
+            r_payload.get("output_path") if r_stage == job_journal.STAGE_SUBTITLE else ""
+        )
+        if _nonempty(recorded):
+            subtitle_path = str(recorded)
+            skip_transcribe = True
+            if not quiet:
+                output.info(f"Resume: skipping transcribe (transcript exists: {subtitle_path})")
+    if skip_transcribe:
+        current_step += 1
+    else:
+        if not quiet:
+            output.info(f"Step {current_step}/{total_steps}: Transcribing...")
+        # Word timestamps are useful for semantic splitting/optimization, but bad for
+        # direct dubbing because they create word-level TTS fragments.
+        need_word_ts = not (no_optimize and no_split)
+        tr_args = Namespace(
+            input=str(path), output=subtitle_path, format="srt", word_timestamps=need_word_ts,
+            verbose=verbose, quiet=quiet, config=getattr(args, "config", None),
+            asr=getattr(args, "asr", None), language=getattr(args, "language", None),
+            fw_model=None, fw_device=None, fw_vad_method=None, fw_vad_threshold=None,
+            fw_voice_extraction=False, fw_prompt=None,
+            whisper_api_key=getattr(args, "whisper_api_key", None),
+            whisper_api_base=getattr(args, "whisper_api_base", None),
+            whisper_model=None, whisper_prompt=None,
+        )
+        from videocaptioner.cli.commands.transcribe import run as transcribe_run
+        ret = transcribe_run(tr_args, config)
+        if ret != 0:
+            return ret
+        cli_recovery.update_stage(job_journal.STAGE_SUBTITLE, transcript_path=subtitle_path)
+        current_step += 1
 
     # Step 2: Subtitle (optimize + translate)
-    if not no_optimize or not no_translate:
+    skip_subtitle = False
+    if r_rank >= _STAGE_ORDER[job_journal.STAGE_SYNTHESIS]:
+        recorded = r_payload.get("processed_path") or subtitle_path
+        if _nonempty(recorded):
+            subtitle_path = str(recorded)
+            skip_subtitle = True
+            if not quiet:
+                output.info(f"Resume: skipping subtitle processing (exists: {subtitle_path})")
+    if skip_subtitle:
+        current_step += 1
+    elif not no_optimize or not no_translate:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Processing subtitles...")
 
-        processed_path = str(out_dir / f"{path.stem}_processed.srt")
         sub_args = Namespace(
             input=subtitle_path, output=processed_path,
             format=get(config, "output.format", "srt"),
@@ -156,12 +203,22 @@ def run(args: Namespace, config: dict) -> int:
         if ret != 0:
             return ret
         subtitle_path = processed_path
+        cli_recovery.update_stage(job_journal.STAGE_SYNTHESIS, processed_path=processed_path)
     else:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Skipped (optimization and translation disabled)")
     current_step += 1
 
     # Step 3: Dub
+    # r10：若崩溃发生在 dub 完成之后（payload 记录了 dubbed_video/dubbed_audio 且文件存在），跳过 dub 直接合成
+    if do_dub and r_rank >= _STAGE_ORDER["dub_done"] and ("dubbed_video" in r_payload or "dubbed_audio" in r_payload):
+        recorded_dub = str(r_payload.get("dubbed_video") or r_payload.get("dubbed_audio") or "")
+        if _nonempty(recorded_dub):
+            if r_payload.get("dubbed_video"):
+                dubbed_video_path = str(r_payload["dubbed_video"])
+            if not quiet:
+                output.info(f"Resume: skipping dub (exists: {recorded_dub})")
+            do_dub = False
     if do_dub:
         if not quiet:
             output.info(f"Step {current_step}/{total_steps}: Dubbing...")
@@ -223,6 +280,12 @@ def run(args: Namespace, config: dict) -> int:
         if ret != 0:
             return ret
         dubbed_video_path = dub_video_path
+        try:
+            cli_recovery.update_stage(
+                "dub_done", dubbed_video=dub_video_path or "", dubbed_audio=dub_audio_path
+            )
+        except Exception:  # noqa: BLE001
+            pass
         current_step += 1
 
     # Step 4: Synthesize

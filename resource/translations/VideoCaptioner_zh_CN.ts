@@ -508,7 +508,7 @@
     </message>
     <message>
         <location filename="../../app/view/main_window.py" line="98"/>
-        <source>卡卡字幕助手 -- VideoCaptioner</source>
+        <source>旧日字幕助手 -- VideoCaptioner</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

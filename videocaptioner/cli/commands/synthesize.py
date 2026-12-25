@@ -204,6 +204,14 @@ def run(args: Namespace, config: dict) -> int:
         output.info(f"Quality: {quality} (CRF={crf}, preset={preset})")
 
     progress = None if quiet else output.ProgressLine(f"Synthesizing video [{subtitle_mode}]").start()
+    try:
+        from videocaptioner.cli import recovery as cli_recovery
+
+        cli_recovery.update_stage(
+            cli_recovery.job_journal.STAGE_SYNTHESIS, video_path=str(video_path), subtitle_path=str(subtitle_path), output_path=str(output_path)
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
     def progress_callback(*cb_args) -> None:
         if progress and cb_args:
