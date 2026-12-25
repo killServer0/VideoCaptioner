@@ -128,14 +128,40 @@ def validate_ffmpeg() -> bool:
     return True
 
 
-def validate_faster_whisper() -> bool:
-    """Check that FasterWhisper executable is available."""
-    if not shutil.which("faster-whisper-xxl") and not shutil.which("faster-whisper") and not shutil.which("faster_whisper"):
-        output.error("FasterWhisper not found on PATH")
-        output.hint("Download from the GUI (Settings > FasterWhisper), or install manually.")
-        output.hint("See: https://github.com/Purfview/whisper-standalone-win")
+def validate_faster_whisper(config: dict | None = None) -> bool:
+    """Check that FasterWhisper executable is available.
+
+    r11：与核心 `resolve_faster_whisper_program` 保持一致——GUI 把 Faster-Whisper-XXL
+    下载到 AppData\\bin\\Faster-Whisper-XXL（打包后 PATH 里没有该目录），只查 PATH 会误报。
+    按 program 配置 / 绝对路径 / APPDATA bin / 打包 bin / PATH 顺序解析；config 省略时保持旧行为
+    （按默认程序名 + CPU 设备检查），explictly configured cuda 时只接受 xxl 版（CPU 版不支持 CUDA）。
+    """
+    program = "" if config is None else str(get(config, "transcribe.faster_whisper.program", "") or "")
+    device = "" if config is None else str(get(config, "transcribe.faster_whisper.device", "") or "")
+    found = _resolve_faster_whisper(program, device or "cpu")
+    if not found:
+        # PATH 上可能有非标准命名（faster_whisper）；旧版行为兜底，避免回退
+        if any(shutil.which(n) for n in ("faster-whisper-xxl", "faster-whisper", "faster_whisper")):
+            return True
+        if device and device.strip().lower() in ("cuda", "gpu") and program and "xxl" not in program.lower():
+            output.error(
+                f"FasterWhisper CUDA requires Faster-Whisper-XXL, but only a CPU build was found: {program}"
+            )
+            output.hint("Set transcribe.faster_whisper.program to faster-whisper-xxl.exe or use --device cpu.")
+        else:
+            output.error("FasterWhisper not found on PATH")
+            output.hint("Download from the GUI (Settings > FasterWhisper), or install manually.")
+            output.hint("See: https://github.com/Purfview/whisper-standalone-win")
         return False
     return True
+
+
+def _resolve_faster_whisper(program: str, device: str) -> str | None:
+    try:
+        from videocaptioner.core.asr.faster_whisper import resolve_faster_whisper_program
+    except Exception:  # noqa: BLE001 — 核心模块导入失败时退回 PATH 检查
+        return shutil.which("faster-whisper-xxl") or shutil.which("faster-whisper")
+    return resolve_faster_whisper_program(program, device)
 
 
 def validate_whisper_cpp() -> bool:
@@ -165,7 +191,7 @@ def validate_transcribe(config: dict) -> bool:
     if asr == "whisper-api":
         return validate_whisper_api(config)
     if asr == "faster-whisper":
-        return validate_faster_whisper()
+        return validate_faster_whisper(config)
     if asr == "whisper-cpp":
         return validate_whisper_cpp()
     # bijian/jianying: no config needed (public endpoints)
@@ -173,7 +199,7 @@ def validate_transcribe(config: dict) -> bool:
 
 
 # Translators that do not need an LLM API key.
-FREE_TRANSLATORS = frozenset({"bing", "google"})
+FREE_TRANSLATORS = frozenset({"bing", "google", "deeplx"})
 
 
 @dataclass(frozen=True)

@@ -106,6 +106,40 @@ def load_gui_settings(path: Optional[Path] = None) -> Dict[str, Any]:
         return {}
 
 
+def _safe_int(value: Any) -> int | None:
+    """r11：GUI settings.json 可能被手改/损坏成非法类型；跳过坏字段而不是让整个 CLI 崩。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_bool(value: Any, default: bool = True) -> bool:
+    """把 GUI 里的布尔（或损坏成 "false"/0 的字符串/数字）安全转成 bool。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw in ("true", "1", "yes", "on"):
+            return True
+        if raw in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _section(gui: dict, name: str) -> dict:
     value = gui.get(name)
     return value if isinstance(value, dict) else {}
@@ -153,31 +187,39 @@ def map_gui_settings(gui: Dict[str, Any]) -> Dict[str, Any]:
     if translator_label in _TRANSLATOR_SERVICE:
         put("translate.service", _TRANSLATOR_SERVICE[translator_label])
     if "NeedReflectTranslate" in trans:
-        put("translate.reflect", bool(trans["NeedReflectTranslate"]))
+        put("translate.reflect", _safe_bool(trans["NeedReflectTranslate"]))
     if "DeeplxEndpoint" in trans:
         put("translate.deeplx_endpoint", str(trans.get("DeeplxEndpoint") or ""))
     if "ThreadNum" in trans:
-        put("subtitle.thread_num", int(trans["ThreadNum"]))
+        v = _safe_int(trans["ThreadNum"])
+        if v is not None and v > 0:
+            put("subtitle.thread_num", v)
     if "BatchSize" in trans:
-        put("subtitle.batch_size", int(trans["BatchSize"]))
+        v = _safe_int(trans["BatchSize"])
+        if v is not None and v > 0:
+            put("subtitle.batch_size", v)
 
     # ---------------- 字幕处理 ----------------
     sub = _section(gui, "Subtitle")
     if "NeedOptimize" in sub:
-        put("subtitle.optimize", bool(sub["NeedOptimize"]))
+        put("subtitle.optimize", _safe_bool(sub["NeedOptimize"]))
     if "NeedSplit" in sub:
-        put("subtitle.split", bool(sub["NeedSplit"]))
+        put("subtitle.split", _safe_bool(sub["NeedSplit"]))
     if "NeedTranslate" in sub:
-        put("subtitle.translate", bool(sub["NeedTranslate"]))
+        put("subtitle.translate", _safe_bool(sub["NeedTranslate"]))
     split_label = str(sub.get("SplitType") or "").strip()
     if split_label in _SPLIT_TYPE:
         put("subtitle.split_type", _SPLIT_TYPE[split_label])
     if "NeedsRemovePunctuation" in sub:
-        put("subtitle.remove_punctuation", bool(sub["NeedsRemovePunctuation"]))
+        put("subtitle.remove_punctuation", _safe_bool(sub["NeedsRemovePunctuation"]))
     if "MaxWordCountCJK" in sub:
-        put("subtitle.max_word_count_cjk", int(sub["MaxWordCountCJK"]))
+        v = _safe_int(sub["MaxWordCountCJK"])
+        if v is not None:
+            put("subtitle.max_word_count_cjk", v)
     if "MaxWordCountEnglish" in sub:
-        put("subtitle.max_word_count_english", int(sub["MaxWordCountEnglish"]))
+        v = _safe_int(sub["MaxWordCountEnglish"])
+        if v is not None:
+            put("subtitle.max_word_count_english", v)
     if "CustomPromptText" in sub:
         put("subtitle.custom_prompt", str(sub.get("CustomPromptText") or ""))
     target_label = str(sub.get("TargetLanguage") or "").strip()
@@ -206,7 +248,7 @@ def map_gui_settings(gui: Dict[str, Any]) -> Dict[str, Any]:
     if fmt_label in _OUTPUT_FORMAT:
         put("output.format", _OUTPUT_FORMAT[fmt_label])
     if "UseASRCache" in tr:
-        put("transcribe.use_asr_cache", bool(tr["UseASRCache"]))
+        put("transcribe.use_asr_cache", _safe_bool(tr["UseASRCache"]))
 
     # ---------------- Whisper API ----------------
     wa = _section(gui, "WhisperAPI")
@@ -233,20 +275,29 @@ def map_gui_settings(gui: Dict[str, Any]) -> Dict[str, Any]:
     if str(fw.get("ModelDir") or "").strip():
         put("transcribe.faster_whisper.model_dir", str(fw["ModelDir"]).strip())
     if "VadFilter" in fw:
-        put("transcribe.faster_whisper.vad_filter", bool(fw["VadFilter"]))
+        put("transcribe.faster_whisper.vad_filter", _safe_bool(fw["VadFilter"]))
     if str(fw.get("VadMethod") or "").strip():
         put("transcribe.faster_whisper.vad_method", str(fw["VadMethod"]).strip())
     if "VadThreshold" in fw:
-        put("transcribe.faster_whisper.vad_threshold", float(fw["VadThreshold"]))
+        v = _safe_float(fw["VadThreshold"])
+        if v is not None:
+            put("transcribe.faster_whisper.vad_threshold", v)
     if "FfMdxKim2" in fw:
-        put("transcribe.faster_whisper.voice_extraction", bool(fw["FfMdxKim2"]))
+        put("transcribe.faster_whisper.voice_extraction", _safe_bool(fw["FfMdxKim2"]))
     if "OneWord" in fw:
-        put("transcribe.faster_whisper.one_word", bool(fw["OneWord"]))
+        put("transcribe.faster_whisper.one_word", _safe_bool(fw["OneWord"]))
     if "Prompt" in fw:
         put("transcribe.faster_whisper.prompt", str(fw.get("Prompt") or ""))
 
+    # ---------------- 缓存 ----------------
+    cache = _section(gui, "Cache")
+    if "CacheEnabled" in cache:
+        put("cache.enabled", _safe_bool(cache["CacheEnabled"]))
+
     # ---------------- 视频合成 / 样式 ----------------
     video = _section(gui, "Video")
+    if "NeedVideo" in video:
+        put("synthesize.need_video", _safe_bool(video["NeedVideo"]))
     if "SoftSubtitle" in video:
         put("synthesize.subtitle_mode", "soft" if video["SoftSubtitle"] else "hard")
     quality_label = str(video.get("VideoQuality") or "").strip()
@@ -259,11 +310,16 @@ def map_gui_settings(gui: Dict[str, Any]) -> Dict[str, Any]:
     render_label = str(style.get("RenderMode") or "").strip()
     if render_label in _RENDER_MODE:
         put("synthesize.render_mode", _RENDER_MODE[render_label])
-    if str(style.get("StyleName") or "").strip():
+    # GUI 的「使用字幕样式」(UseSubtitleStyle) 关闭时 TaskFactory 传 ass_style="" / rounded_style=None，
+    # 忽略所选样式名与圆角样式卡片（核心用内置默认）。只有开启时才把样式映射给 CLI。
+    use_style = _safe_bool(video.get("UseSubtitleStyle", True), default=True)
+    if "UseSubtitleStyle" in video:
+        put("synthesize.use_style", use_style)
+    if use_style and str(style.get("StyleName") or "").strip():
         put("synthesize.style", str(style["StyleName"]).strip())
 
     rounded = _section(gui, "RoundedBgStyle")
-    if rounded and render_label == "圆角背景":
+    if rounded and render_label == "圆角背景" and use_style:
         mapping = {
             "FontName": ("font_name", str),
             "FontSize": ("font_size", int),

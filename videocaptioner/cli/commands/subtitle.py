@@ -7,6 +7,7 @@ from pathlib import Path
 from videocaptioner.cli import exit_codes as EXIT
 from videocaptioner.cli import output
 from videocaptioner.cli.config import get
+from videocaptioner.cli.env_guard import restore_env_after_run
 
 # BCP 47 → TargetLanguage.value (Chinese label) mapping for internal use
 _LANG_MAP = {
@@ -46,6 +47,7 @@ def _resolve_target_language(code: str):
     return None
 
 
+@restore_env_after_run
 def run(args: Namespace, config: dict) -> int:
     input_path = Path(args.input)
     if not input_path.exists():
@@ -290,7 +292,19 @@ def run(args: Namespace, config: dict) -> int:
             from videocaptioner.core.translate.factory import TranslatorFactory
             from videocaptioner.core.translate.types import TranslatorType
 
-            type_map = {"llm": TranslatorType.OPENAI, "bing": TranslatorType.BING, "google": TranslatorType.GOOGLE}
+            type_map = {
+                "llm": TranslatorType.OPENAI,
+                "bing": TranslatorType.BING,
+                "google": TranslatorType.GOOGLE,
+                "deeplx": TranslatorType.DEEPLX,
+            }
+            if translator_service == "deeplx":
+                # r11：DeepLX 端点来自设置（translate.deeplx_endpoint）。空值不能写成空串，
+                # 否则 DeepLXTranslator 的 os.getenv("DEEPLX_ENDPOINT", 默认) 会拿到 "" 导致
+                # 请求 URL 为空；空值时保留环境里已有值/核心默认 https://api.deeplx.org/translate。
+                _deeplx_endpoint = str(get(config, "translate.deeplx_endpoint", "") or "").strip()
+                if _deeplx_endpoint:
+                    os.environ["DEEPLX_ENDPOINT"] = _deeplx_endpoint
             translator = TranslatorFactory.create_translator(
                 translator_type=type_map.get(translator_service, TranslatorType.OPENAI),
                 thread_num=thread_num,

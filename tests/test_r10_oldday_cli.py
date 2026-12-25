@@ -474,9 +474,12 @@ class TestCliReadsGuiSettings:
         assert mapped["synthesize"]["quality"] == "medium"
         assert mapped["synthesize"]["layout"] == "target-above"
         assert mapped["synthesize"]["render_mode"] == "rounded"
-        assert mapped["synthesize"]["style"] == "default"
-        ov = json.loads(mapped["synthesize"]["style_override"])
-        assert ov["bg_color"] == "#191919C8" and ov["corner_radius"] == 12 and ov["margin_bottom"] == 60
+        # r11：SAMPLE 的 UseSubtitleStyle=False → 样式名与圆角卡片不映射，核心用内置默认（与 GUI 一致）
+        assert mapped["synthesize"]["use_style"] is False
+        assert "style" not in mapped["synthesize"]
+        assert "style_override" not in mapped["synthesize"]
+        assert mapped["cache"]["enabled"] is True
+        assert mapped["synthesize"]["need_video"] is True
         assert mapped["llm"]["service"] == "old-day"
         assert mapped["llm"]["old_day_model"] == "aggregate/dsv41f"
         assert mapped["llm"]["old_day_api_key"] == "sk-test-oldday-key"
@@ -497,7 +500,8 @@ class TestCliReadsGuiSettings:
         assert get(cfg_, "synthesize.subtitle_mode") == "hard"
         assert get(cfg_, "synthesize.render_mode") == "rounded"
         assert get(cfg_, "synthesize.quality") == "medium"
-        assert json.loads(get(cfg_, "synthesize.style_override"))["corner_radius"] == 12
+        assert get(cfg_, "synthesize.use_style") is False
+        assert not get(cfg_, "synthesize.style_override")
         # 旧日专用通道被解析为真实 LLM 端点/模型/密钥
         assert get(cfg_, "llm.service") == "old-day"
         assert get(cfg_, "llm.api_base") == "http://127.0.0.1:8326/v1"
@@ -587,7 +591,7 @@ class TestCliReadsGuiSettings:
         assert get(cfg2, "transcribe.asr") == "bijian"
         assert get(cfg2, "synthesize.subtitle_mode") == "soft"
         assert get(cfg2, "synthesize.render_mode") == "ass"
-        assert "style_override" not in cfg2.get("synthesize", {})
+        assert not cfg2.get("synthesize", {}).get("style_override")
 
 
 # ============================================================================

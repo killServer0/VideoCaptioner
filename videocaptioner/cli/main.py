@@ -163,7 +163,7 @@ def _build_subtitle_parser(subparsers) -> None:
             "  3. Translate — Translate to another language (LLM, Bing, or Google)\n\n"
             "By default, optimize and split are enabled, translation is disabled.\n"
             "Use --translator or --target-language to enable translation.\n"
-            "Bing and Google translators are free, LLM requires an API key."
+            "Bing, Google and DeepLX translators are free, LLM requires an API key."
         ),
     )
     p.add_argument("input", help="Subtitle file path (.srt, .ass, .vtt)")
@@ -187,8 +187,8 @@ def _build_subtitle_parser(subparsers) -> None:
     trans = p.add_argument_group("Translation options")
     trans.add_argument(
         "--translator",
-        choices=["llm", "bing", "google"],
-        help="Translation service (default: bing). bing and google are free",
+        choices=["llm", "bing", "google", "deeplx"],
+        help="Translation service (default: bing). bing, google and deeplx are free",
     )
     trans.add_argument(
         "--target-language",
@@ -381,8 +381,8 @@ def _build_process_parser(subparsers) -> None:
     pipe.add_argument("--language", metavar="CODE",
                       help="Source language as ISO 639-1 code, or 'auto' (default: auto)")
     pipe.add_argument("--whisper-api-key", metavar="KEY", help="Whisper API key (for --asr whisper-api)")
-    pipe.add_argument("--translator", choices=["llm", "bing", "google"],
-                      help="Translation service (default: bing). bing and google are free")
+    pipe.add_argument("--translator", choices=["llm", "bing", "google", "deeplx"],
+                      help="Translation service (default: bing). bing, google and deeplx are free")
     pipe.add_argument("--to", dest="target_language", metavar="CODE", help="Target language BCP 47 code")
     p.add_argument("--target-language", dest="target_language", metavar="CODE", help=argparse.SUPPRESS)
     pipe.add_argument("--reflect", action="store_true", help="Reflective translation (LLM only)")
@@ -479,7 +479,7 @@ def _build_config_parser(subparsers) -> None:
     init_p.add_argument("--llm-api-base", metavar="URL", help="LLM API base URL")
     init_p.add_argument("--llm-model", metavar="NAME", help="LLM model")
     init_p.add_argument("--asr", choices=["bijian", "jianying", "whisper-api", "whisper-cpp", "faster-whisper"], help="Default ASR engine")
-    init_p.add_argument("--translator", choices=["llm", "bing", "google"], help="Default translation service")
+    init_p.add_argument("--translator", choices=["llm", "bing", "google", "deeplx"], help="Default translation service")
     init_p.add_argument("--target-language", "--to", dest="target_language", metavar="CODE", help=argparse.SUPPRESS)
     init_p.add_argument("--no-optimize", action="store_true", help="Disable AI subtitle polish by default")
     init_p.add_argument("--no-split", action="store_true", help="Disable subtitle re-segmentation by default")
@@ -653,6 +653,12 @@ def _build_cli_overrides(args: argparse.Namespace) -> dict:
     _set("synthesize.style", getattr(args, "style", None))
     _set("synthesize.style_override", getattr(args, "style_override", None))
     _set("synthesize.font_file", getattr(args, "font_file", None))
+    # r11：CLI 显式指定样式相关参数时覆盖 GUI 的「使用字幕样式=False」
+    if any(
+        getattr(args, n, None) is not None
+        for n in ("style", "style_override", "font_file")
+    ):
+        _set("synthesize.use_style", True)
 
     # Dubbing
     _set("dubbing.preset", getattr(args, "dub_preset", None))
@@ -705,7 +711,18 @@ def _load_config(args: argparse.Namespace) -> dict:
             output.warn(f"Config file not found: {config_path}, using defaults")
             config_path = None
     cli_overrides = _build_cli_overrides(args)
-    return build_config(cli_overrides=cli_overrides, config_path=config_path)
+    config = build_config(cli_overrides=cli_overrides, config_path=config_path)
+    # r11：与 GUI ui/main.py 一样应用「缓存」(Cache.CacheEnabled) 全局开关（ASR/TTS/LLM 缓存共用）
+    try:
+        from videocaptioner.core.utils.cache import disable_cache, enable_cache
+
+        if config.get("cache", {}).get("enabled", True):
+            enable_cache()
+        else:
+            disable_cache()
+    except Exception:  # noqa: BLE001 — 缓存模块不可用时不影响命令执行
+        pass
+    return config
 
 
 def _run_transcribe(args: argparse.Namespace) -> int:

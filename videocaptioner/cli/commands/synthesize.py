@@ -64,6 +64,15 @@ def _resolve_style(config: dict, verbose: bool) -> tuple:
             output.hint('Example: --style-override \'{"outline_color": "#ff0000", "font_size": 48}\'')
             return None, None, None, None, None
 
+    # r11：GUI「使用字幕样式」(Video.UseSubtitleStyle) 关闭时（TaskFactory 传 ass_style="" / rounded_style=None），
+    # 核心分别回退到内置 ASS 默认样式 / 内置圆角默认样式。显式 CLI --style/--style-override 会把 use_style 覆盖回 True。
+    if not bool(get(config, "synthesize.use_style", True)) and not override_dict:
+        if verbose:
+            output.info(
+                f"Render mode: {render_mode} (UseSubtitleStyle disabled; core built-in default style)"
+            )
+        return render_mode, "", None, font_file, None
+
     # Load base style from preset
     style = load_style(style_name, mode=render_mode)
     if style is None:
@@ -198,10 +207,6 @@ def run(args: Namespace, config: dict) -> int:
     if Path(output_path).resolve() == video_path.resolve():
         output.error("Output path is the same as input video. Use -o to specify a different output.")
         return EXIT.USAGE_ERROR
-
-    if verbose:
-        output.info(f"Mode: {'soft (embedded track)' if soft else 'hard (burned in)'}")
-        output.info(f"Quality: {quality} (CRF={crf}, preset={preset})")
 
     progress = None if quiet else output.ProgressLine(f"Synthesizing video [{subtitle_mode}]").start()
     try:
