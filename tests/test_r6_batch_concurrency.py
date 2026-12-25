@@ -164,6 +164,8 @@ def scheduler(monkeypatch):
     sched = bpt.BatchProcessThread()
     sched.factory = _FakeFactory()
     sched._cancel_grace = 5.0
+    # r13：测试里把报错重试的间隔缩短到 0.05s（生产默认 1.0s），避免每个用例白等几秒
+    sched._retry_delay = 0.05
     records = {"done": [], "errors": [], "cancelled": [], "progress": []}
     sched.task_completed.connect(lambda fp: records["done"].append(os.path.basename(fp)))
     sched.task_error.connect(lambda fp, e: records["errors"].append((os.path.basename(fp), e)))
