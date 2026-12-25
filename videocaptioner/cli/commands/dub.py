@@ -58,6 +58,14 @@ def run(args: Namespace, config: dict) -> int:
 
     quiet = getattr(args, "quiet", False)
     verbose = getattr(args, "verbose", False)
+    try:
+        from videocaptioner.cli import recovery as cli_recovery
+
+        cli_recovery.update_stage(
+            "dub", subtitle_path=str(subtitle_path), audio_output=str(audio_output), video_output=str(video_output) if video_output else ""
+        )
+    except Exception:  # noqa: BLE001
+        pass
     progress = None if quiet else output.ProgressLine("Dubbing subtitles").start()
     last_logged_bucket = -1
 

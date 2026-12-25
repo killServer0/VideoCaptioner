@@ -508,8 +508,8 @@ Thank you for your passion and support for open source!</translation>
     </message>
     <message>
         <location filename="../../app/view/main_window.py" line="98" />
-        <source>卡卡字幕助手 -- VideoCaptioner</source>
-        <translation>Kaka Subtitle Assistant -- VideoCaptioner</translation>
+        <source>旧日字幕助手 -- VideoCaptioner</source>
+        <translation>OldDay Subtitle Assistant -- VideoCaptioner</translation>
     </message>
     <message>
         <location filename="../../app/view/main_window.py" line="117" />

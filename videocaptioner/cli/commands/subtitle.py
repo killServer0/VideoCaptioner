@@ -189,7 +189,7 @@ def run(args: Namespace, config: dict) -> int:
             )
 
     # Load custom prompt (only if LLM features are needed)
-    custom_prompt = getattr(args, "prompt", None) or ""
+    custom_prompt = getattr(args, "prompt", None) or get(config, "subtitle.custom_prompt", "")
     prompt_file = getattr(args, "prompt_file", None)
     if prompt_file and needs_llm:
         p = Path(prompt_file)
@@ -307,8 +307,17 @@ def run(args: Namespace, config: dict) -> int:
 
         # 4. Save
         from videocaptioner.cli.validators import resolve_layout
+
         layout = resolve_layout(layout_str)
         asr_data.save(save_path=output_path, layout=layout)
+        try:
+            from videocaptioner.cli import recovery as cli_recovery
+
+            cli_recovery.update_stage(
+                cli_recovery.job_journal.STAGE_SYNTHESIS, input_path=str(input_path), output_path=str(output_path)
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
         if progress:
             n = len(asr_data.segments)

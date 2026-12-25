@@ -98,6 +98,8 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     verbosity = parser.add_mutually_exclusive_group()
     verbosity.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     verbosity.add_argument("-q", "--quiet", action="store_true", help="Quiet mode (only output result path)")
+    # r10：看门狗重启（或手动续跑）时传入上次未完成的任务 id：沿用同一日志记录并从记录阶段继续
+    parser.add_argument("--resume-job", metavar="ID", default=None, help=argparse.SUPPRESS)
 
 
 def _build_transcribe_parser(subparsers) -> None:
@@ -521,6 +523,13 @@ def _build_watchdog_parser(subparsers) -> None:
     p.add_argument("--app-exe", default="", help="Executable to relaunch (default: current interpreter)")
     p.add_argument("--no-resume", action="store_true", help="Do not relaunch automatically")
     p.add_argument("--poll", type=float, default=1.0, help="Poll interval in seconds")
+    p.add_argument(
+        "--jobs",
+        choices=["gui", "cli"],
+        default="gui",
+        help="Which journal jobs to watch: gui (single/batch, default) or cli (CLI commands)",
+    )
+    p.add_argument("--pid-file", default="watchdog.pid", help="Pid file name under jobs/ (default watchdog.pid)")
     p.set_defaults(func=_run_watchdog)
 
 
@@ -719,6 +728,17 @@ def _run_gui(_args: argparse.Namespace) -> int:
 def _run_watchdog(args: argparse.Namespace) -> int:
     from videocaptioner.core.utils.watchdog import run_watchdog
 
+    jobs_mode = str(getattr(args, "jobs", "gui") or "gui")
+    pid_file = str(getattr(args, "pid_file", "watchdog.pid") or "watchdog.pid")
+    if jobs_mode != "gui" or pid_file != "watchdog.pid":
+        return run_watchdog(
+            args.parent_pid,
+            args.app_exe or sys.executable,
+            resume=not args.no_resume,
+            poll_seconds=args.poll,
+            jobs_mode=jobs_mode,
+            pid_file_name=pid_file,
+        )
     return run_watchdog(
         args.parent_pid,
         args.app_exe or sys.executable,
@@ -798,12 +818,50 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         logging.getLogger().setLevel(logging.WARNING)
 
+    from videocaptioner.cli.recovery import RECOVERABLE_COMMANDS
+
+    command = args.command
+    resume_job = getattr(args, "resume_job", None) or None
+    cli_job = None
+    import os
+
+    from videocaptioner.cli.recovery import watchdog_disabled
+
+    # 单元测试/冒烟（PYTEST_CURRENT_TEST 或 VIDEOCAPTIONER_NO_WATCHDOG）默认不写真实日志、不拉起看门狗；
+    # 设了 VIDEOCAPTIONER_APPDATA 的隔离测试或真实运行才启用。
+    journal_enabled = not watchdog_disabled() or bool(os.environ.get("VIDEOCAPTIONER_APPDATA"))
+    if command in RECOVERABLE_COMMANDS and journal_enabled:
+        from videocaptioner.cli.recovery import CliJob, strip_resume_flag
+
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        cli_job = CliJob(command, strip_resume_flag(raw_argv) if raw_argv else [command], resume_job=resume_job)
+        cli_job.__enter__()
+        if not watchdog_disabled():
+            try:
+                from videocaptioner.core.utils import watchdog as _wd
+
+                _wd.spawn_watchdog(
+                    os.getpid(),
+                    sys.executable,
+                    resume=True,
+                    jobs_mode="cli",
+                    pid_file_name=f"watchdog-cli-{os.getpid()}.pid",
+                )
+            except Exception:  # noqa: BLE001
+                pass
     try:
-        return args.func(args) or 0
+        rc = args.func(args) or 0
+        if cli_job is not None:
+            cli_job.finish("done" if rc == 0 else "failed")
+        return rc
     except KeyboardInterrupt:
+        if cli_job is not None:
+            cli_job.finish("cancelled")
         print("\nInterrupted.", file=sys.stderr)
         return 130
     except Exception as e:
+        if cli_job is not None:
+            cli_job.finish("failed")
         from videocaptioner.cli.output import error
         error(str(e))
         if getattr(args, "verbose", False):

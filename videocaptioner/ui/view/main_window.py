@@ -138,7 +138,10 @@ class MainWindow(FluentWindow):
         except Exception:  # noqa: BLE001
             logger.exception("退出时停止主界面任务失败")
         try:
-            job_journal.reset_all_running_jobs("cancelled")
+            # r10：CLI 与 GUI 共用任务日志——托盘退出只取消 GUI 自己的任务，不碰正在跑的 CLI 任务
+            job_journal.reset_all_running_jobs(
+                "cancelled", kinds=[job_journal.KIND_SINGLE, job_journal.KIND_BATCH]
+            )
             job_journal.mark_clean_exit()
         except Exception:  # noqa: BLE001
             logger.exception("写入退出日志失败")
@@ -154,7 +157,10 @@ class MainWindow(FluentWindow):
             # 打包冒烟测试只验证窗口能起能退，不碰用户真实任务
             return
         try:
-            pending = job_journal.pending_jobs()
+            # r10：CLI 与 GUI 共用任务日志——GUI 只恢复自己的 single/batch 任务，CLI 任务交给 CLI 看门狗
+            pending = job_journal.pending_jobs(
+                kinds=[job_journal.KIND_SINGLE, job_journal.KIND_BATCH]
+            )
         except Exception:  # noqa: BLE001
             logger.exception("读取任务日志失败")
             return
@@ -226,7 +232,7 @@ class MainWindow(FluentWindow):
         if interface.windowTitle():
             self.setWindowTitle(interface.windowTitle())
         else:
-            self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
+            self.setWindowTitle(self.tr("旧日字幕助手 -- VideoCaptioner"))
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
 
     def initWindow(self):
@@ -234,7 +240,7 @@ class MainWindow(FluentWindow):
         self.resize(1050, 800)
         self.setMinimumWidth(700)
         self.setWindowIcon(QIcon(str(LOGO_PATH)))
-        self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
+        self.setWindowTitle(self.tr("旧日字幕助手 -- VideoCaptioner"))
 
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))
 
