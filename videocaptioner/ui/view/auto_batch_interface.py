@@ -187,11 +187,32 @@ class ProcessedRecordsDialog(QDialog):
         layout.addLayout(btn_row)
 
 
+class _ClickableHeader(QWidget):
+    """r17：折叠面板的可点击标题栏 —— 单击文字/空白处发出 clicked（内部子按钮自行处理点击）。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)  # type: ignore
+        self.setObjectName("autoBatchSettingsHeader")
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        try:
+            if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+                self.clicked.emit()
+        except Exception:  # noqa: BLE001
+            pass
+        super().mouseReleaseEvent(event)
+
+
 class AutoBatchInterface(BatchProcessInterface):
     """自动批量处理：监听文件夹 → 自动读取未处理媒体 → 手动或自动开始。"""
 
     # 供测试/外部观察设置变化（r16）
     settingsChanged = pyqtSignal()
+    # r17：监听文件夹/层级/后缀的折叠面板展开或收起时发出（携带 collapsed: bool）
+    settingsCollapsedChanged = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -209,6 +230,9 @@ class AutoBatchInterface(BatchProcessInterface):
         self._ext_chips: List[PillPushButton] = []
         self._ext_flow: Optional[FlowLayout] = None
         self._rebuilding_chips = False
+        # r17：折叠设置面板 —— 第一次进入页面（state 里没有记录）默认展开；之后按上次离开时的状态
+        saved_collapsed = ledger.load_settings_collapsed()
+        self._settings_collapsed: bool = bool(saved_collapsed) if saved_collapsed is not None else False
         self._restructure_ui()
         self._scan_timer = QTimer(self)
         self._scan_timer.setInterval(self._scan_interval_ms)
@@ -291,70 +315,103 @@ class AutoBatchInterface(BatchProcessInterface):
             except Exception:  # noqa: BLE001
                 pass
 
-        # ---- 2) 监听文件夹卡片 ----
+        # ---- 2) 监听文件夹 + 读取设置（r17：整体放进可折叠面板；折叠后只剩一条标题行） ----
         self.folder_panel = SimpleCardWidget(self)
         self.folder_panel.setObjectName("autoBatchFolderPanel")
         self.folder_panel.setBorderRadius(10)
         self.folder_panel.setAcceptDrops(False)
         card_layout = QVBoxLayout(self.folder_panel)
-        card_layout.setContentsMargins(16, 12, 16, 12)
+        card_layout.setContentsMargins(16, 10, 16, 10)
         card_layout.setSpacing(8)
 
-        # 2a) 卡片标题行
-        head_row = QHBoxLayout()
+        # 2a) 面板标题栏（始终可见、整行可点击）：[⌄] 监听文件夹与读取设置  [2 个]  子文件夹层级：无限层 · 可识别后缀 51 个 …… 收起
+        self.settings_header = _ClickableHeader(self.folder_panel)
+        head_row = QHBoxLayout(self.settings_header)
+        head_row.setContentsMargins(0, 0, 0, 0)
         head_row.setSpacing(8)
-        self.folder_title_icon = TransparentToolButton(FIF.FOLDER, self.folder_panel)
+
+        self.settings_chevron = TransparentToolButton(FIF.CHEVRON_DOWN_MED, self.settings_header)
+        self.settings_chevron.setObjectName("autoBatchSettingsChevron")
+        self.settings_chevron.setFixedSize(24, 24)
+        self.settings_chevron.setFocusPolicy(Qt.NoFocus)  # type: ignore
+        self.settings_chevron.setStyleSheet("border: none; background: transparent;")
+        self.settings_chevron.clicked.connect(self.toggle_settings)
+        head_row.addWidget(self.settings_chevron, 0, Qt.AlignVCenter)  # type: ignore
+
+        self.folder_title_icon = TransparentToolButton(FIF.FOLDER, self.settings_header)
         self.folder_title_icon.setFixedSize(22, 22)
         self.folder_title_icon.setStyleSheet("border: none; background: transparent;")
+        self.folder_title_icon.setFocusPolicy(Qt.NoFocus)  # type: ignore
+        self.folder_title_icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         head_row.addWidget(self.folder_title_icon, 0, Qt.AlignVCenter)  # type: ignore
-        self.folder_title = StrongBodyLabel(self.tr("监听的文件夹"), self.folder_panel)
-        self.folder_title.setObjectName("autoBatchFolderTitle")
-        head_row.addWidget(self.folder_title, 0, Qt.AlignVCenter)  # type: ignore
-        self.folder_count_label = CaptionLabel(self.tr("0 个"), self.folder_panel)
-        self.folder_count_label.setObjectName("autoBatchFolderCount")
-        head_row.addWidget(self.folder_count_label, 0, Qt.AlignVCenter)  # type: ignore
-        head_row.addStretch(1)
-        self.folder_hint_label = CaptionLabel(
-            self.tr("自动读取其中未处理的视频 · 只列不处理，除非开启「自动开始」"), self.folder_panel
-        )
-        self.folder_hint_label.setObjectName("autoBatchFolderHint")
-        head_row.addWidget(self.folder_hint_label, 0, Qt.AlignVCenter)  # type: ignore
-        card_layout.addLayout(head_row)
 
-        # 2b) 文件夹列表（紧凑：最多显示 3 行）
-        self.folder_list = ListWidget(self.folder_panel)
+        self.folder_title = StrongBodyLabel(self.tr("监听的文件夹"), self.settings_header)
+        self.folder_title.setObjectName("autoBatchFolderTitle")
+        self.folder_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        head_row.addWidget(self.folder_title, 0, Qt.AlignVCenter)  # type: ignore
+
+        self.folder_count_label = CaptionLabel(self.tr("0 个"), self.settings_header)
+        self.folder_count_label.setObjectName("autoBatchFolderCount")
+        self.folder_count_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        head_row.addWidget(self.folder_count_label, 0, Qt.AlignVCenter)  # type: ignore
+
+        self.settings_summary_label = CaptionLabel("", self.settings_header)
+        self.settings_summary_label.setObjectName("autoBatchSettingsSummary")
+        self.settings_summary_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        head_row.addWidget(self.settings_summary_label, 0, Qt.AlignVCenter)  # type: ignore
+
+        head_row.addStretch(1)
+
+        self.settings_hint_label = CaptionLabel(self.tr("收起"), self.settings_header)
+        self.settings_hint_label.setObjectName("autoBatchSettingsHint")
+        self.settings_hint_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        head_row.addWidget(self.settings_hint_label, 0, Qt.AlignVCenter)  # type: ignore
+
+        card_layout.addWidget(self.settings_header)
+        self.settings_header.clicked.connect(self.toggle_settings)
+
+        # 2b) 可折叠主体：监听文件夹列表 / 空态 / 子文件夹层级 / 可识别后缀标签 / 添加后缀
+        self.settings_body = QWidget(self.folder_panel)
+        self.settings_body.setObjectName("autoBatchSettingsBody")
+        body_layout = QVBoxLayout(self.settings_body)
+        body_layout.setContentsMargins(32, 2, 0, 2)  # 左缩进 32px：与标题文字对齐（让出 chevron 的宽度）
+        body_layout.setSpacing(8)
+        card_layout.addWidget(self.settings_body)
+
+        # 文件夹列表（紧凑：最多显示 3 行）
+        self.folder_list = ListWidget(self.settings_body)
         self.folder_list.setObjectName("autoBatchFolderList")
         self.folder_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.folder_list.setToolTip(self.tr("自动读取这些文件夹中的未处理视频；可多选后点「移除所选」"))
         self.folder_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
         self.folder_list.setFixedHeight(36 * MAX_FOLDER_LINES + 8)
         self.folder_list.setStyleSheet("ListWidget { background: transparent; border: none; }")
-        card_layout.addWidget(self.folder_list)
+        body_layout.addWidget(self.folder_list)
         # 空态提示（有文件夹时隐藏）
         self.folder_empty_label = CaptionLabel(
             self.tr("还没有监听文件夹 —— 点击上方「添加文件夹」选择一个或多个文件夹（也可以直接把文件夹拖进这个页面）。"),
-            self.folder_panel,
+            self.settings_body,
         )
         self.folder_empty_label.setObjectName("autoBatchFolderEmpty")
         self.folder_empty_label.setWordWrap(True)
-        card_layout.addWidget(self.folder_empty_label)
+        body_layout.addWidget(self.folder_empty_label)
 
-        # 2c) 细分隔线
-        self.folder_divider = QFrame(self.folder_panel)
+        # 细分隔线
+        self.folder_divider = QFrame(self.settings_body)
         self.folder_divider.setObjectName("autoBatchDivider")
         self.folder_divider.setFrameShape(QFrame.HLine)
         self.folder_divider.setFixedHeight(1)
-        card_layout.addWidget(self.folder_divider)
+        body_layout.addWidget(self.folder_divider)
 
-        # 2d) 读取范围设置行：子文件夹层级 + 可识别后缀
+        # 读取范围设置行：子文件夹层级 + 可识别后缀
         settings_row = QHBoxLayout()
         settings_row.setSpacing(6)
 
-        self.depth_caption = CaptionLabel(self.tr("子文件夹层级"), self.folder_panel)
+        self.depth_caption = CaptionLabel(self.tr("子文件夹层级"), self.settings_body)
         self.depth_caption.setObjectName("autoBatchMutedCaption")
         settings_row.addWidget(self.depth_caption, 0, Qt.AlignVCenter)  # type: ignore
 
-        self.depth_spin = SpinBox(self.folder_panel)
+        self.depth_spin = SpinBox(self.settings_body)
         self.depth_spin.setObjectName("autoBatchDepthSpin")
         self.depth_spin.setRange(0, DEPTH_SPIN_MAX)
         self.depth_spin.setValue(int(ledger.load_depth() or 0))
@@ -369,53 +426,50 @@ class AutoBatchInterface(BatchProcessInterface):
         )
         settings_row.addWidget(self.depth_spin, 0, Qt.AlignVCenter)  # type: ignore
 
-        self.depth_hint = CaptionLabel("", self.folder_panel)
+        self.depth_hint = CaptionLabel("", self.settings_body)
         self.depth_hint.setObjectName("autoBatchHintText")
         settings_row.addWidget(self.depth_hint, 0, Qt.AlignVCenter)  # type: ignore
 
         settings_row.addSpacing(14)
 
-        self.ext_caption = CaptionLabel(self.tr("可识别后缀"), self.folder_panel)
+        self.ext_caption = CaptionLabel(self.tr("可识别后缀"), self.settings_body)
         self.ext_caption.setObjectName("autoBatchMutedCaption")
         settings_row.addWidget(self.ext_caption, 0, Qt.AlignVCenter)  # type: ignore
-
-        # 后缀添加区跟在后缀标签流之后：先用一个容器承载 FlowLayout（标签）+ 输入行
-        # 结构：[层级区] …… [后缀区：标题 标签流（可换行） + 输入框＋添加＋恢复默认]
         self._settings_row = settings_row
-        card_layout.addLayout(settings_row)
+        body_layout.addLayout(settings_row)
 
         # 标签流容器（可换行）
-        self.ext_chip_host = QWidget(self.folder_panel)
+        self.ext_chip_host = QWidget(self.settings_body)
         self.ext_chip_host.setObjectName("autoBatchExtChipHost")
         self._ext_flow = FlowLayout(self.ext_chip_host, needAni=False, isTight=True)
         self._ext_flow.setContentsMargins(0, 0, 0, 0)
         self._ext_flow.setHorizontalSpacing(6)
         self._ext_flow.setVerticalSpacing(6)
-        card_layout.addWidget(self.ext_chip_host)
+        body_layout.addWidget(self.ext_chip_host)
 
         # 添加后缀输入行
         add_row = QHBoxLayout()
         add_row.setSpacing(6)
-        add_row.addWidget(BodyLabel(self.tr("添加后缀"), self.folder_panel), 0, Qt.AlignVCenter)  # type: ignore
-        self.ext_edit = LineEdit(self.folder_panel)
+        add_row.addWidget(BodyLabel(self.tr("添加后缀"), self.settings_body), 0, Qt.AlignVCenter)  # type: ignore
+        self.ext_edit = LineEdit(self.settings_body)
         self.ext_edit.setObjectName("autoBatchExtEdit")
         self.ext_edit.setPlaceholderText(self.tr("输入后缀，如 mkv、mp3、ts（多个用空格或逗号分隔）"))
         self.ext_edit.setClearButtonEnabled(True)
         self.ext_edit.setFixedWidth(360)
         self.ext_edit.returnPressed.connect(self.on_add_extension_clicked)
         add_row.addWidget(self.ext_edit, 0, Qt.AlignVCenter)  # type: ignore
-        self.add_ext_btn = PushButton(self.tr("添加"), icon=FIF.ADD, parent=self.folder_panel)
+        self.add_ext_btn = PushButton(self.tr("添加"), icon=FIF.ADD, parent=self.settings_body)
         self.add_ext_btn.setObjectName("autoBatchAddExtBtn")
         self.add_ext_btn.clicked.connect(self.on_add_extension_clicked)
         add_row.addWidget(self.add_ext_btn, 0, Qt.AlignVCenter)  # type: ignore
-        self.reset_ext_btn = HyperlinkButton(url="", text=self.tr("恢复默认后缀"), parent=self.folder_panel)
+        self.reset_ext_btn = HyperlinkButton(url="", text=self.tr("恢复默认后缀"), parent=self.settings_body)
         self.reset_ext_btn.setObjectName("autoBatchResetExtBtn")
         self.reset_ext_btn.clicked.connect(self.on_reset_extensions_clicked)
         add_row.addWidget(self.reset_ext_btn, 0, Qt.AlignVCenter)  # type: ignore
         add_row.addStretch(1)
-        card_layout.addLayout(add_row)
+        body_layout.addLayout(add_row)
 
-        # 把卡片插在顶部控制行与任务表之间（index 1）
+        # 把可折叠面板插在顶部控制行与任务表之间（index 1）
         root_layout.insertWidget(1, self.folder_panel)
 
         # ---- 3) 底部统计 / 记录表入口 ----
@@ -442,6 +496,75 @@ class AutoBatchInterface(BatchProcessInterface):
         self._update_depth_hint()
         # r16：按当前设置（默认=内置视频+音频全集）生成后缀标签
         self.refresh_extensions()
+        # r17：应用折叠状态（首次进入默认展开；有记录则按上次离开时的状态）
+        self._apply_collapsed_state(persist=False)
+
+    # ================================================================== r17：折叠面板
+    def is_settings_collapsed(self) -> bool:
+        """当前「监听文件夹与读取设置」面板是否处于折叠（收起）状态。"""
+        return bool(self._settings_collapsed)
+
+    def set_settings_collapsed(self, collapsed: bool, persist: bool = True) -> None:
+        """设置折叠状态：True = 折叠成一条标题行；False = 展开显示文件夹/层级/后缀设置。
+
+        persist=True 时立即写入状态文件（下次进入页面按此恢复）。
+        """
+        collapsed = bool(collapsed)
+        changed = collapsed != bool(self._settings_collapsed)
+        self._settings_collapsed = collapsed
+        self._apply_collapsed_state(persist=persist)
+        if changed:
+            try:
+                self.settingsCollapsedChanged.emit(collapsed)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def toggle_settings(self) -> None:
+        """在展开 / 收起之间切换（点击标题栏、chevron 或「收起/展开」提示都会调用）。"""
+        self.set_settings_collapsed(not self.is_settings_collapsed(), persist=True)
+
+    def _apply_collapsed_state(self, persist: bool = True) -> None:
+        collapsed = bool(self._settings_collapsed)
+        try:
+            self.settings_body.setVisible(not collapsed)
+        except Exception:  # noqa: BLE001
+            logger.exception("切换设置面板可见性失败")
+        try:
+            self.settings_chevron.setIcon(FIF.CHEVRON_RIGHT_MED if collapsed else FIF.CHEVRON_DOWN_MED)
+            tip = self.tr("展开：监听文件夹、子文件夹层级与后缀设置") if collapsed else self.tr("收起：只看待处理文件列表")
+            self.settings_chevron.setToolTip(tip)
+            self.settings_header.setToolTip(tip)
+            self.settings_hint_label.setText(self.tr("展开") if collapsed else self.tr("收起"))
+        except Exception:  # noqa: BLE001
+            logger.exception("更新折叠图标/提示失败")
+        self._update_settings_summary()
+        # 让卡片按新内容的 sizeHint 收缩/伸展（折叠后只剩标题行）
+        try:
+            self.folder_panel.adjustSize()
+            self.folder_panel.updateGeometry()
+            self.updateGeometry()
+        except Exception:  # noqa: BLE001
+            pass
+        if persist:
+            try:
+                ledger.save_settings_collapsed(collapsed)
+            except Exception:  # noqa: BLE001
+                logger.exception("保存折叠状态失败")
+
+    def _update_settings_summary(self) -> None:
+        """标题行里的常驻摘要：即使折叠也能一眼看到层级与后缀数量。"""
+        if not hasattr(self, "settings_summary_label"):
+            return
+        try:
+            depth = int(ledger.load_depth() or 0)
+            exts = ledger.load_extensions()
+        except Exception:  # noqa: BLE001
+            depth, exts = 0, []
+        dep = self.tr("无限层") if depth <= 0 else self.tr(f"往下读 {depth} 层")
+        try:
+            self.settings_summary_label.setText(self.tr(f"子文件夹层级：{dep} · 可识别后缀 {len(exts)} 个"))
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ 主题样式
     def _on_theme_changed(self, *_args) -> None:
@@ -461,7 +584,6 @@ class AutoBatchInterface(BatchProcessInterface):
         )
         self.folder_title.setStyleSheet(f"color: {p['title']}; font-size: 14px; font-weight: 600;")
         self.folder_count_label.setStyleSheet(f"color: {p['muted']}; font-size: 11px;")
-        self.folder_hint_label.setStyleSheet(f"color: {p['hint']}; font-size: 11px;")
         self.folder_empty_label.setStyleSheet(f"color: {p['hint']}; font-size: 12px;")
         self.folder_divider.setStyleSheet(f"background-color: {p['divider']}; border: none;")
         for label in (self.depth_caption, self.ext_caption):
@@ -498,6 +620,13 @@ class AutoBatchInterface(BatchProcessInterface):
                 pass
         for chip in getattr(self, "_ext_chips", []):
             chip.setStyleSheet(self._chip_style(p))
+        # r17：折叠面板标题栏的摘要 / 展开收起提示
+        if hasattr(self, "settings_summary_label"):
+            self.settings_summary_label.setStyleSheet(f"color: {p['muted']}; font-size: 12px;")
+        if hasattr(self, "settings_hint_label"):
+            self.settings_hint_label.setStyleSheet(f"color: {p['accent']}; font-size: 12px; font-weight: 600;")
+        if hasattr(self, "settings_header"):
+            self.settings_header.setStyleSheet("background: transparent;")
 
     @staticmethod
     def _chip_style(p: Dict[str, str]) -> str:
@@ -510,6 +639,9 @@ class AutoBatchInterface(BatchProcessInterface):
 
     # ------------------------------------------------------------------ 文件夹管理
     def on_add_folder_clicked(self) -> None:
+        # r17：面板是折叠的 → 先展开，否则文件选择框选完看不到新加的文件夹
+        if self.is_settings_collapsed():
+            self.set_settings_collapsed(False, persist=True)
         folder = QFileDialog.getExistingDirectory(self, self.tr("选择要监听的文件夹"))
         if folder:
             self.add_folders([folder])
@@ -525,6 +657,8 @@ class AutoBatchInterface(BatchProcessInterface):
             if ledger.add_folder(folder):
                 added += 1
         if added:
+            if self.is_settings_collapsed():
+                self.set_settings_collapsed(False, persist=True)
             self.refresh_folder_list()
             self.scan_now()
             self._show_info("已添加监听文件夹", f"新增 {added} 个文件夹，正在自动读取未处理的视频")
@@ -587,6 +721,7 @@ class AutoBatchInterface(BatchProcessInterface):
         # 卡片高度随行数收缩：1 个文件夹只占一行（36px），不再留大块空白
         rows = max(1, min(n, MAX_FOLDER_LINES))
         self.folder_list.setFixedHeight(36 * rows + 8)
+        self._update_settings_summary()
 
     # ================================================================== r16：层级
     def _update_depth_hint(self) -> None:
@@ -667,6 +802,7 @@ class AutoBatchInterface(BatchProcessInterface):
             self.ext_caption.setText(self.tr(f"可识别后缀（{len(exts)} 个，点标签上的 × 可移除）"))
         else:
             self.ext_caption.setText(self.tr("可识别后缀（0 个 —— 当前不会读取任何文件，请添加至少一个后缀）"))
+        self._update_settings_summary()
 
     def _validate_new_extensions(self, tokens: List[str]) -> tuple:
         """返回 (规范化后的合法新后缀, 非法输入列表, 已存在的列表)。"""
@@ -956,6 +1092,7 @@ class AutoBatchInterface(BatchProcessInterface):
             self.records_button.setText(self.tr(f"查看处理记录（{records}）"))
         except Exception:  # noqa: BLE001
             pass
+        self._update_settings_summary()
 
     def on_view_records_clicked(self) -> None:
         try:
@@ -1051,6 +1188,15 @@ class AutoBatchInterface(BatchProcessInterface):
             self.batch_thread.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("停止自动批量处理任务失败")
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        """r17：离开页面（切换页面 / 最小化到托盘 / 关闭）时，记住此刻的设置面板折叠状态，下次进入照此恢复。"""
+        try:
+            if hasattr(self, "settings_body"):
+                ledger.save_settings_collapsed(bool(getattr(self, "_settings_collapsed", False)))
+        except Exception:  # noqa: BLE001
+            logger.exception("离开页面时保存折叠状态失败")
+        super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         try:

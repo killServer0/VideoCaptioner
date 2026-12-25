@@ -459,11 +459,13 @@ class TestAutoBatchPageR16:
             top = lay.itemAt(0).layout()
             widgets = [top.itemAt(i).widget() for i in range(top.count())]
             assert widgets.index(w.auto_start_btn) == widgets.index(w.start_all_btn) - 1
-            # 卡片内部自下而上：顶部标题行、列表/空态、分隔线、层级行、后缀标签流、添加行
+            # r17：卡片内是 可折叠标题栏 + 可折叠主体（文件夹列表/空态/分隔线/层级行/后缀标签流/添加行都在主体里）
             card = lay.itemAt(1).widget()
             assert card is w.folder_panel
-            assert w.depth_spin.parent() is w.folder_panel and w.ext_edit.parent() is w.folder_panel
-            assert w.add_ext_btn.parent() is w.folder_panel and w.reset_ext_btn.parent() is w.folder_panel
+            assert w.settings_header.parent() is w.folder_panel and w.settings_body.parent() is w.folder_panel
+            for child in (w.depth_spin, w.ext_edit, w.add_ext_btn, w.reset_ext_btn, w.folder_list, w.folder_empty_label, w.ext_chip_host):
+                assert child.parent() is w.settings_body, child
+            assert w.settings_header.isHidden() is False and w.settings_body.isHidden() is False
         finally:
             w.shutdown()
             w.close()
