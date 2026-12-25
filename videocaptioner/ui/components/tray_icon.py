@@ -27,7 +27,7 @@ class TrayIcon(QSystemTrayIcon):
     quitRequested = pyqtSignal()
 
     def __init__(self, icon_path: str = "", parent: Optional[QObject] = None):
-        icon = QIcon(icon_path) if icon_path else QIcon()
+        icon = _build_icon(icon_path)
         super().__init__(icon, parent)
         self._last_notify: dict[str, float] = {}
         self._paused_hint = ""
@@ -65,6 +65,36 @@ class TrayIcon(QSystemTrayIcon):
             self.showMessage(title, message, QSystemTrayIcon.Information, duration_ms)
         except Exception:  # noqa: BLE001
             logger.exception("托盘气泡通知失败")
+
+
+def _build_icon(icon_path: str) -> QIcon:
+    """r16：用逐档位渲染的图标（logo.ico + logo-<size>.png，10 档）替代单张 256 PNG 缩小。
+
+    传入的 icon_path 若在 ``resource/assets`` 目录内，优先加载同目录的 logo.ico 与 logo-<size>.png
+    （与 exe 内嵌 ICO 同一套像素，任务栏/托盘小尺寸更清晰）；找不到则退回 QIcon(icon_path)。
+    """
+    if not icon_path:
+        return QIcon()
+    try:
+        from pathlib import Path
+
+        assets = Path(icon_path).resolve().parent
+        icon = QIcon()
+        added = False
+        ico = assets / "logo.ico"
+        if ico.is_file():
+            icon.addFile(str(ico))
+            added = True
+        for s in (256, 128, 64, 48, 40, 32, 24, 20, 16):
+            p = assets / f"logo-{s}.png"
+            if p.is_file():
+                icon.addFile(str(p))
+                added = True
+        if added and not icon.isNull():
+            return icon
+    except Exception:  # noqa: BLE001
+        logger.exception("加载多尺寸托盘图标失败，退回单文件 QIcon")
+    return QIcon(icon_path)
 
 
 def create_tray(app: Optional[QApplication], icon_path: str) -> Optional[TrayIcon]:

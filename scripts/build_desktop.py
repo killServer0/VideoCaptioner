@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -94,9 +95,74 @@ def ensure_version_file(version: str) -> None:
     version_file = ROOT / "videocaptioner" / "_version.py"
     content = f'__version__ = "{version}"\n'
     if version_file.exists() and version_file.read_text(encoding="utf-8") == content:
-        return
-    version_file.write_text(content, encoding="utf-8")
-    print(f"Generated {version_file.relative_to(ROOT)} ({version})")
+        pass
+    else:
+        version_file.write_text(content, encoding="utf-8")
+        print(f"Generated {version_file.relative_to(ROOT)} ({version})")
+    # r16：把版本号另写两份 ——
+    #   * resource/version.txt：随包分发（VideoCaptioner.spec 把它放进 _internal/resource），
+    #     安装程序据此识别「已安装的旧版本」（即使注册表卸载项丢了也能认出来，见 installer.iss）；
+    #   * build/version_windows.txt：PyInstaller EXE(version=...) 用的版本资源，写入 GUI/CLI exe 的
+    #     FileVersion/ProductVersion（资源管理器属性、Inno 的 VersionInfo 均可读）。
+    marker = ROOT / "resource" / "version.txt"
+    if not marker.exists() or marker.read_text(encoding="utf-8").strip() != version:
+        marker.write_text(version + "\n", encoding="utf-8")
+    write_windows_version_file(version)
+
+
+def _version_tuple(version: str) -> tuple[int, int, int, int]:
+    """'1.4.2-r16' -> (1, 4, 2, 16)。"""
+    nums = [int(p) for p in re.findall(r"\d+", version)]
+    nums = (nums + [0, 0, 0, 0])[:4]
+    return (nums[0], nums[1], nums[2], nums[3])
+
+
+def write_windows_version_file(version: str) -> Path:
+    """r16：生成 PyInstaller 的 VSVersionInfo 文本（build/version_windows.txt）。"""
+    vt = _version_tuple(version)
+    tup = f"({vt[0]}, {vt[1]}, {vt[2]}, {vt[3]})"
+    vt_text = f"{vt[0]}.{vt[1]}.{vt[2]}.{vt[3]}"
+    escaped = version.replace("'", "")
+    text = f"""# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={tup},
+    prodvers={tup},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '080404b0',
+        [StringStruct('CompanyName', '旧日字幕助手 (killServer0 fork)'),
+         StringStruct('FileDescription', '旧日字幕助手 VideoCaptioner'),
+         StringStruct('FileVersion', '{vt_text}'),
+         StringStruct('InternalName', 'VideoCaptioner'),
+         StringStruct('OriginalFilename', 'VideoCaptioner.exe'),
+         StringStruct('ProductName', '旧日字幕助手 VideoCaptioner'),
+         StringStruct('ProductVersion', '{escaped}'),
+         StringStruct('LegalCopyright', 'Based on Weifeng2333 VideoCaptioner')])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"""
+    out = BUILD_DIR / "version_windows.txt"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # 用 UTF-8 写（PyInstaller 的 load_version_info_from_text_file 以 UTF-8 读取）
+    if not out.exists() or out.read_text(encoding="utf-8") != text:
+        out.write_text(text, encoding="utf-8")
+    try:
+        shown = out.relative_to(ROOT)
+    except ValueError:
+        shown = out
+    print(f"Generated {shown} ({version})")
+    return out
 
 
 def clean() -> None:
