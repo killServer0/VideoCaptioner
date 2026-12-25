@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r17
-uv run python scripts/build_installer.py --version 1.4.2-r17 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r18
+uv run python scripts/build_installer.py --version 1.4.2-r18 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r17
+uv run python scripts/build_installer.py --version 1.4.2-r18
 ```
 
 Outputs:
@@ -111,7 +111,7 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 The GUI still asks upstream for its latest announcement, but fork builds never
 honour `update_required` (upstream can no longer disable pages) and the
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r17`.
+such as `1.4.2-r18`.
 
 ### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
 
@@ -206,6 +206,19 @@ esource/assets/logo.png (256px), logo-big.png (1000px),
   depth, suffix count) stays visible while collapsed; scanning, auto-start and the task table keep working.
 - State helpers: `processed_ledger.load_settings_collapsed()` / `save_settings_collapsed()`.
   Tests: `tests/test_r17_collapse_settings.py`.
+
+### r18: 暂停处理（批量处理页 + 自动批量处理页）
+
+- **两个页面都有「暂停处理」按钮**：批量处理页在「开始处理」左侧新增 暂停处理（FluentIcon.PAUSE）；自动批量处理页的顶部行依次为 自动开始 | 暂停处理 | 开始处理（自动批量页使用自己的暂停按钮，不会出现两个）。
+- **暂停语义**（ui/thread/batch_process_thread.py 新增 pause_all() / 
+esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.PAUSED = 已暂停）：
+  - 运行中的任务走和取消相同的协作退出通道（工作线程在最近检查点退出），但按「暂停」结算：状态 已暂停、保留进度、不报错、不重试、不判失败、不记入处理记录、不写入失败日志；
+  - 等待中的任务原地保持 等待中，暂停期间不派发；暂停期间 dd_task 进来的新任务也只排队；
+  - 若暂停信号到达时某阶段线程刚好正常做完：最后阶段 → 直接按 已完成 结算；还有后续阶段 → 记下产物、设 resume_stage，恢复后从下一阶段继续；
+  - 恢复：已暂停 的任务重新排队（从头跑、重试预算清零），等待中的按原并发上限继续派发；暂停刚结算时用户已点恢复的竞态会自动重新入队（不卡在已暂停）；出错等待重试期间被暂停不会算失败。
+- **自动批量处理页规则**：自动开始 打开时 暂停处理 禁用（变灰，tooltip 说明「自动开始开启期间由自动开始管理任务」）；关闭自动开始后按钮可用 —— **自动开始添加/启动的任务（运行中、等待中）都能被暂停处理停下**。暂停状态下「开始处理」按钮文字变「继续处理」，点击恢复；手动开始的任务同样可暂停/恢复。暂停期间自动开始不派发新任务（扫描只列不派发）。暂停状态下直接打开自动开始：先恢复任务再交给自动开始接管、按钮重新变灰。
+- **批量处理页规则**：暂停处理 始终可用；点击后变「已暂停」，「开始处理」变「继续处理」，再点「继续处理」或再点「已暂停」按钮都恢复；清空列表解除暂停状态。状态栏/自动批量页统计文本在暂停时追加 · 已暂停（点「继续处理」恢复）。
+- 顺带修复：qfluentwidgets FlowLayout.eventFilter 在后缀标签重建/销毁时可能抛 AttributeError: 'FlowLayout' object has no attribute '_items'（_SafeFlowLayout 吞掉该异常，并在重建标签前移除/恢复父控件上的事件过滤器）。
 
 ## CI and releases
 

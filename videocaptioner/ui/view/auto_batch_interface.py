@@ -187,6 +187,20 @@ class ProcessedRecordsDialog(QDialog):
         layout.addLayout(btn_row)
 
 
+class _SafeFlowLayout(FlowLayout):
+    """r18：qfluentwidgets 的 FlowLayout.eventFilter 在控件销毁/重建过程中访问已失效的 _items 会抛
+    AttributeError（销毁阶段的父控件事件触发）。这里吞掉该异常，布局行为不变。"""
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        try:
+            return super().eventFilter(obj, event)
+        except AttributeError:
+            return False
+        except RuntimeError:
+            # wrapped C/C++ object already deleted
+            return False
+
+
 class _ClickableHeader(QWidget):
     """r17：折叠面板的可点击标题栏 —— 单击文字/空白处发出 clicked（内部子按钮自行处理点击）。"""
 
@@ -260,6 +274,17 @@ class AutoBatchInterface(BatchProcessInterface):
         top_layout.setSpacing(8)
 
         # ---- 1) 顶部控制行 ----
+        # r18：基类 init_ui 已经放过一个「暂停处理」按钮；本页会重建自己的（带自动开始联动规则），先移除继承来的
+        inherited_pause = getattr(self, "pause_btn", None)
+        if inherited_pause is not None:
+            try:
+                top_layout.removeWidget(inherited_pause)
+                inherited_pause.hide()
+                inherited_pause.setParent(None)
+                inherited_pause.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+            self.pause_btn = None  # type: ignore[assignment]
         # 「添加文件」→「添加文件夹」
         try:
             self.add_file_btn.clicked.disconnect()
@@ -290,6 +315,17 @@ class AutoBatchInterface(BatchProcessInterface):
         start_index = top_layout.indexOf(self.start_all_btn)
         top_layout.insertWidget(max(0, start_index), self.auto_start_btn)
         self.auto_start_btn.toggled.connect(self.on_auto_start_toggled)
+
+        # r18：「暂停处理」——紧挨在「开始处理」左边；自动开始打开期间不可用（自动开始负责接管），
+        # 其它情况（包括自动开始添加进列表的任务在自动开始关闭后）都能把所有正在批量处理的任务停下。
+        self.pause_btn = PushButton(self.tr("暂停处理"), icon=FIF.PAUSE)
+        self.pause_btn.setObjectName("autoBatchPauseButton")
+        self.pause_btn.setToolTip(
+            self.tr("暂停当前所有正在批量处理的任务：正在跑的任务在最近的检查点停下，等待中的任务保持排队；再次点击「开始处理」可继续")
+        )
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        pause_index = top_layout.indexOf(self.auto_start_btn)
+        top_layout.insertWidget(pause_index + 1, self.pause_btn)
 
         # 「开始处理」作为主操作：换成 qfluentwidgets 的强调按钮（跟随主题色，文字/图标对比度由组件保证）
         try:
@@ -441,7 +477,7 @@ class AutoBatchInterface(BatchProcessInterface):
         # 标签流容器（可换行）
         self.ext_chip_host = QWidget(self.settings_body)
         self.ext_chip_host.setObjectName("autoBatchExtChipHost")
-        self._ext_flow = FlowLayout(self.ext_chip_host, needAni=False, isTight=True)
+        self._ext_flow = _SafeFlowLayout(self.ext_chip_host, needAni=False, isTight=True)
         self._ext_flow.setContentsMargins(0, 0, 0, 0)
         self._ext_flow.setHorizontalSpacing(6)
         self._ext_flow.setVerticalSpacing(6)
@@ -498,6 +534,34 @@ class AutoBatchInterface(BatchProcessInterface):
         self.refresh_extensions()
         # r17：应用折叠状态（首次进入默认展开；有记录则按上次离开时的状态）
         self._apply_collapsed_state(persist=False)
+
+    # ================================================================== r18：暂停处理
+    def is_pause_enabled(self) -> bool:
+        """r18：「暂停处理」可用性 —— 自动开始开启时不可用（自动开始接管调度）；其他情况都可用。"""
+        try:
+            return not (hasattr(self, "auto_start_btn") and self.auto_start_btn.isChecked())
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _pause_disabled_reason(self) -> str:
+        return self.tr("「自动开始」开启期间由自动开始管理任务，暂停处理不可用；关闭自动开始后即可暂停")
+
+    def _resume_waiting_rows(self) -> int:
+        """r18：恢复时把仍是「等待中」但尚未入队的行一并交给调度器（自动开始开启期间不处理）。"""
+        if self.auto_start_btn.isChecked():
+            return 0
+        try:
+            return self._enqueue_waiting(self._apply_concurrency())
+        except Exception:  # noqa: BLE001
+            logger.exception("恢复时入队等待任务失败")
+            return 0
+
+    def _after_pause_ui_refresh(self) -> None:
+        """暂停/恢复后同步本页的状态栏 / 设置摘要。"""
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ================================================================== r17：折叠面板
     def is_settings_collapsed(self) -> bool:
@@ -758,15 +822,40 @@ class AutoBatchInterface(BatchProcessInterface):
             return
         self._rebuilding_chips = True
         old_chips = list(getattr(self, "_ext_chips", []))
+        # r18：qfluentwidgets FlowLayout 的父控件装了 eventFilter 监听子控件 ParentChange（发通知时 layout 的 _items
+        # 还留着已删掉的条目会导致 AttributeError/崩溃）。重建前先摘掉这个过滤器，清完再装回去。
+        safe_parent = False
+        try:
+            self.ext_chip_host.removeEventFilter(self._ext_flow)
+            safe_parent = True
+        except Exception:  # noqa: BLE001
+            pass
+        # 先逐个从布局里摘掉（takeAt 会同步维护 _items），再销毁控件
         for old in old_chips:
             try:
                 self._ext_flow.removeWidget(old)
             except Exception:  # noqa: BLE001
+                try:
+                    for i in range(self._ext_flow.count() - 1, -1, -1):
+                        if self._ext_flow.itemAt(i).widget() is old:
+                            self._ext_flow.takeAt(i)
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                old.hide()
+                old.setParent(None)
+                old.deleteLater()
+            except Exception:  # noqa: BLE001
                 pass
-            old.hide()
-            old.setParent(None)
-            old.deleteLater()
         self._ext_chips = []
+        if safe_parent:
+            try:
+                self.ext_chip_host.installEventFilter(self._ext_flow)
+                self._ext_flow._wParent = self.ext_chip_host  # type: ignore[attr-defined]
+                self._ext_flow._isInstalledEventFilter = True  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
         try:
             p = _palette()
             style = self._chip_style(p)
@@ -995,6 +1084,8 @@ class AutoBatchInterface(BatchProcessInterface):
         """把表中所有等待中的任务交给调度器（已在本页队列里等待/运行的跳过）。返回新入队数量。"""
         from videocaptioner.ui.thread.batch_process_thread import BatchTask
 
+        if getattr(self, "_paused", False) or self.batch_thread.is_paused:
+            return 0
         task_type_text = self.task_type_combo.currentText()
         try:
             task_type = BatchTaskType(task_type_text)
@@ -1017,7 +1108,11 @@ class AutoBatchInterface(BatchProcessInterface):
         return enqueued
 
     def start_all_tasks(self) -> None:
-        """手动点击「开始处理」：与批量处理页相同的反馈与入队逻辑。"""
+        """手动点击「开始处理」（暂停状态下为「继续处理」）：与批量处理页相同的反馈与入队逻辑。"""
+        # r18：暂停状态下点「开始处理/继续处理」= 恢复（重新排队已暂停任务 + 继续派发等待中的任务）
+        if getattr(self, "_paused", False) or self.batch_thread.is_paused:
+            self.resume_processing()
+            return
         if self.task_table.rowCount() == 0:
             self._show_warning("无任务", "请先添加监听文件夹，等待自动读取到未处理的视频")
             return
@@ -1033,7 +1128,16 @@ class AutoBatchInterface(BatchProcessInterface):
         self._enqueue_waiting(concurrency)
 
     def on_auto_start_toggled(self, checked: bool) -> None:
+        # r18：自动开始开启 → 「暂停处理」不可用；关闭 → 恢复可用（此后可暂停包括自动开始加进来的任务）
+        if checked and (getattr(self, "_paused", False) or self.batch_thread.is_paused):
+            # 之前处于暂停状态：打开自动开始 = 交给自动开始接管，先把已暂停/等待的任务恢复
+            self._set_paused_local(False)
+            try:
+                self.batch_thread.resume_all()
+            except Exception:  # noqa: BLE001
+                logger.exception("打开自动开始时恢复暂停任务失败")
         self.refresh_stats()
+        self._refresh_pause_ui()
         if checked:
             # 打开开关时立即重扫一次：文件夹下只要还有未处理视频就开始
             self.scan_now()
@@ -1042,6 +1146,9 @@ class AutoBatchInterface(BatchProcessInterface):
     def _auto_start_waiting(self) -> int:
         """自动开始：只有在开关开启且确实有等待任务时才入队并发提示（不会空扫描时反复提示）。"""
         if not self.auto_start_btn.isChecked():
+            return 0
+        if getattr(self, "_paused", False) or self.batch_thread.is_paused:
+            # r18：暂停期间不自动入队/派发；恢复由「开始处理」统一处理
             return 0
         waiting = self._waiting_count()
         if waiting == 0:
@@ -1083,8 +1190,14 @@ class AutoBatchInterface(BatchProcessInterface):
         waiting = self._waiting_count() if hasattr(self, "task_table") else 0
         queued = self.task_table.rowCount() if hasattr(self, "task_table") else 0
         auto = "开" if hasattr(self, "auto_start_btn") and self.auto_start_btn.isChecked() else "关"
+        paused_flag = ""
+        try:
+            if getattr(self, "_paused", False) or self.batch_thread.is_paused:
+                paused_flag = " · 已暂停（点「继续处理」恢复）"
+        except Exception:  # noqa: BLE001
+            pass
         text = self.tr(
-            f"监听文件夹 {folders} 个 · 列表 {queued} 个视频（等待 {waiting}）· 已处理记录 {records} 条 · 自动开始：{auto}"
+            f"监听文件夹 {folders} 个 · 列表 {queued} 个视频（等待 {waiting}）· 已处理记录 {records} 条 · 自动开始：{auto} {paused_flag}".rstrip()
         )
         if hasattr(self, "stats_label"):
             self.stats_label.setText(text)

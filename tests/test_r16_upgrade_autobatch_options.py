@@ -458,7 +458,9 @@ class TestAutoBatchPageR16:
             assert isinstance(w.start_all_btn, PrimaryPushButton)
             top = lay.itemAt(0).layout()
             widgets = [top.itemAt(i).widget() for i in range(top.count())]
-            assert widgets.index(w.auto_start_btn) == widgets.index(w.start_all_btn) - 1
+            # r18：自动开始 → 暂停处理 → 开始处理 三个相邻
+            assert widgets.index(w.auto_start_btn) == widgets.index(w.start_all_btn) - 2
+            assert widgets.index(w.pause_btn) == widgets.index(w.start_all_btn) - 1
             # r17：卡片内是 可折叠标题栏 + 可折叠主体（文件夹列表/空态/分隔线/层级行/后缀标签流/添加行都在主体里）
             card = lay.itemAt(1).widget()
             assert card is w.folder_panel
