@@ -8,6 +8,14 @@ import sys
 def main():
     import traceback
 
+    # r12：持有应用运行互斥量（安装器检测「旧版本/当前版本是否在运行」）；进程退出自动释放
+    try:
+        from videocaptioner.core.utils.single_instance import attach_to_process_lifetime
+
+        attach_to_process_lifetime()
+    except Exception:  # noqa: BLE001 — 标记失败不影响 GUI 启动
+        pass
+
     # r7：崩溃自动重启时看门狗会带 --resume-job <id> 拉起本程序；先摘掉自定义参数，
     # 避免传给 QApplication（未识别的参数可能被 Qt 当作警告或误解析）。
     resume_job_id = None
