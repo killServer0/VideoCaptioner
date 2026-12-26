@@ -22,13 +22,17 @@
 * **源码 checkout（开发态）**：``git fetch`` + ``git merge --ff-only origin/master``（无需退出）。
 
 安全：下载必须 >= 1MB 且不是 HTML（防代理/登录页误当安装包）；sha256 不匹配直接拒绝。
-说明：安装包未做代码签名，Windows SmartScreen 可能对首次运行给出提示；GitHub API 未认证按 IP
-限流（约 60 次/小时），限流或断网时检查更新会提示稍后重试或手动到 Releases 下载。
+说明：安装包未做代码签名，Windows SmartScreen 可能对首次运行给出提示。
+r21：GitHub API 未认证按 IP 限流（约 60 次/小时，共享出口 IP 上可能更早用尽）。API 返回 403/429/5xx
+或连接失败时，``fetch_latest_update`` 自动改用不依赖 api.github.com 的备用通道：GitHub Releases
+网页（``releases.atom`` 取版本与说明、``releases/latest`` 取最新 tag、``expanded_assets/<tag>`` 取
+资产列表与 sha256 digest）。下载地址与 sha256 校验规则保持不变；两条通道都失败时才报错。
 """
 
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -37,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +57,9 @@ urlopen = urllib.request.urlopen
 OWNER_REPO = "killServer0/VideoCaptioner"
 RELEASES_API = f"https://api.github.com/repos/{OWNER_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{OWNER_REPO}/releases"
+RELEASES_ATOM = f"https://github.com/{OWNER_REPO}/releases.atom"
+RELEASES_LATEST_PAGE = f"https://github.com/{OWNER_REPO}/releases/latest"
+RELEASES_EXPANDED_ASSETS = f"https://github.com/{OWNER_REPO}/releases/expanded_assets/"
 USER_AGENT = "VideoCaptioner-Updater"
 MIN_ASSET_BYTES = 1024 * 1024  # 1 MB：比这个小的一定不是安装包
 
@@ -213,6 +221,180 @@ def _http_get_json(url: str, timeout: float) -> dict:
     return data
 
 
+def _http_get_text(url: str, timeout: float) -> Tuple[str, str]:
+    """GET 一个网页/feed，返回 ``(最终 URL, 文本)``（跟随重定向）。"""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/atom+xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    with urlopen(req, timeout=timeout) as resp:  # type: ignore[attr-defined]
+        raw = resp.read()
+        final_url = url
+        try:
+            got = resp.geturl()
+            if got:
+                final_url = str(got)
+        except Exception:  # noqa: BLE001
+            pass
+    return final_url, raw.decode("utf-8", errors="replace")
+
+
+def _parse_human_size(text: str) -> int:
+    """把 GitHub 资产列表里的 ``212 MB`` 这类显示值换算成字节数（近似值，仅用于展示/进度兜底）。"""
+    m = re.match(r"^\s*([\d.,]+)\s*(TB|GB|MB|KB|Bytes|B)\s*$", str(text or ""), re.IGNORECASE)
+    if not m:
+        return 0
+    try:
+        number = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    unit = m.group(2).upper()
+    factor = {"B": 1, "BYTES": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}[unit]
+    return int(number * factor)
+
+
+def _html_to_text(fragment: str) -> str:
+    """把 Release 说明的 HTML 片段转成 UpdateDialog 可读的纯文本。"""
+    if not fragment:
+        return ""
+    s = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", fragment)
+    s = re.sub(r"(?i)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?i)<li[^>]*>", "\n• ", s)
+    s = re.sub(r"(?i)<hr\s*/?>", "\n", s)
+    s = re.sub(r"(?i)</t[dh]>", "  ", s)
+    s = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|ul|ol|table|thead|tbody|blockquote|pre)>", "\n", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html_lib.unescape(s).replace("\xa0", " ")
+    s = re.sub(r"[ \t]+\n", "\n", s)
+    s = re.sub(r"\n[ \t]+", "\n", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _parse_atom_entries(atom_text: str) -> List[dict]:
+    """解析 GitHub releases.atom：返回 ``[{tag,title,notes,published,url}, ...]``（保持 feed 顺序）。"""
+    entries: List[dict] = []
+    for m in re.finditer(r"<entry>(.*?)</entry>", str(atom_text or ""), re.DOTALL):
+        e = m.group(1)
+        link = re.search(r'<link[^>]*href="([^"]+)"', e)
+        url = html_lib.unescape(link.group(1)).strip() if link else ""
+        tm = re.search(r"/releases/tag/([^/?#]+)", url)
+        if not tm:
+            continue
+        tag = urllib.parse.unquote(tm.group(1))
+
+        def _tag_text(name: str) -> str:
+            mm = re.search(rf"<{name}[^>]*>(.*?)</{name}>", e, re.DOTALL)
+            return html_lib.unescape(mm.group(1)).strip() if mm else ""
+
+        content = re.search(r'<content type="html">(.*?)</content>', e, re.DOTALL)
+        body_html = html_lib.unescape(content.group(1)) if content else ""
+        entries.append(
+            {
+                "tag": tag,
+                "title": _tag_text("title"),
+                "notes": _html_to_text(body_html),
+                "published": _tag_text("updated") or _tag_text("published"),
+                "url": url,
+            }
+        )
+    return entries
+
+
+def _parse_expanded_assets_html(page: str) -> List[dict]:
+    """解析 ``/<owner>/<repo>/releases/expanded_assets/<tag>`` 的资产行。
+
+    每行形如 ``<li class="Box-row ..."><a href="/OWNER/REPO/releases/download/TAG/NAME">NAME</a> ...
+    sha256:<hex> ... 212 MB``。只接受指向本仓库 ``/releases/download/`` 的链接（跳过 Source code 行）。
+    """
+    assets: List[dict] = []
+    rows = re.findall(r'<li[^>]*class="Box-row[^"]*"[^>]*>(.*?)</li>', str(page or ""), re.DOTALL)
+    for row in rows:
+        href = re.search(r'<a[^>]*href="([^"]*/releases/download/[^"]+)"', row)
+        if not href:
+            continue
+        raw_url = html_lib.unescape(href.group(1)).strip()
+        if raw_url.startswith("/"):
+            raw_url = "https://github.com" + raw_url
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme != "https" or parsed.netloc != "github.com":
+            continue
+        if not parsed.path.startswith(f"/{OWNER_REPO}/releases/download/"):
+            continue
+        name_m = re.search(r'<span class="text-bold">([^<]+)</span>', row)
+        name = html_lib.unescape(name_m.group(1)).strip() if name_m else ""
+        if not name:
+            name = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1])
+        digest_m = re.search(r"sha256:([0-9a-fA-F]{64})\b", row)
+        digest = f"sha256:{digest_m.group(1).lower()}" if digest_m else ""
+        text = re.sub(r"(?is)<svg.*?</svg>", " ", row)
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", text))
+        size_m = re.search(r"(\d[\d.,]*\s*(?:TB|GB|MB|KB|Bytes|B))\b", text, re.IGNORECASE)
+        size = _parse_human_size(size_m.group(1)) if size_m else 0
+        assets.append(
+            {
+                "name": name,
+                "browser_download_url": raw_url,
+                "size": size,
+                "digest": digest,
+                "content_type": "application/octet-stream",
+                "state": "uploaded",
+            }
+        )
+    return assets
+
+
+def _fetch_release_via_web(timeout: float = 10.0) -> dict:
+    """r21 备用通道：不访问 api.github.com，直接读 GitHub Releases 网页。
+
+    * ``releases/latest``（302 → /releases/tag/<tag>）确定最新正式版 tag；失败时退回 atom 第一条；
+    * ``releases.atom`` 提供更新说明（HTML → 纯文本）与发布时间；
+    * ``releases/expanded_assets/<tag>`` 提供资产名、下载地址、大小与 sha256 digest。
+
+    返回与 REST ``/releases/latest`` 同形的 dict（tag_name/body/html_url/published_at/assets），
+    交给 ``fetch_latest_update`` 里同一套版本比较 / pick_asset / sha256 逻辑处理。
+    """
+    errors: List[str] = []
+    entries: List[dict] = []
+    try:
+        _, atom_text = _http_get_text(RELEASES_ATOM, timeout)
+        entries = _parse_atom_entries(atom_text)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"atom: {e}")
+    tag = ""
+    try:
+        final_url, _ = _http_get_text(RELEASES_LATEST_PAGE, timeout)
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url or "")
+        if m:
+            tag = urllib.parse.unquote(m.group(1))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"latest: {e}")
+    entry = None
+    if tag:
+        entry = next((x for x in entries if x["tag"] == tag), None)
+    elif entries:
+        entry = entries[0]
+        tag = entry["tag"]
+    if not tag:
+        raise ValueError("；".join(errors) or "未找到 release")
+    page_url = (entry or {}).get("url") or f"https://github.com/{OWNER_REPO}/releases/tag/{tag}"
+    assets_url = RELEASES_EXPANDED_ASSETS + urllib.parse.quote(tag, safe="")
+    try:
+        _, assets_html = _http_get_text(assets_url, timeout)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"获取发布资产失败：{e}") from e
+    return {
+        "tag_name": tag,
+        "body": (entry or {}).get("notes") or "",
+        "html_url": page_url,
+        "published_at": (entry or {}).get("published") or "",
+        "assets": _parse_expanded_assets_html(assets_html),
+    }
+
+
 def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Optional[UpdateInfo], str]:
     """请求 GitHub 最新 release 并判断是否需要更新。
 
@@ -221,16 +403,28 @@ def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Op
     * 已是最新：info None，message 为 "已是最新版本（...）"；
     * 请求失败/没有可用产物：info None，message 是中文原因（不抛异常）。
     """
+    data: Optional[dict] = None
+    api_error = ""
     try:
         data = _http_get_json(RELEASES_API, timeout)
     except urllib.error.HTTPError as e:
         if e.code == 403:
-            return None, "GitHub 接口访问受限（403，可能触发了限流），请稍后再试或手动打开 Releases 页面。"
-        return None, f"检查更新失败：GitHub 返回 HTTP {e.code}"
+            api_error = "GitHub 接口访问受限（403，可能触发了限流），请稍后再试或手动打开 Releases 页面。"
+        else:
+            api_error = f"检查更新失败：GitHub 返回 HTTP {e.code}"
     except urllib.error.URLError as e:
-        return None, f"检查更新失败：无法连接 GitHub（{getattr(e, 'reason', e)}）"
+        api_error = f"检查更新失败：无法连接 GitHub（{getattr(e, 'reason', e)}）"
     except Exception as e:  # noqa: BLE001
-        return None, f"检查更新失败：{e}"
+        api_error = f"检查更新失败：{e}"
+    if data is None:
+        # r21：API 限流/故障时自动走 Releases 网页备用通道
+        logger.warning("GitHub API 检查更新失败（%s），尝试 Releases 网页备用通道", api_error)
+        try:
+            data = _fetch_release_via_web(timeout)
+            logger.info("已通过 Releases 网页备用通道获取最新版本信息：%s", data.get("tag_name"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Releases 网页备用通道也不可用：%s", e)
+            return None, f"{api_error}（备用通道也不可用：{e}）"
 
     tag = str(data.get("tag_name") or data.get("name") or "").strip()
     if not tag:

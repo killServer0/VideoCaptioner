@@ -13,6 +13,17 @@ from videocaptioner.core.utils import cache
 cache.disable_cache()
 
 
+@pytest.fixture(autouse=True)
+def _r21_keep_cache_disabled():
+    """r21 审计：个别旧测试（test_translate/test_cache_validation.py 的 autouse fixture 在 teardown 里
+    enable_cache()、test_llm_translator.test_cache_works 直接 cache.enable_cache()、部分 CLI 测试）
+    会把全局缓存开关打开，导致同一进程里后跑的测试（如 tests/test_tts、tests/test_r6）命中真实磁盘缓存
+    而误失败——单独跑时通过、全量跑时失败。这里每个测试结束后强制恢复到「测试默认禁用」。
+    """
+    yield
+    cache.disable_cache()
+
+
 @pytest.fixture
 def sample_asr_data():
     """Create sample ASR data for translation testing."""

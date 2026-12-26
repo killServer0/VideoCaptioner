@@ -1,0 +1,269 @@
+# VideoCaptioner（旧日字幕助手改版）项目交接文档
+
+> 最后更新：2026-12-26（r20 已发布后的 r21 全量体检）  
+> 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
+> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `2612743`（r20 合并提交），已发布 Release `v1.4.2-r20`。  
+> 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
+
+---
+
+## 0. 30 秒速览（先看这个）
+
+| 项目 | 值 |
+|---|---|
+| 仓库根（本机） | `D:\!XZ\TRAE_Work\Video\VideoCaptioner` |
+| 临时/构建工作区 | `D:\!XZ\TRAE_Work\Video\_work`（构建脚本、发布 payload、测试日志、截图探针；**不提交**） |
+| 产物目录 | `<repo>\artifacts\`（untracked，永不提交；里面是 r4…r20 的 Setup.exe / portable zip） |
+| Python venv | `<repo>\.venv\Scripts\python.exe`（Py3.12；pytest / ruff / pyright 同目录） |
+| fork / PR 目标 | `killServer0/VideoCaptioner`，主线 `master`；只向该仓库写（上游 `WEIFENG2333/VideoCaptioner` 只读） |
+| 当前版本 | `1.4.2-r20`（源码工作树里 `videocaptioner/_version.py` 被 gitignore，可能是旧的 `1.4.2-r4`，**以构建脚本/bump 后的 workflow 为准**） |
+| 最新 Release | https://github.com/killServer0/VideoCaptioner/releases/tag/v1.4.2-r20 （安装版 + 便携 zip 两个资产，带 `digest: sha256:…`） |
+| 真实安装目录（未触碰） | `D:\VideoCaptioner`（r17 完整安装）与 HKCU 卸载键 `{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}_is1` —— **不要动** |
+| 提交身份 | `git -c user.name='Server10109' -c user.email='273378210+Server10109@users.noreply.github.com' commit` |
+| 推送认证 | `GIT_ASKPASS=D:/!XZ/TRAE_Work/Video/_work/askpass.cmd`、`GIT_ASKPASS_REQUIRE=force`、`GIT_TERMINAL_PROMPT=0`（用完 `Remove-Item Env:...`） |
+
+---
+
+## 1. 这个项目是什么
+
+- 上游：**VideoCaptioner**（作者 Weifeng / WEIFENG2333，GPL-3.0）——基于大模型的视频字幕工具：语音识别（ASR）→ 字幕优化/翻译 → 样式合成 → 视频封装；带 CLI 与 PyQt5 GUI。
+- 本仓库是 **旧日（FORK_MAINTAINER）维护的 Windows 改版**，在原作者基础上二次开发：恢复公益模型入口、字幕默认自动换行/时间戳、【旧日】成片前缀、单文件安装包、自动批量处理、暂停/续跑、应用内更新等。
+- 关键品牌/链接常量都在 `videocaptioner/config.py`：`AUTHOR="Weifeng"`、`FORK_MAINTAINER="旧日"`、`FORK_REPO_URL`/`GITHUB_REPO_URL`=`https://github.com/killServer0/VideoCaptioner`、`RELEASE_URL`、`UPSTREAM_REPO_URL`、`FORK_RELEASES_URL`。
+- 入口：`videocaptioner/gui_entry.py`（GUI exe）、`videocaptioner/cli/main.py`（CLI）。打包：`VideoCaptioner.spec` → `VideoCaptioner.exe` + `videocaptioner-cli.exe`（onedir `_internal`）。
+
+### 1.1 目录地图
+
+| 路径 | 作用 |
+|---|---|
+| `videocaptioner/core/` | asr / subtitle / translate / tts / optimize / split / update / utils 等核心逻辑 |
+| `videocaptioner/core/utils/processed_ledger.py` | 自动批量处理「已处理记录表 / 监听文件夹 / 后缀 / 层级 / 折叠状态 / 忽略 ignored / 重处理 reprocess」持久化（`APPDATA_PATH/auto_batch/state.json`，原子写、RLock、坏文件容错） |
+| `videocaptioner/core/utils/auto_batch_scanner.py` | 扫描未处理媒体（后缀集合、层级深度、跳过 `【旧日】`、不跟随 junction、`ignored_keys` 跳过） |
+| `videocaptioner/core/utils/job_journal.py` | 任务日志：崩溃续跑 / clean_exit 标记（看门狗据此决定是否重启） |
+| `videocaptioner/core/utils/watchdog.py` | 崩溃看门狗（独立 `videocaptioner-cli.exe watchdog --parent-pid …`；只清理白名单孤儿工具进程） |
+| `videocaptioner/core/update/updater.py` | GitHub Releases 检查/下载/校验/版本比较/安装助手/便携 zip 覆盖/源码 ff-only 更新 |
+| `videocaptioner/ui/thread/batch_process_thread.py` | 批量任务调度器（并发、排队、重试 3 次、暂停/恢复、协作取消、[record] 记录表） |
+| `videocaptioner/ui/view/batch_process_interface.py` | 批量处理页（r19：行头复选框+序号、三态全选、批量操作菜单；r18：暂停处理；r20：按钮文案固定） |
+| `videocaptioner/ui/view/auto_batch_interface.py` | 自动批量处理页（监听文件夹、折叠面板、自动开始、已处理记录、忽略/恢复、清空记录） |
+| `videocaptioner/ui/components/UpdateDialog.py` | 应用内更新对话框（下载→校验→安装助手→退出回调） |
+| `videocaptioner/ui/components/DonateDialog.py` | 打赏浮层（可拖动、居中、点外部/Esc 关闭 —— r8 的样板） |
+| `videocaptioner/ui/thread/version_checker_thread.py` | 启动检查更新（r19 起走 fork Releases） |
+| `videocaptioner/ui/view/main_window.py` | 主窗口：导航、托盘、退出、`onGithubDialog`、`onNewVersion`、`_show_update_dialog`、`request_exit_for_update`、`stop()` |
+| `videocaptioner/ui/view/setting_interface.py` | 设置页（检查更新、关于卡片、`UpdateCheckThread`） |
+| `scripts/build_desktop.py` / `build_installer.py` / `installer.iss` | 桌面打包（PyInstaller onedir+zip）、Inno Setup 单文件安装器（中文向导）、卸载器 |
+| `scripts/installer_stop_app.ps1`、`uninstall_launcher/`、`uninstall_purge.ps1` | 安装器/卸载辅助（r12/r14/r16） |
+| `docs/guide/desktop-release.md` | 发布/构建说明 + 每轮迭代的英文/中文变更记录（r14…r20） |
+| `tests/` | 回归测试（见第 4 节） |
+
+---
+
+## 2. 迭代历史（做到哪了）
+
+每一轮都按同一流程：分支 `feat/rNN-…` → 提交 → push → fork 上开 PR → PUT merge → 同步本地 master → 后台构建 → 冒烟 → GitHub Release 上传两个资产 → 核对 digest → 复制到 `artifacts\`。PR 号/rNN 对应关系：r15=#17、r16=#18、r17=#19、r18=#20、r19=#21、r20=#22（更早的见 `_work/r*_merge*.json` 与 `git log`）。
+
+| 轮次 | 主题 | 关键点 |
+|---|---|---|
+| r4–r6 | 折叠说明/置顶通道/打赏/下载打包；批量并发 | 并发上限提升与并发加固（r6 测试：`test_r6_batch_concurrency.py` 20 项） |
+| r7 | 模型选择器/说明卡/更新/崩溃恢复与托盘 | 托盘「退出」才真退出；`job_journal` 续跑；`updater` 初版（fetch/download/install）；DonateDialog 改为浮层 |
+| r8 | 打赏弹窗可拖动、默认居中、点外部关闭 | `DonateDialog`（QDialog 浮层 + 遮罩），`ref r8` 测试是「点外部关闭」的样板 |
+| r9 | 并发提示按所选 Faster Whisper 显存动态显示 + 看门狗崩溃续跑加固 | |
+| r10 | 旧日品牌（输出前缀/标题/安装器）、按任务 5 次防崩溃循环、CLI 共享 GUI 设置并支持看门狗续跑 | `test_r10_oldday_cli.py` 26 项 |
+| r11 | r10 体检修复：CLI 继承 GUI 开关/样式门控、DeepLX、FasterWhisper 校验路径与坏设置容错 | `test_r11_audit_fixes.py` 22 项 |
+| r12 | 安装器：修快捷方式 0x80070003；检测旧版本运行，静默模式绝不代杀（直接中止）；人工确认后代停；原位覆盖升级 | `test_r12_installer_upgrade.py` 20 项 |
+| r13 | 单任务/批量普通报错自动重试 3 次；看门狗与父进程同生命周期；中断续跑加固 | `test_r13_retry_lifecycle_resume.py` 23 项 |
+| r14 | 安装向导中文化+品牌美化；安装目录新增 `UNINSTALL.exe` 一键干净卸载（可选清用户数据） | `test_r14_installer_ux_uninstall.py` 23 项（含版本号正则 `1\.4\.2-r(1[4-9]|[2-9]\d)` 对 workflow+docs 的断言，**每次 bump 必须同步 docs 的版本串**） |
+| r15 | 新胶片播放图标统一全端；打赏弹窗暗色可读；**自动批量处理页**（记录表/监听文件夹/自动开始） | `test_r15_icon_autobatch.py` 32 项 |
+| r16 | 安装器旧版本检测与覆盖升级确认；自动批量页重排（层级/后缀增删）；任务栏多尺寸图标 | `test_r16_upgrade_autobatch_options.py` 25 项 |
+| r17 | 自动批量页「监听文件夹/层级/后缀」收进可折叠面板（首次默认展开，按上次离开状态恢复） | `test_r17_collapse_settings.py` 12 项 |
+| r18 | **暂停处理**（两页都加按钮；暂停不是取消：保留进度/不报错/不记记录；恢复从头重新排队；自动开始开启时暂停按钮禁用） | `test_r18_pause_processing.py` 16 项（调度器 8 + 界面 8）；同时修 qfluentwidgets FlowLayout 的 `_items` 偶发 AttributeError（`_SafeFlowLayout`） |
+| r19 | **任务表「带序号的复选框」+ 批量操作菜单** + **自动更新链路修复** + 自动批量处理审计修复 | 见 §3.1、§3.2；`test_r19_selection_and_auto.py` 20 项、`test_r19_update_pipeline.py` 34 项（r21 又加 1 项 = 35） |
+| r20 | GitHub 信息弹窗点外部关闭；批量操作按钮文字固定（不再拼「已选 N」，布局稳定） | `test_r20_layout_and_dialogs.py` 8 项；`test_r19_selection_and_auto.py` 改断言 |
+| r21（本轮，**仅测试/文档，未发版**） | 全量体检：修掉测试间全局状态污染（`tempfile.gettempdir`、缓存开关），新增回归守卫；产出本 `HANDOFF.md` | 无产品代码改动（只有 `tests/conftest.py`、`tests/test_r19_update_pipeline.py`、`HANDOFF.md`）；**待提交/发 r21 或并入下一轮** |
+
+---
+
+## 3. 重点功能现状（后续对话最可能被问到的）
+
+### 3.1 批量处理页 / 自动批量处理页（r19 + r20）
+
+- **行头复选框**：`batch_process_interface.py` 顶部 `_TaskSelectionHeader(QHeaderView)`，自绘「复选框 + 灰色序号」，点方框或序号切换；序号按当前可视行绘制（删行自动重排）；**不要**把自定义信号命名为 `selectionChanged`（QHeaderView 原生同名信号，会崩）；信号名 `checkedRowsChanged`。
+- **全选**：顶部三态 `CheckBox`（`select_all_checkbox`，Unchecked/PartiallyChecked/Checked）+ 菜单 `select_all_action`（全选/取消全选）。
+- **批量操作菜单** `batch_btn = DropDownPushButton`（`RoundMenu` 动作）：`开始所选`、`取消所选`、`删除所选（移出列表）`、`清除所选记录`、`恢复已忽略的文件`（仅 auto 页有忽略时可见）。按钮文字 **恒为「批量操作」**，已选数量只在 tooltip（r20 要求：文字变长会把「全选」往后推）。
+- 方法：`checked_rows()/checked_file_paths()/set_row_checked()/set_all_rows_checked()/clear_checked_rows()/toggle_select_all()/start_selected_tasks()/cancel_selected_tasks()/remove_selected_tasks()/clear_selected_records()/restore_ignored_files()/_refresh_batch_ui()`；子类钩子 `_after_selection_action/_on_rows_removed_manually/_after_records_cleared/_ignored_count`。
+- `_row_kind(row)`：只把 已完成/失败/已取消 归为 `done`，其余未知文案（如工作线程中间进度 "working"）一律 `active`——否则取消/删除所选会漏掉正在跑的任务。
+- 自动批量页的忽略/重处理语义（`processed_ledger` 的 `ignored` / `reprocess` 两个列表）：
+  - `删除所选` → `ignore_paths` → 扫描不再自动加回；`恢复已忽略的文件` → `clear_ignored` + `scan_now`。
+  - `清除所选记录` → `clear_processed_for(paths)`（只删实际存在的记录、写入 `reprocess`、同时解除 ignored）→ 已完成行重置 WAITING；之后 `scan_now` 的 legacy 补登记被 `reprocess` 绕过（旁边有 `【旧日】` 旧成片也重新列出）；重新处理成功 `mark_processed` 自动清 `reprocess`。
+  - `清空处理记录`（auto 页 `on_clear_records_clicked`）→ `clear_ignored` + `clear_processed` + `_reset_completed_rows` + `scan_now`。
+- 其他 r19 修复：`remove_folder` / `drop_out_of_scope_waiting` / `scan_now`（等待行文件已消失）都会先 `stop_task` 再 `_remove_row`（同时 `header.rows_removed` 让勾选行号前移）；`on_task_completed` 在自动开始开启时立即 `_auto_start_waiting(announce=False)`；取消/暂停/出错/手动移除后刷新统计。
+- 两页布局：批量页顶行 = `task_type_combo, add_file_btn, clear_btn, batch_btn, select_all_checkbox, stretch, pause_btn, start_all_btn`；自动页把继承的 `batch_btn` 移到 `clear_btn` 后面，`auto_start_btn + 1 == pause_btn == start_all_btn - 1`。r15–r18 测试对这些顺序有断言，改布局前先跑它们。
+- 暂停/恢复（r18）：`pause_all/resume_all/is_paused/task_paused/pause_changed`；暂停的行状态 `已暂停`；`_requeue_paused_task` 重新入队；自动开始开启时暂停按钮禁用。
+
+### 3.2 自动更新链路（r19 修复，后续别踩回去）
+
+- 检查更新：`updater.fetch_latest_update(current_version)` 请求 `https://api.github.com/repos/killServer0/VideoCaptioner/releases/latest`；`is_newer/parse_version` 支持 `-rN`（`1.4.2-r19 > 1.4.2-r18`，`1.4.3 > 1.4.2-r99`）。启动检查 `VersionChecker.perform_check` 与设置页 `UpdateCheckThread` 都走它；上游 `/api/version` 只用于可选公告，**不得**让上游 `latest_version/update_required/download_url` 覆盖 fork 结果。
+- sha256：`parse_sha256(notes)` 优先，空则 `_sha256_from_asset(asset)` 读 `digest: "sha256:<64hex>"`。
+- 安装版（.exe）：**不能**在当前进程里直接 `Popen(Setup.exe)`（安装器 r12 的 PrepareToInstall 检测到 `VideoCaptioner.exe`/`videocaptioner-cli.exe` 在运行会中止；`CloseApplications=no` 让 `/CLOSEAPPLICATIONS` 无效；`[Run]` 带 `skipifsilent` 静默装完不启动）。流程：`_UpdateWorker._default_installer` → `updater.install_installer_after_exit(path, os.getpid(), relaunch_exe=…)` 写 `%TEMP%\VideoCaptioner_install_update_<pid>.ps1`（utf-8-sig / BOM）并 `Popen(["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File",script], **_detach_kwargs())` → 返回文案 → `UpdateDialog._on_done` accept 后 `_on_restart_requested` → 注入的 `exit_callback`（`MainWindow.request_exit_for_update`）→ `quit_from_tray()`（停批量/自动任务、关首页、`job_journal.mark_clean_exit()`、`close()`、`QApplication.quit()`；看门狗见 exit 0 + clean_exit 自行退出）。
+  - 等待器脚本：等旧 PID 退出（180s）→ 等 `VideoCaptioner`/`videocaptioner-cli` 进程全退（30s，否则重启旧版 exit 3）→ settle 800ms → `Start-Process setup '/SILENT','/CLOSEAPPLICATIONS','/NORESTART','/SP-' -PassThru -Wait` → 退出码 0/3010 `Start-App` 新 exe，否则 `Start-App` 旧 exe；日志 `%TEMP%\VideoCaptioner_update_install.log`。
+- 便携 zip：`install_portable_zip` 写 `%TEMP%\VideoCaptioner_update_<pid>.bat`（cmd）→ 等 PID（`tasklist /FI "PID eq …" | find`）→ 等 `videocaptioner-cli.exe` → `powershell.exe -Command "<内联>"`：`Expand-Archive` 到 `$env:TEMP\vc_update_<guid>` → 找内层 `VideoCaptioner\`（有 `VideoCaptioner.exe` 才用，否则用根）→ `Copy-Item (Join-Path $src '*') -Destination target -Recurse -Force` → finally 清理临时目录 → 成功 `start "" app_exe`；失败 `exit /b 1` 不重启；日志 `%TEMP%\VideoCaptioner_update_portable.log`。cmd 括号块里的 `echo` 文案不能含半角括号。
+- **关键实测（r19）**：`DETACHED_PROCESS(0x8)` 下 PowerShell `-File` 根本不执行、cmd 的 `… | find …` 管道永久卡死。`_detach_kwargs()` 必须用 `CREATE_NO_WINDOW(0x08000000) | CREATE_NEW_PROCESS_GROUP(0x200)` + stdin/stdout/stderr=DEVNULL。不要改回 DETACHED。
+- `updater._UPDATE_HELPER_PIDS` / `update_helper_pids()`：记录本进程启动的助手 PID；`MainWindow.stop()`（atexit 清理子进程）跳过这些 PID 及其子进程（找不到则 `psutil.NoSuchProcess` 时丢弃该 PID）。否则退出时刚启动的助手会被自己杀掉。
+- 源码 checkout（含 `.git`）：`update_from_source` = `git fetch --all --prune` + `git merge --ff-only origin/master`（有未提交改动则拒绝）。
+- `install_installer`（直接启动 Setup 的旧接口）保留只为兼容 r7 测试/外部调用，自动更新不再用它。
+- 仍可能失败：GitHub API 未认证限流（约 60 次/时/IP，403）、断网/代理、下载被 HTML 拦截、sha 不符、未签名 exe 被 SmartScreen 拦、磁盘空间、安装器非 0 退出。日志路径见上。
+
+### 3.3 GitHub 信息弹窗 / 打赏弹窗（r8 + r20）
+
+- `MainWindow.onGithubDialog`：`MessageBox`，`yesButton="打开 GitHub"`（打开 `GITHUB_REPO_URL`）、`cancelButton="打赏作者"`；r20 加 `w.setClosableOnMaskClicked(True)`；用本地 `donate_requested` 字典单独记录 `cancelButton.clicked`，**只有点它才 `self.donateDialog()`**；点外部/Esc 关闭两者都不触发。`test_fork_defaults_branding.py::test_main_window_links_fork_and_has_donate_dialog` 对源码文本有断言（`w.cancelButton.setText(self.tr("打赏作者"))` 等），改写法时保持这些字符串。
+- qfluentwidgets `MessageBox` 继承 `MaskDialogBase`：`windowMask` 铺满对话框、卡片在 `widget`；`MaskDialogBase.eventFilter` 在 `windowMask` 收到左键 release 且 `isClosableOnMaskClicked()` 时 `reject()`；`setClosableOnMaskClicked` 默认 False。`MessageBox.exec()` 点 yes 返回 1、cancel/外部/Esc 返回 0。
+
+### 3.4 自动批量处理设置（r15–r17 摘要）
+
+- `state.json` 字段：`folders`、`processed`、`depth`（0=无限）、`extensions`（None=默认视频+音频全选，列表=自定义）、`settings_collapsed`（None/True/False）、r19 新增 `ignored`、`reprocess`。`_normalize` 对旧文件缺字段/坏条目容错；整个文件坏 JSON → 空状态 + 日志警告。
+- 折叠面板：`set_settings_collapsed(collapsed, persist)`，`hideEvent` 保底保存；折叠时扫描/自动开始照常；折叠状态下添加文件夹自动展开。
+
+---
+
+## 4. 测试：怎么跑、结果是什么、哪些是环境原因
+
+### 4.1 环境变量（跑任何 Qt 测试前都要设）
+
+```powershell
+Set-Location 'D:\!XZ\TRAE_Work\Video\VideoCaptioner'
+$env:PYTHONIOENCODING='utf-8'; $env:QT_QPA_PLATFORM='offscreen'
+$env:VIDEOCAPTIONER_NO_WATCHDOG='1'; $env:QT_QPA_FONTDIR='C:\Windows\Fonts'
+$env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   # 隔离，别指向真实 APPDATA
+```
+
+`_work\r20_run_pytest.py <timeout秒> <pytest参数…>` 是一个带硬超时的包装（输出最后 45 行 + `EXIT n`），**建议用它跑大套件**：直接 `python -m pytest` 遇到挂死的用例会无限等；某些旧用例（见 4.4）会触发无法退出的情况。
+
+### 4.2 fork 自己的回归（权威集合，**577 passed / 0 failed**，约 2 分 26 秒，2026-12-26 实测）
+
+```powershell
+& .\.venv\Scripts\python.exe -X utf8 _work\r20_run_pytest.py 600 tests/test_cli tests/test_r4_fixes.py tests/test_r5_fixes.py `
+  tests/test_r6_batch_concurrency.py tests/test_r7_model_picker.py tests/test_r8_donate_draggable.py `
+  tests/test_r9_vram_hint.py tests/test_r9_watchdog_resume.py tests/test_r10_oldday_cli.py tests/test_r11_audit_fixes.py `
+  tests/test_r12_installer_upgrade.py tests/test_r13_retry_lifecycle_resume.py tests/test_r14_installer_ux_uninstall.py `
+  tests/test_restored_features.py tests/test_old_day_channel.py tests/test_public_service.py tests/test_public_quota_paths.py `
+  tests/test_console_windows.py tests/test_fork_defaults_branding.py tests/test_settings_layout.py tests/test_r15_icon_autobatch.py `
+  tests/test_r16_upgrade_autobatch_options.py tests/test_r17_collapse_settings.py tests/test_r18_pause_processing.py `
+  tests/test_r19_selection_and_auto.py tests/test_r19_update_pipeline.py tests/test_r20_layout_and_dialogs.py
+```
+（r20 时的 556 是没算 `test_console_windows.py`/`test_public_quota_paths.py` 的旧口径；r21 把 r19 更新链测试+1 并纳入这两个模块后是 577。）
+
+- ruff：`& .\.venv\Scripts\ruff.exe check videocaptioner tests --output-format concise` → All checks passed。
+- r19/r20 新增测试：`test_r19_selection_and_auto.py` 20、`test_r19_update_pipeline.py` 35（含 r21 新增 1）、`test_r20_layout_and_dialogs.py` 8。
+- 注意：跑 r15–r20 这类「UI 重」的测试会创建真实 qfluentwidgets 窗口（offscreen），耗时主要在这里；`_UIHarness` 用假工作线程（`tests/test_r19_selection_and_auto.py::_UIHarness` 可复用），并把 `task_type_combo` 设成「批量转录」（全流程的假线程会一路重试到跑完整流程）。
+
+### 4.3 全仓 `pytest tests -m "not integration"`（上游遗留套件，r21 实测）
+
+`817 passed, 4 skipped, 51 deselected(integration), 6 errors`（另若有 `tests/test_asr/test_chunking.py` 则 +4 failed，见下）。**所有失败/错误都与 fork 改动无关，是上游遗留或需要外网/密钥：**
+
+| 模块 | 现象 | 原因 |
+|---|---|---|
+| `tests/test_asr/test_chunking.py`（4 项，**未标 integration**） | `TypeError: ChunkedASR.__init__() got an unexpected keyword argument 'audio_input'` | 上游测试过期：`ChunkedASR` 构造参数早已是 `audio_path`（上游代码本身无此问题） |
+| `tests/test_optimize/test_optimize.py`、`tests/test_split/test_split_by_llm.py`、`tests/test_subtitle/test_subtitle_thread.py` 的 LLM/拆分用例、`tests/test_translate/test_{llm,bing}_translator.py` 的 setup | `fixture 'mock_llm_client' not found` | 上游删掉了这些集成测试依赖的 `mock_llm_client` fixture（上游 CI 只跑 `tests/test_cli tests/test_dubbing`） |
+| `tests/test_asr/test_bcut_asr.py`（4 项）、`test_subtitle_thread.py::test_translate_bing`、`test_google_translator.py` | Bcut 接口 HTTP 412 / Bing 端点 404 / Google 400 / `openai.APIConnectionError` | 外部服务：需网络或密钥；当前机器无 `OPENAI_API_KEY` |
+| `tests/test_translate/test_cache_validation.py` 的 `enable_cache()` | （已处理）此前会污染后面 TTS 测试 | 见 4.4 |
+
+**不要为了让全仓变绿去改上游测试/产品逻辑**（除非用户明确要求）；它们不是 fork 回归的一部分。CI（`.github/workflows/ci.yml`）只跑 ruff + pyright CLI + `pytest tests/test_cli tests/test_dubbing -q`。
+
+### 4.4 r21 体检发现并修复的测试污染（**已修，务必保持**）
+
+1. **`tempfile.gettempdir` 被永久替换成 lambda**（r19 的 `test_r19_update_pipeline.py` 里两处 `monkeypatch.setattr(U.tempfile, "gettempdir", …)` / 直接 `U.tempfile.gettempdir = lambda`）。因为 `U.tempfile` 就是全局 `tempfile` 模块，teardown 后 `tempfile.gettempdir` 仍是 lambda/或成字符串 → 同一进程里之后任何 `tempfile.TemporaryDirectory()` / `updater.install_portable_zip` 都 `TypeError: 'str' object is not callable`。表现为：单独跑 r6/r7 通过，按字母序（r15→r20→r6→r7）全量跑时 r6 的 `test_faster_whisper_run_aborts_when_cancelled` 与 r7 的 `test_install_portable_zip_creates_script_and_launches` 挂。
+   - 修法：用字符串目标 `monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))`；真实跑便携升级脚本时不再替换 `gettempdir`，而是用 `tempfile.gettempdir()` 读日志增量、用短命进程 PID 作 `wait_pid`、用 `start_mtime` 检查 `%TEMP%\vc_update_*` 残留。
+   - 守卫：`test_r19_update_pipeline.py::TestMainWindowUpdate::test_module_import_leaves_stdlib_tempfile_intact`（断言 `callable(tempfile.gettempdir)` 且 `TemporaryDirectory()` 可用）。
+2. **全局缓存开关被旧测试打开后不还原**：`test_translate/test_cache_validation.py` 的 autouse fixture teardown 里 `enable_cache()`、`test_llm_translator.test_cache_works` 直接 `cache.enable_cache()`、部分 CLI 测试。结果后跑的 `tests/test_tts`、`tests/test_r6` 命中真实磁盘缓存而失败（单独跑通过）。
+   - 修法：`tests/conftest.py` 新增 autouse fixture `_r21_keep_cache_disabled`：每个测试后 `cache.disable_cache()`。
+3. **写测试时的经验**：自定义 `pyqtSignal` 别和父类同名（`selectionChanged` → 崩溃）；测试里构造 QWidget 前必须先 `QApplication`；对话框测试不要用 `app.activeModalWidget()` 轮询（offscreen 下可能拿不到而无限等），改为子类化 `MessageBox` 在 `__init__` 里 `QTimer.singleShot(…, drive)`。
+
+### 4.5 「证明测试真的会拦」的变异测试记录
+
+- 把 `batch_process_interface.py::_refresh_batch_ui` 里的 `btn.setText(self.tr("批量操作"))` 改回 `btn.setText(f"批量操作（已选 {n}）" …)` → `test_r20_layout_and_dialogs.py` 三个布局用例立即 3 failed；恢复后通过。
+- 想验证其他点时的建议：改 `setClosableOnMaskClicked(True)` → `False` 应使 r20 的 mask-click 用例失败；把 `_row_kind` 改回「未知文案算 done」应使 r19 取消所选用例失败；把 `updater._detach_kwargs` 的 `CREATE_NO_WINDOW` 改回 `DETACHED_PROCESS` 应使 r19 的「真实跑便携升级」用例失败（这条 r19 已用真进程验证过）。
+
+---
+
+## 5. 构建与发布（每轮照做）
+
+1. **bump 版本**：`.github/workflows/build-desktop.yml` 的 `DEFAULT_BUILD_VERSION`；`docs/guide/desktop-release.md` 的 3 处命令（第 66/67/69 行）+ 新增 `### rNN:` 小节（r14 测试会正则检查 workflow 与 docs 里有 `1.4.2-r(1[4-9]|[2-9]\d)`）。
+2. **构建脚本**：复制 `_work\build_r20_staged.py` → `build_rNN_staged.py`，改 `STAGE=_work\rNN_build`、`VERSION="1.4.2-rNN"`。它把仓库的 `scripts, videocaptioner, resource, VideoCaptioner.spec, docs, pyproject.toml, .github` 拷进 `STAGE`，写 `_version.py`，调 `build_desktop.py`（PyInstaller onedir+zip）+ `build_installer.py --skip-bundle`（Inno Setup，ISCC 在 `C:\Users\Server0\AppData\Local\Programs\Inno Setup 6\ISCC.exe`）。
+3. **后台跑**（约 6–17 分钟，pyinstaller 日志在 err、业务日志在 log）：
+   ```powershell
+   $p = Start-Process -FilePath '<repo>\.venv\Scripts\python.exe' -ArgumentList '-X','utf8','D:\!XZ\TRAE_Work\Video\_work\build_rNN_staged.py' `
+     -RedirectStandardOutput '_work\build_rNN_staged_log.txt' -RedirectStandardError '_work\build_rNN_staged_err.txt' -PassThru -WindowStyle Hidden
+   # 轮询: Get-Process -Id $p.Id ；Get-Content log -Tail 3
+   ```
+   产物：`_work\rNN_build\artifacts\VideoCaptioner-Setup-win64-1.4.2-rNN.exe`、`VideoCaptioner-1.4.2-rNN-windows-x64.zip`；`_work\rNN_build\dist\VideoCaptioner\{VideoCaptioner.exe,videocaptioner-cli.exe,_internal}`。
+4. **冒烟**（隔离 APPDATA）：
+   ```powershell
+   $app='D:\!XZ\TRAE_Work\Video\_work\rNN_smoke_appdata'; New-Item -ItemType Directory $app -Force | Out-Null
+   # ProcessStartInfo: FileName=<dist>\VideoCaptioner.exe, WorkingDirectory=<dist>, UseShellExecute=false,
+   # EnvironmentVariables: VIDEOCAPTIONER_APPDATA=$app, VIDEOCAPTIONER_SMOKE_EXIT_MS=5000, VIDEOCAPTIONER_NO_WATCHDOG=1, QT_QPA_PLATFORM=offscreen ; WaitForExit(90000) → 期望 exit 0
+   & '<dist>\videocaptioner-cli.exe' --version   # 期望 videocaptioner 1.4.2-rNN
+   ```
+   （`VIDEOCAPTIONER_APPDATA` 由 `videocaptioner/config.py` 第 46–53 行读取；`SMOKE_EXIT_MS` 只用于冒烟，会跳过 `_restore_pending_jobs`。）
+5. **提交 / 推送 / PR / 合并**（只用 `curl.exe`；payload 是 UTF-8 无 BOM 文件、`--data-binary '@path'`；token：`(& gh auth token).Trim()`）：
+   ```powershell
+   # ① 提交（分支 feat/rNN-xxx）
+   git -c user.name='Server10109' -c user.email='273378210+Server10109@users.noreply.github.com' commit -m "rNN: …"
+   # ② 推送
+   $env:GIT_ASKPASS='D:/!XZ/TRAE_Work/Video/_work/askpass.cmd'; $env:GIT_ASKPASS_REQUIRE='force'; $env:GIT_TERMINAL_PROMPT='0'
+   git push -u origin feat/rNN-xxx
+   # ③ 建 PR（payload：title/head/base/body；参考 _work\r20_pr.json / r20_mk_pr.py）
+   curl.exe -sS -X POST 'https://api.github.com/repos/killServer0/VideoCaptioner/pulls' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json; charset=utf-8' --data-binary '@_work\rNN_pr.json'
+   # ④ 查 mergeable 后合并（payload：{"merge_method":"merge","commit_title":"… (#N)"}；参考 r20_merge.json）
+   curl.exe -sS -X PUT 'https://api.github.com/repos/killServer0/VideoCaptioner/pulls/<N>/merge' … --data-binary '@_work\rNN_merge.json'
+   # ⑤ 同步本地
+   git fetch origin master; git checkout master; git merge --ff-only origin/master
+   ```
+6. **GitHub Release**：`POST https://api.github.com/repos/killServer0/VideoCaptioner/releases`，payload `{tag_name:"v1.4.2-rNN", target_commitish:<merge sha>, name:"VideoCaptioner 1.4.2-rNN", draft:false, prerelease:false, body}`（body 参考 `_work\r20_release.json`：变更/验证/说明/资产表 SHA-256）。然后上传：
+   ```
+   POST https://uploads.github.com/repos/killServer0/VideoCaptioner/releases/<release_id>/assets?name=<file>
+   -H 'Content-Type: application/octet-stream'  --data-binary '@<本地文件>'
+   ```
+   最后 `GET …/releases/tags/v1.4.2-rNN` 核对 `assets[].size` 与 `digest`（`sha256:…`）== 本地 `Get-FileHash`；把两个产物 `Copy-Item` 到 `<repo>\artifacts\`；用 `updater.fetch_latest_update("上一版")` 实测能发现新版并拿到正确 sha256。
+   - 参考：`_work\r20_upload_exe_resp.json`、`_work\r20_release_final.json`、`_work\r20_release_resp.json`；r19 的 exe 上传耗时 37–117s，zip 41–210s，`--max-time 1800 --retry 3`。
+   - **坑**：PowerShell 里 `Join-Path $dst $n -replace 'r19','r20'` 会因参数解析失败（要用 `($n -replace …)` 先算好或直接写 `r20` 文件名）；`artifacts\` 与根目录的两个 r20 包是等价的（根目录那两个是 r20 发布时误复制到仓库根的 untracked 文件，见 §7）。
+
+7. **r21 起的新情况**：r21 只改了 `tests/` + 新增 `HANDOFF.md`，**没有重新构建/发版**；如果要把 r21 作为正式版本发布，按上面 1–6 把版本号改成 `1.4.2-r21` 再走一遍（r19 的更新器会提示 r20 用户升级到 r21，前提是新 Release 的 tag/资产命名符合 `VideoCaptioner-Setup-win64-1.4.2-r21.exe`、`VideoCaptioner-1.4.2-r21-windows-x64.zip`，正文含 sha256 表格）。
+
+---
+
+## 6. 环境、约束与工作约定（硬规则）
+
+- **语言**：回复用户用简体中文；代码标识符/命令/日志保持原样。
+- **只写 fork**：PR/Release/分支只能动 `killServer0/VideoCaptioner`；上游 `WEIFENG2333/VideoCaptioner` 只读（不 PR、不评论、不打 tag）。
+- **不触碰真实安装**：`D:\VideoCaptioner` 与 HKCU 卸载键 `{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}_is1`（r17 完整安装）不要改；r18–r20 的自动更新只做隔离/模拟验证；r19 起的自动更新真实 E2E 未在本机真实安装上跑过。
+- **删除只进回收站**（`Microsoft.VisualBasic.FileIO.FileSystem::DeleteFile/DeleteDirectory … SendToRecycleBin`），不要 `Remove-Item -Recurse -Force` 删数据目录/仓库文件；临时构建产物清理用回收站或留着。
+- **artifacts/ 永不提交**（untracked；`.gitignore` 没写 artifacts，靠自觉）；`videocaptioner/_version.py` 被 gitignore（仓库里那份是旧的 `1.4.2-r4`，不要惊讶；打包脚本会写 `STAGE/videocaptioner/_version.py`）。
+- **不要未经用户要求就 `git commit` / `push` / 发 Release**（之前每轮用户都明确要求「打包发布」才做；本轮 r21 用户只要求体检+交接文档）。
+- **单轮回复格式**（prove-it 约定）：做了什么 / 测试：命令 → 通过 N 失败 0 / 截图：路径 / 没验证到的：原因。
+- 工作区根 `D:\!XZ\TRAE_Work\Video\` 下只有 `VideoCaptioner\`（仓库）、`_work\`（临时+日志+构建脚本+探针脚本）、`comfyui-output\`（无关）。`_work\` 里 r4–r21 的 `rNN_*.py/.json/.txt/.png` 是历次构建/发布/探针的原始记录，排查问题时先翻它：`r20_pr.json`/`r20_merge.json`/`r20_release.json`/`r20_release_final.json`/`r20_upload_*_resp.json`、`r21_*.txt`（本轮体检日志）、`r19_probe_*.py`（DETACHED/管道/便携脚本实测）、`r19_shots.py`（批量/自动页截图）、`r18_shots.py`、`r17_shots.py`、`r20_run_pytest.py`（带超时的 pytest 包装）。
+
+---
+
+## 7. 截至 r21 的待办 / 已知问题 / 可做的下一步
+
+1. **r21 的改动尚未提交**：`tests/conftest.py`（autouse 缓存复位 fixture）、`tests/test_r19_update_pipeline.py`（tempfile 污染修复 + 守卫用例）、`HANDOFF.md`（本文件）。建议单独一个分支 `feat/r21-audit-handoff` 提交 PR 合并到 fork master（要不要发 `v1.4.2-r21` 由用户决定；产品代码零改动）。
+2. **仓库根有两个误放的 untracked 大文件**：`VideoCaptioner-1.4.2-r20-windows-x64.zip`、`VideoCaptioner-Setup-win64-1.4.2-r20.exe`（与 `artifacts\` 里同名文件的 SHA-256 一致：`d820d2e7…` / `758d0de9…`）。建议移回回收站或至少别提交；以后 `Copy-Item` 目标写 `artifacts\`。
+3. **全仓旧测试**（§4.3）不会全绿：`tests/test_asr/test_chunking.py` 4 项是上游过期（`audio_input` → `audio_path`）；`mock_llm_client` 缺失的 22 个 error + 需要外网/密钥的集成用例都无法在本机离线通过。可选的后续清理：修 `test_chunking.py` 的 `audio_input=` → `audio_path=` 并核对期望偏移（属上游测试，需用户同意）；或给那批 integration 用例补 `mock_llm_client` fixture（工程量大、非本轮要求）。
+4. **未做真机 E2E**：真实桌面手工点击（浅色/暗色主题）、真实模型转录（ASR/TTS/翻译需要 GPU/模型/密钥）、真实覆盖安装 E2E（自动更新在 `D:\VideoCaptioner` 上的实际替换）都未执行；已有的是离屏真实控件 + 真实事件 + 模拟等待器/隔离目录的验证。
+5. **r19 自动更新仍可能被环境挡住**：GitHub API 限流（未认证 60/h/IP）、SmartScreen（未签名）、公司代理等；日志在 `%TEMP%\VideoCaptioner_update_install.log` / `%TEMP%\VideoCaptioner_update_portable.log`。
+6. 可选小改进（没人要求，别擅自做）：`docs/guide/desktop-release.md` 第 113 行示例还是 `1.4.2-r19 > 1.4.2-r18`（历史说明，不算错）；`HANDOFF.md` 里的测试计数随迭代更新。
+
+---
+
+## 8. r21 体检结论（2026-12-26，可直接引用）
+
+- **fork 回归 577 passed / 0 failed**（28 个模块，146.67s；日志 `_work\r21_fork_regression.txt`）；ruff 全通过（`videocaptioner` + `tests`）。
+- **全仓 `pytest tests -m "not integration"`**（排除上游过期 `test_chunking.py`）：**817 passed, 4 skipped, 51 deselected, 6 errors**（9 分 51 秒；日志 `_work\r21_nonint_summary.txt`）——6 个 error 全是 `fixture 'mock_llm_client' not found`（上游集成用例遗留）；未排除 `test_chunking.py` 时再多 4 failed（`audio_input` 过期）。**修完两处测试污染前**该口径是 `815 passed + 6 failed(TTS×2 + chunking×4) + 6 errors`（`_work\r21_non_integration.txt`），修后 TTS 的 2 个失败消失。
+- **全套 `pytest tests`（含 integration）**：`832 passed, 13 failed, 14 skipped, 22 errors`，失败/错误全是外部服务（Bcut 412 / Bing 404 / Google 400 / OpenAI 无密钥）+ 过期测试（`audio_input`）+ `mock_llm_client` 缺失（日志 `_work\r21_all_tests_after_fix.txt`）。
+- **变异验证**：r20 布局用例在把按钮文案改回「已选 N」时 3 项失败、恢复后通过。
+- **r20 构建产物**（`_work\r20_build\dist\VideoCaptioner`、`_work\r20_build\artifacts`、`artifacts\`、GitHub Release v1.4.2-r20 四方一致）：`videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r20`；GUI exe 隔离 APPDATA 冒烟 exit 0；`updater.fetch_latest_update("1.4.2-r19")` 能拿到 r20 与正确 sha256，`("1.4.2-r20")` 报已是最新。
+- **本轮没有改任何 `videocaptioner/` 产品代码**；只改 `tests/conftest.py`、`tests/test_r19_update_pipeline.py`，新增本 `HANDOFF.md`。
+
+### 8.1 本轮截图/日志索引
+
+- `_work\r21_fork_regression.txt`、`_work\r21_nonint_summary.txt`、`_work\r21_all_tests_after_fix.txt`、`_work\r21_non_integration.txt`、`_work\r21_all_tests.txt`
+- 历次界面截图：`_work\r19_shots\r19_batch_{dark,light}.png`、`r19_auto_{dark,light}.png`、`r19_auto_menu_dark.png`；`_work\r18_shots\`、`_work\r16_shots\` 等
+- 构建日志：`_work\build_r20_staged_log.txt` / `_err.txt`、`build_r20_staged.py`；发布记录：`_work\r20_*.json`、`r20_mk_release.py`

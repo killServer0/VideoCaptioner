@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r20
-uv run python scripts/build_installer.py --version 1.4.2-r20 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r21
+uv run python scripts/build_installer.py --version 1.4.2-r21 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r20
+uv run python scripts/build_installer.py --version 1.4.2-r21
 ```
 
 Outputs:
@@ -242,6 +242,16 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
 - **GitHub 信息弹窗**（左下角 GitHub 入口的 `MessageBox`）：`setClosableOnMaskClicked(True)` —— 点击弹窗外的遮罩区域即可关闭，效果与打赏弹窗一致；点外部关闭时既不打开浏览器也不打开打赏框。「打赏作者」按钮单独记录是否被点击（只有点它才打开 `DonateDialog`），「打开 GitHub」仍打开 fork 仓库，Esc 仍可关闭。
 - **批量操作按钮文字固定**：按钮文字恒为 `批量操作`，不再随勾选数量变成 `批量操作（已选 N）` —— 顶栏的「全选 / 自动开始 / 暂停处理 / 开始处理」不再因为文字变长而被往后推，布局在勾选 0 个、部分、全选时保持完全一致。已选数量只写在按钮的 tooltip 里（`已勾选 N 个任务：…`）。
 - 新增测试：`tests/test_r20_layout_and_dialogs.py`（8 项：真实 `MessageBox` 上点外部/点内部/打赏作者/打开 GitHub/Esc 五种路径；批量页与自动批量页勾选 0→N→全选→清空过程中按钮文字、宽度与顶栏控件坐标完全不变）；同步更新 `tests/test_r19_selection_and_auto.py` 的按钮文案断言。
+
+### r21: 检查更新备用通道（GitHub API 限流/故障时自动改走 Releases 网页）+ 测试隔离修复
+
+- **检查更新不再只看 api.github.com**：未登录的 GitHub API 配额是每 IP 每小时 60 次（共享出口 IP 上会提前用尽），此前一旦 API 返回 403，设置页「检查更新」和启动检查就只会提示失败。现在 `updater.fetch_latest_update` 在 API 返回 403/429/5xx、连接失败、超时或非 JSON 时**自动回退**到不依赖 API 的 Releases 网页通道：
+  - `https://github.com/killServer0/VideoCaptioner/releases/latest`（302 → `/releases/tag/<tag>`）确定最新正式版 tag；失败时取 `releases.atom` 第一条；
+  - `releases/expanded_assets/<tag>` 解析资产名、下载直链、大小与 `sha256:` digest；`releases.atom` 提供更新说明（HTML → 纯文本）。
+  - 版本比较（含 `-rN`）、`pick_asset`（Setup.exe 优先）、sha256 解析（正文优先、否则 asset digest）与下载校验全部沿用 API 通道的同一套代码；下载地址仍是 `github.com/.../releases/download/...`，下载时不做 API 调用。两条通道都失败时才报错，并同时给出两个原因。
+  - 新增测试 `tests/test_r21_update_fallback.py`（21 项）：API 成功不走网页；API 403/429/502/URLError/Timeout/非 JSON 六种失败都能回退并发现新版；网页通道的「已是最新 / 旧版 / 无安装包 / 仅便携 zip / 正文 sha 优先 / digest 校验下载 / 两通道都挂」等路径；以及 atom 与 expanded_assets 解析器。
+- **测试隔离修复（r21 审计）**：`tests/test_r19_update_pipeline.py` 曾直接给全局 `tempfile.gettempdir` 赋 lambda 且不还原，导致按字母序整目录跑时后面的 r6/r7 用例 `TypeError: 'str' object is not callable`；改为 `monkeypatch.setattr("tempfile.gettempdir", …)` 并新增守卫用例。`tests/conftest.py` 新增 autouse fixture：每个测试后强制 `cache.disable_cache()`，避免旧用例打开全局缓存开关导致后面的 TTS 用例误失败。
+- 新增 `HANDOFF.md`：项目交接文档（现状、架构、r4–r21 迭代、测试口径、构建发布 SOP、踩坑与待办）。
 
 ## CI and releases
 
