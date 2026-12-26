@@ -436,10 +436,12 @@ class MainWindow(FluentWindow):
                             page_obj.refresh_stats()
                         except Exception:  # noqa: BLE001
                             pass
-                    restored += added
-                    if added or missing:
-                        label = "自动批量处理"
-                        rows.append(f"{label}：{added} 个任务已恢复到列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
+                    # r24：新版本启动时自动批量页的 scan_now 可能已经先把同一批文件重新扫进列表（行已存在），
+                    # 这些任务同样算「更新后仍在列表里」，否则 added=0 会让提示整段消失（r22 真机实测到的静默）。
+                    present = sum(1 for p in paths if page_obj._find_row(p) >= 0)
+                    restored += present
+                    if present or missing:
+                        rows.append(f"自动批量处理：{present} 个任务仍在列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
                 except Exception:  # noqa: BLE001
                     logger.exception("恢复自动批量任务失败")
             elif source == "batch":
@@ -459,9 +461,10 @@ class MainWindow(FluentWindow):
                         if page_obj._find_row(p) < 0:
                             page_obj.add_task_to_table(p)
                             added += 1
-                    restored += added
-                    if added or missing:
-                        rows.append(f"批量处理：{added} 个任务已恢复到列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
+                    present = sum(1 for p in paths if page_obj._find_row(p) >= 0)
+                    restored += present
+                    if present or missing:
+                        rows.append(f"批量处理：{present} 个任务仍在列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
                 except Exception:  # noqa: BLE001
                     logger.exception("恢复批量任务失败")
         try:

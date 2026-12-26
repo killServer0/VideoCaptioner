@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r23
-uv run python scripts/build_installer.py --version 1.4.2-r23 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r24
+uv run python scripts/build_installer.py --version 1.4.2-r24 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r23
+uv run python scripts/build_installer.py --version 1.4.2-r24
 ```
 
 Outputs:
@@ -282,6 +282,17 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
   - 新并行下载（`download_update` 直接调用真实资产）：**44.4 秒** 下完 212,198,951 B（平均 **4,665 KB/s ≈ 4.6 MB/s**，约为旧单连接峰值的 5 倍、抖动时的百倍），sha256 `c582e755…` 校验通过。
 - **测试**：`tests/test_r23_fast_download.py` 13 项（真实本地 `ThreadingHTTPServer`，不 mock urllib）：并行下载逐字节正确（分片首尾相接、无空洞重叠、进度单调到 100）；下载期间 `is_downloading_update()` 为真；第一个分片被拦腰截断后从已写入偏移续传（检查第二次 Range 起点）；服务器不支持 Range 自动退回单连接；持续 500 错误时抛错且不留下目标文件；sha256 不符拒绝并保留 `.part`；下载途中 ETag 变化被拒；分片大于文件时单分片正确；中途取消及时停止不产生目标文件；进度消息含速度与连接数；真实 Release 资产 `Range` 探测（无网络时跳过）。
 - 说明：未改安装/等待器/退出恢复链路（沿用 r19–r22）；分片并行只对 `download_update` 生效，`UpdateDialog` 的进度、取消、`稍后`/关闭限制不变。
+
+### r24: 更新后任务恢复的提示修复（r22 真机验证发现）
+
+- **问题**：r22→r23 真机应用内升级时日志显示 已保存恢复快照（233 个未完成任务），但新版本 r23 启动后**没有任何「已恢复更新前的任务」提示**，恢复日志也没有。定位：新版本启动时 AutoBatchInterface.__init__ 的 QTimer.singleShot(0, self.scan_now) 比 MainWindow._restore_pending_jobs 先执行，自动批量页先把同一批文件重新扫进列表（_find_row(path) >= 0）；随后 _restore_update_resume() 里 if page_obj._find_row(p) < 0: add... 一个都没加 → dded = 0 → 
+estored = 0 → 提前 return：不显示 InfoBar、不写恢复日志（快照已被消费删除）。批量处理页列表为空时 dd_task_to_table 正常，此问题只影响「新版本启动时列表里已经有同一路径」的情况（自动批量页扫描是典型）。
+- **修复**（main_window.py::_restore_update_resume）：每个来源页在补加缺失行后，按「路径当前仍在列表里（_find_row >= 0）的数量」计入 
+estored（present），不再只看本次新增的 dded；提示/日志/返回行为不变（仍不自动开跑，仅提示）。自动批量页提示文案从「已恢复到列表」改为「仍在列表」（因为扫描已列出的行无需再加）。
+- **验证**：
+  - 新增 	ests/test_r22_taskbar_toggle.py::TestMainWindowUpdateSnapshotAndRestore::test_restore_counts_rows_already_present_and_still_notifies：两行预先存在（模拟 scan_now 先跑）→ 不重复加行、恢复计数 2、显示 InfoBar、快照被消费。
+  - 真机复现：r22→r23 升级后提示缺失（证据 _work\r23_e2e\：更新前日志 已保存恢复快照（233 个未完成任务），r23 启动后只有 自动读取到 233 个未处理视频，无恢复日志/提示）。
+  - 修复后用 **r23 冻结版 exe + 隔离 APPDATA**（预置 jobs/update_resume.json，其中自动页路径已被 scan_now 列出）启动：pp.log 出现 更新后已把 3 个未完成任务恢复到列表（等待手动继续或自动开始），截图 _work\r23_e2e\r23_06_iso_restore_attempt.png 显示页面顶部绿色常驻提示「已恢复更新前的任务 — 更新前有 3 个任务尚未处理完，已恢复到任务列表（尚未自动开始；点「开始处理」或托盘右键「开始」继续）。」；重新打包 r24 后真机 r23→r24 升级再次验证该提示出现（见 §11）。
 
 ## CI and releases
 

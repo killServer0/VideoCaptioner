@@ -664,3 +664,52 @@ class TestMainWindowUpdateSnapshotAndRestore:
         h = _host()
         h._restore_update_resume()  # 不抛异常
         assert getattr(h, "_update_resume_pending", None) is None
+
+    def test_restore_counts_rows_already_present_and_still_notifies(self, isolated_appdata, tmp_path):
+        """r24：新版本启动时扫描可能已把同一批文件加回列表（行已存在）——仍应计数并显示恢复提示，不能静默。"""
+        from videocaptioner.core.utils import job_journal as jj
+
+        f1 = tmp_path / "already1.mp4"
+        f2 = tmp_path / "already2.mp4"
+        f1.write_bytes(b"v")
+        f2.write_bytes(b"v")
+        jj.save_update_resume([{"source": "auto", "paths": [str(f1), str(f2)], "batch_type": ""}])
+        h = _host()
+        rows = [str(f1), str(f2)]  # 扫描已把它们列出来了
+
+        class _Page(_FakePage):
+            def __init__(self):
+                super().__init__()
+                self.task_type_combo = type("C", (), {"currentText": lambda self: ""})()
+
+            def _find_row(self, p):
+                return rows.index(p) if p in rows else -1
+
+            def add_task_to_table(self, p):
+                rows.append(p)
+
+            def refresh_stats(self):
+                pass
+
+        h.autoBatchInterface = _Page()
+        h.batchProcessInterface = _Page()
+        h.switchTo = lambda page: None
+        import videocaptioner.ui.view.main_window as mw
+
+        infos = []
+
+        class _FakeInfoBar:
+            @staticmethod
+            def success(**kw):
+                infos.append(kw)
+
+        orig = mw.InfoBar
+        try:
+            mw.InfoBar = _FakeInfoBar
+            h._restore_update_resume()
+        finally:
+            mw.InfoBar = orig
+        assert rows == [str(f1), str(f2)]  # 不重复加行
+        assert infos and infos[0]["title"] == "已恢复更新前的任务" and "2 个" in infos[0]["content"]
+        assert jj.load_update_resume() is None
+        assert h._update_resume_pending.get("restored") == 2
