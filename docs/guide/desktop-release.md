@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r21
-uv run python scripts/build_installer.py --version 1.4.2-r21 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r23
+uv run python scripts/build_installer.py --version 1.4.2-r23 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r21
+uv run python scripts/build_installer.py --version 1.4.2-r23
 ```
 
 Outputs:
@@ -265,6 +265,23 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
   - 新版本首次启动 `_restore_pending_jobs` 先读快照：把仍存在的文件加回各自页面（不自动开跑；批量页同时恢复任务类型），清掉快照，切到对应页面并显示常驻 InfoBar「已恢复更新前的任务…点「开始处理」或托盘右键「开始」继续」；磁盘上已不存在的文件跳过并计数。若有恢复任务则不再执行旧的崩溃续跑（避免重复入队）。自动批量处理页若勾了「自动开始」，扫描后会自动开跑（与页面语义一致）。
   - `updater.download_update` 用 `_DOWNLOADING_COUNT` 暴露 `is_downloading_update()`，并保留原下载逻辑在 `_download_update_inner`。
 - **测试**：`tests/test_r22_taskbar_toggle.py` 24 项：托盘 tooltip 只有软件名 / 菜单三项顺序 / 状态切换文字与图标像素（PLAY vs PAUSE）；调度器 `processing_active` True→False（全部完成）、暂停→False、恢复→True、stop_all→False；批量页/自动页 `tray_toggle` 真实按钮驱动（开始→暂停→恢复→完成；自动开始开启时托盘点暂停先关自动开始再暂停；无任务返回 none）；主窗口路由（有任务暂停在跑的页面、空闲开始有等待的页面、都没有则给提示并切换页面）；`update_busy_state` 0/1/2/3；快照写读清、旧签名、坏文件；`_save_update_resume_snapshot` 收集两页；`_restore_update_resume` 恢复行不自动开跑、跳过缺失文件、消费快照、InfoBar 提示。同步更新 `test_r7_model_picker.py::TestTrayIcon` 与 `test_r19_update_pipeline.py` 的 `show_for` / `_show_update_dialog` 假实现签名。
+
+### r23: 更新包下载加速（4 连接分片 + 断线续传 + 重试 + 进度显示速度）
+
+- **问题**：r21/r22 真机升级时 212 MB 安装包单连接下载在出口网络抖动时一度掉到 0–50 KB/s，全程约 4.5 分钟（网速恢复后单连接约 0.87 MB/s，本机实测）。
+- **改法**（`videocaptioner/core/update/updater.py`，`download_update` 内部新增 `_download_with_acceleration`）：
+  1. 先发 `Range: bytes=0-0` 探测：返回 `206` + `Content-Range: bytes 0-0/<total>` 且总大小 ≥ 4 MB 时启用分片并行（GitHub Release 资产直链 `release-assets.githubusercontent.com` 实测支持）；
+  2. `DOWNLOAD_CONNECTIONS = 4` 条线程，每条用独立的 `urlopen(Range: bytes=start-end)` 下载 `DOWNLOAD_SEGMENT_BYTES = 8 MB` 分片，写入预分配文件 `*.dlpart` 的对应偏移（各线程独立 `r+b` 句柄 + `seek`）；进度按已写入总字节上报（`正在下载 …（42%，3.1 MB/s，4 个连接并行）`），节流为每 1% 一次，100% 留给 sha256 校验通过后的「下载完成」；
+  3. **断线续传**：单个分片的连接被掐断/读超时（`DOWNLOAD_READ_TIMEOUT = 20s`）/返回长度不足时，只重连该分片，请求头 `Range: bytes=<已写入到的偏移>-<分片末尾>`；最多 `DOWNLOAD_MAX_ATTEMPTS = 4` 次（退避 `DOWNLOAD_RETRY_BACKOFF * 第几次`，封顶 5s）。其它分片不受影响；
+  4. **ETag/Last-Modified 校验**：探测阶段记下 `ETag`（或 `Last-Modified`），每个分片响应若带不同的 `ETag` 直接报错（文件在下载过程中被替换时不会把两版拼在一起）；`Content-Range` 的起点/总长不符预期一律当作协议异常；
+  5. **回退**：服务器忽略 Range（返回 200）或总大小 < 4 MB → 走原来的单连接 `_download_update_inner`；分片阶段遇到 `_RangeUnsupported` 会丢弃 `*.dlpart` 再退回单连接；
+  6. **校验不变**：分片拼完后仍检查总大小、HTML 伪装、`sha256`（`info.sha256` 非空时），全部通过才 `os.replace` 成最终文件名；失败/取消把 `*.dlpart` 改名为 `.part` 留证（不永久删除），抛 `ConnectionError`/`ValueError`/`RuntimeError("已取消")`；
+  7. `is_downloading_update()` 仍覆盖整个 `download_update`（含并行阶段）；取消（`cancel()` 为真）在每个读块循环里检查，并行下载中途取消会尽快停掉所有连接。
+- **真机实测**（同一台机器、同一出口、同一个 212,198,951 B 的 r22 安装包、同一时段）：
+  - 旧单连接（真机 r22→r23 之外的历史数据）：0.87 MB/s 峰值，曾降至 0–50 KB/s，全程约 4.5 分钟；
+  - 新并行下载（`download_update` 直接调用真实资产）：**44.4 秒** 下完 212,198,951 B（平均 **4,665 KB/s ≈ 4.6 MB/s**，约为旧单连接峰值的 5 倍、抖动时的百倍），sha256 `c582e755…` 校验通过。
+- **测试**：`tests/test_r23_fast_download.py` 13 项（真实本地 `ThreadingHTTPServer`，不 mock urllib）：并行下载逐字节正确（分片首尾相接、无空洞重叠、进度单调到 100）；下载期间 `is_downloading_update()` 为真；第一个分片被拦腰截断后从已写入偏移续传（检查第二次 Range 起点）；服务器不支持 Range 自动退回单连接；持续 500 错误时抛错且不留下目标文件；sha256 不符拒绝并保留 `.part`；下载途中 ETag 变化被拒；分片大于文件时单分片正确；中途取消及时停止不产生目标文件；进度消息含速度与连接数；真实 Release 资产 `Range` 探测（无网络时跳过）。
+- 说明：未改安装/等待器/退出恢复链路（沿用 r19–r22）；分片并行只对 `download_update` 生效，`UpdateDialog` 的进度、取消、`稍后`/关闭限制不变。
 
 ## CI and releases
 
