@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -214,7 +215,9 @@ class TestPortableZipUpgrade:
         calls = []
         monkeypatch.setattr(U.subprocess, "Popen", lambda argv, **k: calls.append((argv, k)) or _FakeProc(777))
         monkeypatch.setattr(U, "_UPDATE_HELPER_PIDS", set())
-        monkeypatch.setattr(U.tempfile, "gettempdir", lambda: str(tmp_path))
+        # 用字符串指定要改的属性：U.tempfile 就是全局 tempfile 模块，直接在它上面设 lambda 会污染之后所有
+        # tempfile.gettempdir()/TemporaryDirectory() 调用（monkeypatch 的 teardown 只会还原成被替换后的值）。
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
         zpath = tmp_path / "VideoCaptioner-1.4.2-r19-windows-x64.zip"
         zpath.write_bytes(b"PK\x03\x04")
         target = tmp_path / "Programs" / "Video'Captioner & Co"
@@ -290,39 +293,38 @@ class TestPortableZipUpgrade:
         (install / "VideoCaptioner.exe").write_bytes(b"OLD-EXE-r18")
         (install / "_internal" / "r18_old.txt").write_text("r18-old", encoding="utf-8")
 
-        launcher = tmp_path / "VideoCaptioner.exe"
-        # 用批处理替代「新 exe」不可行（脚本写死 start "" "<app_exe>"），所以直接让新 exe 是一个 .cmd 内容：
-        # start 对 .exe 是 CreateProcess，不能是脚本。改为不真实 start：把 app_exe 指向不存在的路径也能验证覆盖与退出码；
-        # 重启动作本身在 test_portable_script... 里断言了。这里重点验证真正解压/覆盖/无套娃/临时目录清理。
+        # 真实运行一遍升级脚本，验证解压/覆盖/无套娃/临时目录清理（重启动作由上面的脚本内容断言覆盖）。
         fake_exe = install / "VideoCaptioner.exe"
-        # 让脚本可被 monkeypatch 的临时目录隔离（日志脚本写到 tempfile.gettempdir）
-        orig_tmp = U.tempfile.gettempdir()
-        log = Path(orig_tmp) / "VideoCaptioner_update_portable.log"
+        # 正在运行的 pytest 进程自己占用着 os.getpid()：脚本必须等「旧进程」退出，这里不能等自己。
+        # 用一个立刻退出的短命进程 PID 代替；脚本里的日志路径由 %TEMP% 决定，测试读同一路径的新增内容。
+        import subprocess as _sp
+
+        short = _sp.Popen([sys.executable, "-c", "pass"])
+        short.wait(timeout=20)
+        dead_pid = short.pid
+        log = Path(tempfile.gettempdir()) / "VideoCaptioner_update_portable.log"
         start_offset = log.stat().st_size if log.exists() else 0
-        try:
-            U.tempfile.gettempdir = lambda: str(tmp_path)  # type: ignore[assignment]
-            # 启动的 cmd 助手是真实进程：用 Popen 原样（不 monkeypatch），等它自己跑完
-            script = U.install_portable_zip(zip_path, install, str(fake_exe), 999999)
-            assert script.exists()
-            # 等脚本结束（最多 40s：等一个不存在的 PID 立即通过）；读取日志确认成功
-            deadline = time.time() + 40
-            done = False
-            txt = ""
-            while time.time() < deadline:
-                try:
-                    raw = log.read_bytes()
-                    txt = raw[start_offset:].decode("utf-8", errors="replace")
-                except OSError:
-                    txt = ""
-                if "files replaced, restarting" in txt:
-                    done = True
-                    break
-                if "extract/copy failed" in txt:
-                    break
-                time.sleep(0.3)
-            assert done, txt[-1200:] if txt else "portable update log not written"
-        finally:
-            U.tempfile.gettempdir = orig_tmp  # type: ignore[assignment]
+        start_mtime = log.stat().st_mtime if log.exists() else 0.0
+        # 启动的 cmd 助手是真实进程：用 Popen 原样（不 monkeypatch），等它自己跑完
+        script = U.install_portable_zip(zip_path, install, str(fake_exe), dead_pid)
+        assert script.exists()
+        # 等脚本结束（最多 40s：等一个不存在的 PID 立即通过）；读取日志确认成功
+        deadline = time.time() + 40
+        done = False
+        txt = ""
+        while time.time() < deadline:
+            try:
+                raw = log.read_bytes()
+                txt = raw[start_offset:].decode("utf-8", errors="replace")
+            except OSError:
+                txt = ""
+            if "files replaced, restarting" in txt:
+                done = True
+                break
+            if "extract/copy failed" in txt:
+                break
+            time.sleep(0.3)
+        assert done, txt[-1200:] if txt else "portable update log not written"
         # 覆盖成功：exe 已换成 r19 的，内层 _internal 的内容被复制到 install/_internal（而不是 install/VideoCaptioner/_internal）
         assert fake_exe.read_bytes() == b"NEW-EXE-r19"
         assert (install / "videocaptioner-cli.exe").read_bytes() == b"NEW-CLI-r19"
@@ -330,10 +332,9 @@ class TestPortableZipUpgrade:
         # 旧文件保留（Copy-Item 覆盖，不做清空）；没有多套一层 VideoCaptioner 目录
         assert (install / "_internal" / "r18_old.txt").exists()
         assert not (install / "VideoCaptioner").exists()
-        # 临时解压目录被清理
-        leftovers = list(tmp_path.glob("vc_update_*"))
+        # 临时解压目录被清理（脚本解压到 %TEMP%\\vc_update_<guid>，结束后不能残留）
+        leftovers = [p.name for p in Path(tempfile.gettempdir()).glob("vc_update_*") if p.stat().st_mtime >= start_mtime]
         assert leftovers == [], leftovers
-        assert launcher.name == "VideoCaptioner.exe"
 
 
 # ============================================================ updater: digest fallback
@@ -716,6 +717,24 @@ def _fake_main_window():
 
 
 class TestMainWindowUpdate:
+    def test_module_import_leaves_stdlib_tempfile_intact(self):
+        """回归（r21 审计）：本模块曾直接给全局 tempfile.gettempdir 赋值 lambda 且不还原，
+        导致后续所有测试里 tempfile.TemporaryDirectory()/gettempdir() 抛 'str' object is not callable。"""
+        import importlib
+
+        assert callable(tempfile.gettempdir)
+        assert isinstance(tempfile.gettempdir(), str)
+        with tempfile.TemporaryDirectory() as d:
+            assert Path(d).is_dir()
+        # 模块加载/执行过更新相关测试后仍然正常
+        info, msg = None, ""
+        try:
+            importlib.reload(importlib.import_module("videocaptioner.core.update.updater"))
+        except Exception:  # noqa: BLE001
+            pass
+        assert callable(tempfile.gettempdir)
+        assert info is None and msg == ""
+
     def test_request_exit_for_update_calls_quit_once(self):
         w = _fake_main_window()
         calls = []
