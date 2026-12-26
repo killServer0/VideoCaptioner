@@ -253,6 +253,19 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
 - **测试隔离修复（r21 审计）**：`tests/test_r19_update_pipeline.py` 曾直接给全局 `tempfile.gettempdir` 赋 lambda 且不还原，导致按字母序整目录跑时后面的 r6/r7 用例 `TypeError: 'str' object is not callable`；改为 `monkeypatch.setattr("tempfile.gettempdir", …)` 并新增守卫用例。`tests/conftest.py` 新增 autouse fixture：每个测试后强制 `cache.disable_cache()`，避免旧用例打开全局缓存开关导致后面的 TTS 用例误失败。
 - 新增 `HANDOFF.md`：项目交接文档（现状、架构、r4–r21 迭代、测试口径、构建发布 SOP、踩坑与待办）。
 
+### r22: 托盘悬停只显示软件名 + 任务栏/托盘右键「开始·暂停」 + 更新时任务保护（暂停保存 → 重开恢复）
+
+- **托盘悬停提示只显示 `VideoCaptioner`**：去掉了原来的长说明「（关闭窗口后仍在此运行，右键「退出」才真正关闭）」。`TrayIcon.__init__` 里 `setToolTip(self.tr("VideoCaptioner"))`，之后不再改动。
+- **开始 / 暂停 按钮**（托盘右键菜单 `TrayIcon.toggleAction`）：菜单顺序为 `显示主窗口 / 开始(或暂停) / 退出 VideoCaptioner`。`BatchProcessThread.has_active_work()`（有 RUNNING 任务，或「开始处理」后仍在排队/等重试且调度器在跑）为真时显示「暂停」+ 暂停图标，否则显示「开始」+ 播放图标；调度器新增 `processing_active(bool)` 信号（只在变化时 emit），主窗口 `on_processing_active_changed` 汇总批量处理页与自动批量处理页后调用 `TrayIcon.set_processing_running()`。点击 `toggleRequested` → `MainWindow.on_tray_toggle()`：有任务在跑 → 让在跑的页面 `pause_processing()`（暂停不是取消，等待中保持排队）；没有任务在跑 → 交给有等待中/已暂停任务的页面 `start_all_tasks()`（自动批量处理页在自动开始开启时托盘点暂停会先关掉自动开始再暂停）；都没有任务 → 切到批量处理页给出原有提示。
+- **更新时的任务保护（r22）**：
+  - 打开更新框前用 `MainWindow.update_busy_state()` 预检（有任务在跑 / 正在下载），更新框 `hintLabel` 显示「有 N 个任务正在处理 → 点立即更新会先暂停、保存，新版本启动后恢复到列表」；启动时新版提示 `onNewVersion` 同样附上这段说明。
+  - `UpdateDialog`：新增 `busy_probe`/`hint` 参数；下载/安装线程运行期间（`_UpdateWorker.busy` 信号）`稍后` 置灰、`reject()`（Esc / 点外部）与 `closeEvent`（标题栏 ×）都被忽略并提示「正在下载更新，请稍候」；此时点击关闭不会再问确认（已经在更新）。
+  - 还没开始下载时点关闭：若有任务在跑或正在下载 → 弹出 `QMessageBox`「任务正在运行」：`返回`（默认，留在更新框、什么都不打断）/ `关闭更新窗口`（任务继续、更新不进行）。
+  - 退出以安装更新时（`request_exit_for_update → quit_from_tray`，在 `stop_all` 之前）把两个批量页里未完成（处理中/等待中/已暂停）的任务写入 `jobs/update_resume.json`（`job_journal.save_update_resume/load_update_resume/clear_update_resume`，原子写）；然后照旧 `quit_from_tray()` 停任务、标记 clean_exit、退出 → 等待器静默安装 → 重启。**正在跑的任务在最近检查点停下并从头重新排队（已暂停任务的语义），不是断点续传**；日志写 cancelled 不算 running，不会触发看门狗崩溃续跑。
+  - 新版本首次启动 `_restore_pending_jobs` 先读快照：把仍存在的文件加回各自页面（不自动开跑；批量页同时恢复任务类型），清掉快照，切到对应页面并显示常驻 InfoBar「已恢复更新前的任务…点「开始处理」或托盘右键「开始」继续」；磁盘上已不存在的文件跳过并计数。若有恢复任务则不再执行旧的崩溃续跑（避免重复入队）。自动批量处理页若勾了「自动开始」，扫描后会自动开跑（与页面语义一致）。
+  - `updater.download_update` 用 `_DOWNLOADING_COUNT` 暴露 `is_downloading_update()`，并保留原下载逻辑在 `_download_update_inner`。
+- **测试**：`tests/test_r22_taskbar_toggle.py` 24 项：托盘 tooltip 只有软件名 / 菜单三项顺序 / 状态切换文字与图标像素（PLAY vs PAUSE）；调度器 `processing_active` True→False（全部完成）、暂停→False、恢复→True、stop_all→False；批量页/自动页 `tray_toggle` 真实按钮驱动（开始→暂停→恢复→完成；自动开始开启时托盘点暂停先关自动开始再暂停；无任务返回 none）；主窗口路由（有任务暂停在跑的页面、空闲开始有等待的页面、都没有则给提示并切换页面）；`update_busy_state` 0/1/2/3；快照写读清、旧签名、坏文件；`_save_update_resume_snapshot` 收集两页；`_restore_update_resume` 恢复行不自动开跑、跳过缺失文件、消费快照、InfoBar 提示。同步更新 `test_r7_model_picker.py::TestTrayIcon` 与 `test_r19_update_pipeline.py` 的 `show_for` / `_show_update_dialog` 假实现签名。
+
 ## CI and releases
 
 `.github/workflows/build-desktop.yml` builds on:

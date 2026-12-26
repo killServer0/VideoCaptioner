@@ -129,6 +129,8 @@ class BatchProcessThread(QThread):
     task_paused = pyqtSignal(str)  # r18: file_path —— 任务已暂停（线程已停止，可被恢复）
     pause_changed = pyqtSignal(bool)  # r18: True=已暂停（调度器不再派发新任务）；False=已恢复
     concurrency_changed = pyqtSignal(int)  # 生效中的并发数
+    # r22：处理状态变化（有任务正在跑 ⇄ 没有任务在跑/全部停下）——供任务栏托盘菜单「开始/暂停」切换文字
+    processing_active = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -159,6 +161,7 @@ class BatchProcessThread(QThread):
         self._paused = False
         self._pausing = False  # 正在暂停过程中（等待运行中的线程停下来）
         self._pausing_tasks: List[BatchTask] = []  # 正在等待退出的暂停任务（区别于用户取消）
+        self._active_reported: bool = False  # r22：上次 emit 给界面的 processing_active 值
 
     def enable_ledger(self, enabled: bool = True, source: str = "batch") -> None:
         """打开/关闭成功任务写入已处理视频记录表，并设置来源标记（batch / auto）。"""
@@ -314,11 +317,34 @@ class BatchProcessThread(QThread):
             tasks = list(self.current_tasks.values())
         return sum(1 for t in tasks if t.is_running())
 
+    # ---------------- r22：处理状态（任务栏托盘「开始/暂停」按钮用） ----------------
+
+    def has_active_work(self) -> bool:
+        """是否有任务真的在跑：有 RUNNING 任务，或处在「开始处理」后尚未全部停下的阶段（含等待派发/重试等待）。
+
+        已暂停（is_paused）或全部完成/失败/取消/清空 → False，此时托盘菜单显示「开始」。
+        """
+        if self._paused or self._pausing:
+            return False
+        with self._lock:
+            tasks = list(self.current_tasks.values())
+            pending = bool(self._pending) or bool(self._retry_queue)
+        if any(t.status == BatchTaskStatus.RUNNING for t in tasks):
+            return True
+        return pending and bool(self.is_running or self.isRunning())
+
+    def _emit_processing_active(self) -> None:
+        active = self.has_active_work()
+        if active != self._active_reported:
+            self._active_reported = active
+            self.processing_active.emit(active)
+
     def _tick(self) -> None:
         try:
             self._prune_threads()
             self._check_cancel_timeouts()
             self._finish_pausing_tasks()
+            self._emit_processing_active()
             if self._paused or self._pausing:
                 # r18：暂停中/已暂停：不派发新任务、不派发重试（运行中的任务由 _finish_pausing_tasks 收尾）
                 return
@@ -1019,6 +1045,8 @@ class BatchProcessThread(QThread):
         if pending_exists or running:
             self._ensure_started()
         self.pause_changed.emit(False)
+        self._active_reported = False
+        self._emit_processing_active()
         return requeued
 
     # ---------------- 对外操作 ----------------
@@ -1091,3 +1119,5 @@ class BatchProcessThread(QThread):
         with self._lock:
             self.current_tasks.clear()
         self._quitting = False
+        self._active_reported = False
+        self.processing_active.emit(False)

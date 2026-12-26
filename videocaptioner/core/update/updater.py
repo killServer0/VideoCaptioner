@@ -70,6 +70,15 @@ _VERSION_CORE = re.compile(r"(\d+(?:\.\d+)*)(?:[-_.]?r(\d+))?", re.IGNORECASE)
 # 否则会在 atexit 的 MainWindow.stop() 里把刚要等旧进程退出的助手一起杀掉，更新永远装不上。
 _UPDATE_HELPER_PIDS: set = set()
 
+# r22：此刻本进程是否有一段下载在进行（供主窗口/更新框判断「关闭会不会打断下载」）。
+# download_update 进入时置位、结束时复位（finally）；不参与任何联网/安装逻辑。
+_DOWNLOADING_COUNT = 0
+
+
+def is_downloading_update() -> bool:
+    """是否有更新包正在下载（r22）。"""
+    return _DOWNLOADING_COUNT > 0
+
 
 def update_helper_pids() -> set:
     """当前进程启动过的更新助手 PID 集合（供退出清理跳过）。"""
@@ -519,6 +528,20 @@ def download_update(
     dest = dest_dir / info.asset_name
     if not info.asset_url:
         raise ValueError("没有下载地址（asset_url 为空）")
+    global _DOWNLOADING_COUNT
+    _DOWNLOADING_COUNT += 1
+    try:
+        return _download_update_inner(info, dest, progress=progress, cancel=cancel)
+    finally:
+        _DOWNLOADING_COUNT = max(0, _DOWNLOADING_COUNT - 1)
+
+
+def _download_update_inner(
+    info: UpdateInfo,
+    dest: Path,
+    progress: Optional[Callable[[int, str], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+) -> Path:
     req = urllib.request.Request(
         info.asset_url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
@@ -884,5 +907,6 @@ __all__ = [
     "install_portable_zip",
     "update_from_source",
     "release_download_dir",
+    "is_downloading_update",
     "shutil",
 ]

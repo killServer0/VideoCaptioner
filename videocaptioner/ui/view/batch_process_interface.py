@@ -483,6 +483,11 @@ class BatchProcessInterface(QWidget):
         self.batch_thread.task_paused.connect(self.on_task_paused)
         self.batch_thread.pause_changed.connect(self.on_pause_changed)
         self.batch_thread.concurrency_changed.connect(self.on_concurrency_changed)
+        # r22：处理状态变化（有任务在跑 ⇄ 空闲/已暂停）→ 通知托盘菜单「开始/暂停」
+        try:
+            self.batch_thread.processing_active.connect(self.on_processing_active_changed)
+        except Exception:  # noqa: BLE001 - 极简替身线程没有该信号时忽略
+            logger.debug("批量线程没有 processing_active 信号，跳过连接", exc_info=True)
 
         # 表格右键菜单
         self.task_table.setContextMenuPolicy(Qt.CustomContextMenu)  # type: ignore
@@ -832,6 +837,73 @@ class BatchProcessInterface(QWidget):
         """调度器暂停状态变化（pause_all / resume_all 发出）。"""
         self._paused = bool(paused)
         self._refresh_pause_ui()
+
+    # ------------------------------------------------------------------ r22：托盘「开始 / 暂停」支持
+
+    def on_processing_active_changed(self, active: bool):
+        """调度器报告「有任务真的在跑 / 已停下」。刷新本页按钮文字并通知主窗口更新托盘菜单。"""
+        self._refresh_pause_ui()
+        hook = getattr(self, "_after_processing_active_changed", None)
+        if callable(hook):
+            try:
+                hook(bool(active))
+            except Exception:  # noqa: BLE001
+                logger.exception("处理状态变化回调失败")
+
+    def tray_toggle_supported(self) -> bool:
+        """r22：本页能否被托盘菜单「开始 / 暂停」驱动（默认可以；子类可按需限制）。"""
+        return True
+
+    def tray_toggle(self) -> str:
+        """r22：托盘菜单「开始 / 暂停」点击时对批量处理页执行的操作。
+
+        * 有任务在跑 → 暂停（等同页面「暂停处理」；正在跑的任务在最近检查点停下，等待中的保持排队）；
+        * 没有任务在跑但还有等待中/已暂停的任务 → 开始 / 继续处理（等同页面「开始处理/继续处理」）。
+        返回实际结果：``"paused"`` / ``"started"`` / ``"disabled"`` / ``"none"``（没有可做的事）。
+        """
+        try:
+            if not self.tray_toggle_supported():
+                return "disabled"
+            if self.batch_thread.has_active_work():
+                return "paused" if self.pause_processing() else "none"
+            waiting = 0
+            for row in range(self.task_table.rowCount()):
+                item = self.task_table.item(row, 2)
+                if item is not None and item.text() in (
+                    str(BatchTaskStatus.WAITING),
+                    str(BatchTaskStatus.PAUSED),
+                ):
+                    waiting += 1
+            if waiting == 0:
+                # 没有等待中/已暂停的任务：让页面给出原有提示（无任务/无待处理任务），不静默无反应
+                self.start_all_tasks()
+                return "none"
+            self.start_all_tasks()
+            return "started"
+        except Exception:  # noqa: BLE001 - 托盘点击不能把主程序带崩
+            logger.exception("托盘「开始/暂停」执行失败")
+            return "none"
+
+    def pending_tray_items(self) -> tuple:
+        """r22：本页还没处理完的任务 (file_path, 是否处理中/已暂停/等待中)。供退出更新前保存恢复清单。"""
+        items = []
+        for row in range(self.task_table.rowCount()):
+            name_item = self.task_table.item(row, 0)
+            status_item = self.task_table.item(row, 2)
+            if name_item is None or status_item is None:
+                continue
+            text = status_item.text()
+            if text in (
+                str(BatchTaskStatus.WAITING),
+                str(BatchTaskStatus.PAUSED),
+                str(BatchTaskStatus.RUNNING),
+            ) or text not in (
+                str(BatchTaskStatus.COMPLETED),
+                str(BatchTaskStatus.FAILED),
+                str(BatchTaskStatus.CANCELLED),
+            ):
+                items.append(name_item.toolTip())
+        return tuple(items)
 
     # ------------------------------------------------------------------ r18：暂停 / 恢复
     def is_pause_enabled(self) -> bool:

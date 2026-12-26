@@ -575,6 +575,24 @@ class AutoBatchInterface(BatchProcessInterface):
         except Exception:  # noqa: BLE001
             pass
 
+    # r22：托盘菜单「开始 / 暂停」在自动批量处理页上的规则：
+    # 与页面「暂停处理」按钮不同——托盘是用户明确点「暂停」，所以自动开始开启且确实有任务在跑时，
+    # 先把「自动开始」关掉（页面上的开关同步变为关，之后可在页面重新打开），再暂停全部任务；
+    # 否则和基类一样：有任务在跑 → 暂停；没有任务在跑但有等待/已暂停任务 → 开始/继续。
+    def tray_toggle(self) -> str:
+        try:
+            if self.auto_start_btn.isChecked() and self.batch_thread.has_active_work():
+                self.auto_start_btn.setChecked(False)  # 触发 on_auto_start_toggled(False)：只刷新状态，不恢复任务
+        except Exception:  # noqa: BLE001
+            logger.debug("关闭自动开始以暂停任务失败", exc_info=True)
+        return super().tray_toggle()
+
+    def _after_processing_active_changed(self, active: bool) -> None:
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
+
     # r18：单独取消一个「已暂停」的任务时，调度器把它结算为 CANCELLED 后会发 task_cancelled；
     # 此时状态列显示的仍是「已暂停」，基类槽只改文字不会刷新本页的统计（等待数/暂停提示里仍算着它）。
     def on_task_cancelled(self, file_path: str) -> None:

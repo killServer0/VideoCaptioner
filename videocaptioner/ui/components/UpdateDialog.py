@@ -41,6 +41,7 @@ logger = setup_logger("update_dialog")
 
 class _UpdateWorker(QThread):
     progress = pyqtSignal(int, str)
+    busy = pyqtSignal(bool)  # r22：开始/结束下载安装（界面据此锁住「稍后/关闭」，避免下载中被关掉）
     done = pyqtSignal(bool, str)
 
     def __init__(self, info, downloader=None, installer=None, parent=None, source_mode: bool = False):
@@ -57,6 +58,7 @@ class _UpdateWorker(QThread):
 
     def run(self) -> None:
         info = self.info
+        self.busy.emit(True)
         try:
             # ---------- 源码 checkout：直接 git ff-only ----------
             if self._source_mode:
@@ -91,6 +93,8 @@ class _UpdateWorker(QThread):
         except Exception as e:  # noqa: BLE001
             logger.exception("自动更新失败")
             self.done.emit(False, str(e))
+        finally:
+            self.busy.emit(False)
 
     def _default_installer(self, path: Path) -> str:
         info = self.info
@@ -119,7 +123,8 @@ class UpdateDialog(QDialog):
 
     def __init__(self, info, parent=None, source_mode: bool = False,
                  downloader: Optional[Callable] = None, installer: Optional[Callable] = None,
-                 exit_callback: Optional[Callable[[str], None]] = None):
+                 exit_callback: Optional[Callable[[str], None]] = None,
+                 busy_probe: Optional[Callable[[], tuple]] = None, hint: str = ""):
         super().__init__(parent)
         self.info = info
         self._source_mode = bool(source_mode)
@@ -128,6 +133,9 @@ class UpdateDialog(QDialog):
         # r19：UpdateDialog 自身不知道主窗口；由创建者注入「成功后让应用真正退出」的回调
         # （通常为 MainWindow.request_exit_for_update）。不注入（独立使用/旧测试）时只 accept()。
         self._exit_callback = exit_callback
+        # r22：可选回调 → 返回 (busy:int, detail:str)，表示此刻是否有任务/下载正在进行（关闭前先确认）
+        self._busy_probe = busy_probe
+        self._confirmed_close = False
         self._worker: Optional[_UpdateWorker] = None
         self._updated = False
         self._exit_requested = False
@@ -173,6 +181,13 @@ class UpdateDialog(QDialog):
         self.progressBar.setRange(0, 100)
         self.progressBar.setValue(0)
         root.addWidget(self.progressBar)
+        # r22：说明文字（何时退出、任务怎么处理）——默认空；由调用方/预检结果填入
+        self.hintLabel = QLabel(self)
+        self.hintLabel.setWordWrap(True)
+        self.hintLabel.setStyleSheet("color: #888888; font-size: 12px;")
+        self.hintLabel.setVisible(False)
+        root.addWidget(self.hintLabel)
+        self.set_hint(hint)
 
         bottom = QHBoxLayout()
         self.statusLabel = QLabel(self.tr("点击「立即更新」开始下载"), self)
@@ -213,6 +228,7 @@ class UpdateDialog(QDialog):
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
+        self._worker.busy.connect(self._on_worker_busy)
         self._worker.start()
 
     def _cancel_download(self) -> None:
@@ -220,9 +236,50 @@ class UpdateDialog(QDialog):
             self._worker.cancel()
             self.statusLabel.setText(self.tr("正在取消…"))
 
+    def set_hint(self, text: str) -> None:
+        """r22：在更新框里显示一行说明（例如「当前有任务在运行 → 更新时会先暂停并保存，重开后恢复」）。"""
+        text = str(text or "").strip()
+        try:
+            self.hintLabel.setText(text)
+            self.hintLabel.setVisible(bool(text))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_worker_busy(self, busy: bool) -> None:
+        """r22：下载/安装进行中禁止关闭或点「稍后」——否则 QThread 仍在运行就退出会崩，更新也会半途而废。"""
+        try:
+            running = bool(busy)
+            if running:
+                # 用户主动点了立即更新：之后不再询问「是否关闭」
+                self._confirmed_close = True
+            self._busy = running
+            self.laterButton.setEnabled(not running)
+            if running:
+                self.statusLabel.setText(self.tr("正在下载更新，请稍候（下载期间不能关闭此窗口）…"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def closeEvent(self, event):  # noqa: N802 - Qt 命名
+        """r22：下载/安装进行中，标题栏 × 与 Alt+F4 同样忽略（等 done 之后窗口会自己 accept 关闭）。"""
+        if self._worker is not None and self._worker.isRunning() and not self._updated:
+            try:
+                event.ignore()
+                self.statusLabel.setText(self.tr("正在下载更新，请稍候（下载期间不能关闭此窗口）…"))
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        super().closeEvent(event)
+
     def _on_progress(self, percent: int, message: str) -> None:
         self.progressBar.setValue(max(0, min(100, int(percent))))
         self.statusLabel.setText(message)
+
+    def report_busy(self) -> tuple:
+        """r22：供主窗口的 update_busy_state() 汇总 —— 本对话框自己的下载/安装线程是否在忙。"""
+        running = bool(getattr(self, "_busy", False)) or bool(self._worker is not None and self._worker.isRunning())
+        if running and not self._updated:
+            return 1, "正在下载/准备更新包…"
+        return 0, ""
 
     def _on_restart_requested(self, message: str) -> None:
         """r19：后台线程已完成下载/校验并注册了安装等待器（或已走完自定义安装步骤）→ 让应用真正退出。
@@ -265,6 +322,7 @@ class UpdateDialog(QDialog):
             self.statusLabel.setText(self.tr("更新失败：") + message)
             self.updateButton.setEnabled(True)
             self.laterButton.setEnabled(True)
+            self._confirmed_close = False
             from qfluentwidgets import InfoBar, InfoBarPosition
 
             try:
@@ -280,15 +338,42 @@ class UpdateDialog(QDialog):
 
     def reject(self) -> None:  # noqa: D401
         if self._worker is not None and self._worker.isRunning() and not self._updated:
-            # 关窗 = 取消下载
-            self._worker.cancel()
-            self._worker.wait(1500)
+            # r22：下载/安装进行中不允许关闭（Esc / 关闭按钮 / 点外部都无效）——只能等它完成或失败；
+            # 半途强退会杀掉工作线程并留下不完整文件，也容易让用户以为更新已取消但助手已经启动。
+            self.statusLabel.setText(self.tr("正在下载/准备更新，请等待完成…"))
+            return
+        # r22：尚未开始更新、且此刻有任务在跑/下载在进行 → 先向用户确认（由 busy_probe 提供状态）
+        if not self._updated and not self._confirmed_close and self._busy_probe is not None:
+            busy, detail = (0, "")
+            try:
+                busy, detail = self._busy_probe()
+            except Exception:  # noqa: BLE001
+                busy, detail = 0, ""
+            if busy:
+                text = detail or self.tr("当前有任务正在处理。")
+                text += self.tr(
+                    "\n\n现在关闭更新窗口：任务会继续运行，更新不会进行。\n"
+                    "（想升级：稍后回来点「立即更新」，更新前会自动暂停并保存任务，重开后恢复。）"
+                )
+                from PyQt5.QtWidgets import QMessageBox
+
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Question)
+                box.setWindowTitle(self.tr("任务正在运行"))
+                box.setText(text)
+                close_btn = box.addButton(self.tr("关闭更新窗口"), QMessageBox.RejectRole)
+                box.addButton(self.tr("返回"), QMessageBox.AcceptRole)
+                box.setDefaultButton(box.buttons()[1])
+                box.exec_()
+                if box.clickedButton() is not close_btn:
+                    return  # 返回更新框，任务与更新计划都不受影响
+        super().reject()
         super().reject()
 
     @classmethod
-    def show_for(cls, info, parent=None, source_mode: bool = False, exit_callback: Optional[Callable[[str], None]] = None) -> bool:
+    def show_for(cls, info, parent=None, source_mode: bool = False, exit_callback: Optional[Callable[[str], None]] = None, busy_probe=None, hint: str = "") -> bool:
         """模态展示更新框；用户完成更新流程返回 True。"""
-        dlg = cls(info, parent=parent, source_mode=source_mode, exit_callback=exit_callback)
+        dlg = cls(info, parent=parent, source_mode=source_mode, exit_callback=exit_callback, busy_probe=busy_probe, hint=hint)
         dlg.exec_()
         return dlg._updated
 

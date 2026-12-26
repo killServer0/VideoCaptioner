@@ -2,8 +2,10 @@
 
 关闭主窗口后程序不退出，而是隐藏到系统托盘继续处理任务；托盘菜单：
   * 显示主窗口
+  * 开始 / 暂停（r22：有任务在跑时显示「暂停」，没有任务在跑时显示「开始」）
   * 退出 VideoCaptioner（真正结束程序）
 双击/单击托盘图标 → 显示主窗口。
+r22：悬停提示只显示软件名称（不再附带「关闭窗口后仍在此运行…」的长说明）。
 """
 
 from __future__ import annotations
@@ -21,9 +23,10 @@ logger = setup_logger("tray_icon")
 
 
 class TrayIcon(QSystemTrayIcon):
-    """应用托盘：signal showRequested / quitRequested。"""
+    """应用托盘：signal showRequested / toggleRequested / quitRequested。"""
 
     showRequested = pyqtSignal()
+    toggleRequested = pyqtSignal()
     quitRequested = pyqtSignal()
 
     def __init__(self, icon_path: str = "", parent: Optional[QObject] = None):
@@ -31,21 +34,25 @@ class TrayIcon(QSystemTrayIcon):
         super().__init__(icon, parent)
         self._last_notify: dict[str, float] = {}
         self._paused_hint = ""
+        self._processing_running = False
 
         self.menu = QMenu()
         self.showAction = QAction(self.tr("显示主窗口"), self)
+        # r22：托盘右键菜单里的「开始 / 暂停」——文字随处理状态切换（set_processing_running）
+        self.toggleAction = QAction(self.tr("开始"), self)
         self.quitAction = QAction(self.tr("退出 VideoCaptioner"), self)
         self.menu.addAction(self.showAction)
+        self.menu.addAction(self.toggleAction)
         self.menu.addSeparator()
         self.menu.addAction(self.quitAction)
         self.setContextMenu(self.menu)
 
         self.showAction.triggered.connect(self.showRequested.emit)
+        self.toggleAction.triggered.connect(self.toggleRequested.emit)
         self.quitAction.triggered.connect(self.quitRequested.emit)
         self.activated.connect(self._on_activated)
-        self.setToolTip(
-            self.tr("VideoCaptioner（关闭窗口后仍在此运行，右键「退出」才真正关闭）")
-        )
+        # r22：托盘悬停只显示软件名称，不再附带操作说明
+        self.setToolTip(self.tr("VideoCaptioner"))
 
     def _on_activated(self, reason):
         if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
@@ -53,6 +60,34 @@ class TrayIcon(QSystemTrayIcon):
 
     def set_paused_hint(self, text: str) -> None:
         self._paused_hint = text or ""
+
+    @property
+    def processing_running(self) -> bool:
+        return bool(self._processing_running)
+
+    def set_processing_running(self, running: bool) -> None:
+        """r22：有任务正在处理 → 菜单项显示「暂停」；没有任务在跑（空闲或已暂停）→ 显示「开始」。"""
+        running = bool(running)
+        changed = running != self._processing_running
+        self._processing_running = running
+        text = self.tr("暂停") if running else self.tr("开始")
+        if self.toggleAction.text() != text:
+            self.toggleAction.setText(text)
+        tip = (
+            self.tr("暂停当前正在处理的批量任务（等待中的任务保持排队，可用「开始」继续）")
+            if running
+            else self.tr("开始处理等待中的任务（含已暂停的任务）")
+        )
+        if self.toggleAction.toolTip() != tip:
+            self.toggleAction.setToolTip(tip)
+        if changed or self.toggleAction.icon().isNull():
+            try:
+                from qfluentwidgets import FluentIcon as FIF
+
+                self.toggleAction.setIcon((FIF.PAUSE if running else FIF.PLAY).icon())
+                self.toggleAction.setProperty("state", "pause" if running else "start")
+            except Exception:  # noqa: BLE001 - 图标只是装饰，失败不影响文字/功能
+                pass
 
     def notify(self, title: str, message: str, duration_ms: int = 4000) -> None:
         """气泡通知；同一个标题 30 秒内不重复弹。"""
