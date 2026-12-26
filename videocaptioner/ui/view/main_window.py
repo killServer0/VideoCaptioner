@@ -263,6 +263,14 @@ class MainWindow(FluentWindow):
                 self._save_update_resume_snapshot()
             except Exception:  # noqa: BLE001
                 logger.exception("保存更新恢复快照失败")
+        # r25：若更新框正在下载（用户没等它完成就点了托盘「退出」/ 系统注销），先取消并等下载线程退出：
+        # 否则 QThread 随进程析构会触发 Qt abort。正常「安装助手已就绪」的退出此时线程已结束，这里是空操作。
+        try:
+            tray = getattr(self, "trayIcon", None)
+            if tray is not None and hasattr(tray, "cancel_pending_update_download"):
+                tray.cancel_pending_update_download()
+        except Exception:  # noqa: BLE001
+            logger.exception("退出前取消更新下载失败")
         self._force_quit = True
         logger.info("托盘退出：正在停止任务并退出")
         try:

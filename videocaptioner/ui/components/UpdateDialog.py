@@ -56,6 +56,16 @@ class _UpdateWorker(QThread):
     def cancel(self) -> None:
         self._cancel.set()
 
+    def cancel_and_wait(self, timeout_ms: int = 8000) -> bool:
+        """r25：请求取消并等待工作线程真正退出（用于托盘退出清理）。返回线程是否已结束。"""
+        self._cancel.set()
+        try:
+            if not self.isRunning():
+                return True
+            return bool(self.wait(int(timeout_ms)))
+        except Exception:  # noqa: BLE001
+            return False
+
     def run(self) -> None:
         info = self.info
         self.busy.emit(True)
@@ -140,6 +150,15 @@ class UpdateDialog(QDialog):
         self._updated = False
         self._exit_requested = False
         self._current_version = VERSION
+        # r25：登记到主窗口托盘。托盘「退出」时若下载线程还在跑，先取消并等待它退出（否则 QThread 随进程析构 abort）。
+        self._tray_ref = None
+        try:
+            tray = getattr(parent, "trayIcon", None)
+            if tray is not None and hasattr(tray, "register_update_dialog"):
+                tray.register_update_dialog(self)
+                self._tray_ref = tray
+        except Exception:  # noqa: BLE001
+            logger.debug("登记更新框到托盘失败", exc_info=True)
 
         self.setWindowTitle(self.tr("发现新版本"))
         self.setModal(True)
@@ -368,7 +387,6 @@ class UpdateDialog(QDialog):
                 if box.clickedButton() is not close_btn:
                     return  # 返回更新框，任务与更新计划都不受影响
         super().reject()
-        super().reject()
 
     @classmethod
     def show_for(cls, info, parent=None, source_mode: bool = False, exit_callback: Optional[Callable[[str], None]] = None, busy_probe=None, hint: str = "") -> bool:
@@ -381,3 +399,14 @@ class UpdateDialog(QDialog):
     def needs_app_exit(self) -> bool:
         """r19：安装版 / 便携 zip 更新成功后需要退出当前进程，等后台等待器完成安装并重启。"""
         return bool(self._updated) and not self._source_mode
+
+    def done(self, r: int) -> None:
+        """r25：对话框结束（accept/reject/关闭）时从托盘注销自己。"""
+        tray = getattr(self, "_tray_ref", None)
+        if tray is not None:
+            try:
+                tray.unregister_update_dialog(self)
+            except Exception:  # noqa: BLE001
+                pass
+            self._tray_ref = None
+        super().done(r)

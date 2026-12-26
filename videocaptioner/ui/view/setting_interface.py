@@ -1125,9 +1125,28 @@ class SettingInterface(ScrollArea):
             # 后台安装等待器/便携解压助手随后完成覆盖并重启；源码更新不需要退出。
             window = self.window()
             exit_cb = getattr(window, "request_exit_for_update", None)
-            updated = UpdateDialog.show_for(
-                info, parent=window, source_mode=source_mode, exit_callback=exit_cb if callable(exit_cb) else None
-            )
+            # r25：与启动检查（MainWindow._show_update_dialog）走同一个入口 —— 设置页这条路径以前直接调
+            # UpdateDialog.show_for，没传 busy_probe/hint，导致「有任务在跑时更新」的提示/关闭前确认只在启动检查
+            # 那条路生效。主窗口在时一律委托给它；没有主窗口（独立嵌入/测试）时才退回直接弹框并手动带上探测。
+            show_dialog = getattr(window, "_show_update_dialog", None)
+            if callable(show_dialog):
+                updated = show_dialog(info)
+            else:
+                probe = getattr(window, "update_busy_state", None)
+                hint = ""
+                if callable(probe):
+                    try:
+                        _, hint = probe()
+                    except Exception:  # noqa: BLE001
+                        hint = ""
+                updated = UpdateDialog.show_for(
+                    info,
+                    parent=window,
+                    source_mode=source_mode,
+                    exit_callback=exit_cb if callable(exit_cb) else None,
+                    busy_probe=probe if callable(probe) else None,
+                    hint=hint,
+                )
             if updated:
                 if source_mode:
                     InfoBar.success(
