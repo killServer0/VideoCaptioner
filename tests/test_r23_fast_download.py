@@ -41,6 +41,7 @@ class _AssetServer:
         self.requests: list[tuple[str, str]] = []  # (method, Range header)
         self.lock = threading.Lock()
         self.cut_done = False
+        self.cut_range: tuple[int, int, int] | None = None
         self.etag = '"v1"'
         outer = self
 
@@ -89,6 +90,7 @@ class _AssetServer:
                     # 只有第一条「大于 1 字节」的分片请求会被截断：发一半就关连接
                     with outer.lock:
                         outer.cut_done = True
+                        outer.cut_range = (start, end, len(body) // 2)
                     self.wfile.write(body[: len(body) // 2])
                     self.wfile.flush()
                     try:
@@ -190,21 +192,25 @@ class TestParallelDownload:
         assert U.is_downloading_update() is False
 
     def test_cut_connection_resumes_from_written_offset(self, tmp_path, small_download):
-        """第一个分片被服务器拦腰截断：客户端从已写入的字节处续传（第二次请求 Range 起点 > 分片起点）。"""
+        """某个分片被服务器拦腰截断：客户端从已写入的字节处续传（第二次请求 Range 起点 > 被截断分片起点）。
+
+        4 条连接并发，谁先到服务器是不确定的（被截断的可能是任意一片），所以用服务器记录的 cut_range 来判断。
+        """
         data = _payload(512 * 1024 + 123)
         with _AssetServer(data, mode="cut_first") as srv:
             out = U.download_update(_info(srv.url, data), tmp_path)
             reqs = [r for (_, r) in srv.requests if r.startswith("bytes=")]
+            cut_range = srv.cut_range
         assert out.read_bytes() == data
         assert U.sha256_of_file(out) == hashlib.sha256(data).hexdigest()
-        # 被截断的是 bytes=0-65535（或第一个非探测分片）；续传请求的起点应大于该分片起点
-        first_chunk = [r for r in reqs if r != "bytes=0-0"][0]
-        a0, b0 = (int(x) for x in first_chunk[6:].split("-"))
-        # 找到与 first_chunk 同终点、但起点更大的续传请求
-        same_tail = [r for r in reqs if r.endswith(f"-{b0}") and r != first_chunk]
-        assert same_tail, reqs
-        ra = int(same_tail[0][6:].split("-")[0])
-        assert a0 < ra <= b0
+        assert cut_range is not None, "服务器应真的截断过一个分片"
+        a0, b0, sent = cut_range
+        # 续传请求：同一分片终点、起点 = 起点 + 已成功发出的字节数（或至少 > 起点且 <= 终点）
+        same_tail = [r for r in reqs if r != "bytes=0-0" and r.endswith(f"-{b0}")]
+        assert len(same_tail) >= 2, (cut_range, reqs)  # 首次 + 至少一次续传
+        resumes = sorted(int(r[6:].split("-")[0]) for r in same_tail if int(r[6:].split("-")[0]) > a0)
+        assert resumes, (cut_range, reqs)
+        assert resumes[0] == a0 + sent  # 精确从已写入位置续传（不多不少）
         # 续传请求数不会超过「每个分片 1 次 + 1 次重试」的量级
         assert len(reqs) <= 1 + 8 + 2
 
