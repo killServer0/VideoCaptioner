@@ -142,7 +142,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 
 `_work\r20_run_pytest.py <timeout秒> <pytest参数…>` 是一个带硬超时的包装（输出最后 45 行 + `EXIT n`），**建议用它跑大套件**：直接 `python -m pytest` 遇到挂死的用例会无限等；某些旧用例（见 4.4）会触发无法退出的情况。
 
-### 4.2 fork 自己的回归（权威集合，**r24 时代 635 项：r23 下载测试 12 项稳定通过 + r24 修复后 r22 面板 25 项；整包回归 r23=634 passed（`_work\r23_final_regression.txt`）、r24 改动后针对性 150 passed + 新回归测试通过**；2026-12-26 晚 r22 时点为 622 passed，日志 `_work\r22_final_regression.txt`）
+### 4.2 fork 自己的回归（权威集合，**r24 时代共 30 个模块 / 636 项**：最近一次整包运行在 r23 代码 + 旧续传断言下为 634 passed / 1 failed（`_work\r23_final_regression.txt`、`_work\r24_final_regression.txt`）；该失败是 r23 新增测试的并发断言不稳，已在 r24 修正为服务器记录 `cut_range` 后单独重跑 12/12 通过（网络探测一项在无网络时 skip）；r24 改动后针对性回归 **150 passed**（`_work\r24_targeted.txt`）。更早 r22 时点为 622 passed（`_work\r22_final_regression.txt`）。）
 
 ```powershell
 & .\.venv\Scripts\python.exe -X utf8 _work\r20_run_pytest.py 600 tests/test_cli tests/test_r4_fixes.py tests/test_r5_fixes.py `
