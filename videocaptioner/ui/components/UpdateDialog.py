@@ -1,17 +1,22 @@
-"""r7：自动更新对话框。
+"""自动更新对话框（r7 引入，r19 修正安装/退出流程）。
 
 流程（后台线程，不阻塞 UI）：
   1. 下载最新安装包（进度条 + 百分比）；
   2. 校验（下载环节已做大小/HTML/sha256 校验）；
-  3. 安装：
-     * Windows 安装版：静默运行 Setup.exe（Inno Setup 会关闭旧程序并自动启动新版本）；
-     * 便携目录（非冻结、或 zip）：等当前进程退出后解压覆盖并重启；
-     * 源码 checkout：git fetch + merge --ff-only origin/master。
+  3. 安装（r19）：
+     * Windows 安装版：注册一个独立等待器，等当前进程（和看门狗）退出后静默运行 Setup.exe
+       （安装器在程序仍在运行时拒绝静默覆盖），装完由等待器启动新版本；随后调用方让主窗口真正退出；
+     * 便携 zip：等当前进程退出后解压到临时目录、把内层 VideoCaptioner\\ 的内容覆盖到程序目录并重启；
+     * 源码 checkout：git fetch + merge --ff-only origin/master（不需要退出）。
+
+只有安装版/便携版需要退出当前程序；``UpdateDialog.show_for`` 返回 True 且非源码模式时，调用方
+（设置页检查更新 / 启动时新版本提示）应调用主窗口的 ``request_exit_for_update()``。
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Callable, Optional
@@ -45,6 +50,7 @@ class _UpdateWorker(QThread):
         self._installer = installer
         self._source_mode = bool(source_mode)
         self._cancel = threading.Event()
+        self._needs_restart = False
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -76,7 +82,11 @@ class _UpdateWorker(QThread):
             # ---------- 安装 ----------
             self.progress.emit(100, "下载完成，正在安装…")
             installer = self._installer or self._default_installer
+            self._needs_restart = False
             message = installer(Path(path))
+            if self._installer is not None and not self._source_mode:
+                # 注入的安装器（测试/自定义）成功返回即视为已完成安装步骤，需要退出让外部助手接管
+                self._needs_restart = True
             self.done.emit(True, message or "安装程序已启动，正在重启到新版本…")
         except Exception as e:  # noqa: BLE001
             logger.exception("自动更新失败")
@@ -86,14 +96,21 @@ class _UpdateWorker(QThread):
         info = self.info
         name = info.asset_name.lower()
         if name.endswith(".exe"):
-            U.install_installer(path)
-            return "安装程序已启动（静默安装并自动重启到新版本）"
+            # r19：不能在这里直接启动 Setup —— 本进程还在运行，静默安装会被安装器的运行检测中止。
+            # 先启动独立等待器（等本进程与看门狗退出后再静默安装并重启），然后由调用方让应用退出。
+            relaunch = U._find_installed_exe()
+            if relaunch is None and getattr(sys, "frozen", False):
+                relaunch = Path(sys.executable)
+            U.install_installer_after_exit(path, os.getpid(), relaunch_exe=relaunch)
+            self._needs_restart = True
+            return "更新包已就绪：正在退出当前版本，退出后会自动静默安装并重启到新版本…"
         if name.endswith(".zip"):
             app_exe = U._find_installed_exe()
             if app_exe is None:
                 return f"已下载到 {path}，请手动解压覆盖到程序目录"
             U.install_portable_zip(path, app_exe.parent, str(app_exe), os.getpid())
-            return "升级脚本已启动：程序退出后将自动解压覆盖并重新启动"
+            self._needs_restart = True
+            return "更新包已就绪：正在退出当前版本，退出后会自动解压覆盖并重启到新版本…"
         return f"已下载到 {path}"
 
 
@@ -101,14 +118,19 @@ class UpdateDialog(QDialog):
     """显示当前版本 / 最新版本 / 更新说明，并执行下载 + 安装。"""
 
     def __init__(self, info, parent=None, source_mode: bool = False,
-                 downloader: Optional[Callable] = None, installer: Optional[Callable] = None):
+                 downloader: Optional[Callable] = None, installer: Optional[Callable] = None,
+                 exit_callback: Optional[Callable[[str], None]] = None):
         super().__init__(parent)
         self.info = info
         self._source_mode = bool(source_mode)
         self._downloader = downloader
         self._installer = installer
+        # r19：UpdateDialog 自身不知道主窗口；由创建者注入「成功后让应用真正退出」的回调
+        # （通常为 MainWindow.request_exit_for_update）。不注入（独立使用/旧测试）时只 accept()。
+        self._exit_callback = exit_callback
         self._worker: Optional[_UpdateWorker] = None
         self._updated = False
+        self._exit_requested = False
         self._current_version = VERSION
 
         self.setWindowTitle(self.tr("发现新版本"))
@@ -202,15 +224,43 @@ class UpdateDialog(QDialog):
         self.progressBar.setValue(max(0, min(100, int(percent))))
         self.statusLabel.setText(message)
 
+    def _on_restart_requested(self, message: str) -> None:
+        """r19：后台线程已完成下载/校验并注册了安装等待器（或已走完自定义安装步骤）→ 让应用真正退出。
+
+        退出动作通过注入的回调完成（默认由主窗口提供，停任务 → 写正常退出标记 → 关托盘/窗口 → quit）。
+        没有注入回调时只记录状态，等 ``_on_done(True)`` 的 accept() 关闭对话框（独立使用场景）。
+        """
+        if self._exit_requested:
+            return
+        self._exit_requested = True
+        cb = self._exit_callback
+        if callable(cb):
+            try:
+                cb(message)
+            except Exception:  # noqa: BLE001
+                logger.exception("退出以安装更新失败")
+                self._exit_requested = False
+
     def _on_done(self, ok: bool, message: str) -> None:
         self.cancelButton.setVisible(False)
+        # 工作线程发完 done 就结束；这里等它真正退出，避免对话框/程序退出时 QThread 仍在析构
+        try:
+            if self._worker is not None and self._worker is not QThread.currentThread():
+                self._worker.wait(2000)
+        except Exception:  # noqa: BLE001
+            pass
         if ok:
+            needs_restart = bool(getattr(self._worker, "_needs_restart", False)) or self._exit_requested
             self._updated = True
             self.statusLabel.setText(message)
             self.progressBar.setValue(100)
             # 不在此处弹模态 QMessageBox（阻塞 exec_() 导致调用方卡住、离屏测试里还会弹第二个事件循环）；
             # 状态文字 + 调用方 InfoBar 已经足够，随后 accept() 关闭对话框。
             self.accept()
+            # r19：安装版 / 便携 zip 更新成功 —— 由注入的回调让应用真正退出，后台等待器随后安装并重启。
+            # 放在 accept() 之后：关闭模态对话框回到调用方事件循环，再执行退出清理（停任务、托盘、quit）。
+            if needs_restart:
+                self._on_restart_requested(message)
         else:
             self.statusLabel.setText(self.tr("更新失败：") + message)
             self.updateButton.setEnabled(True)
@@ -236,8 +286,13 @@ class UpdateDialog(QDialog):
         super().reject()
 
     @classmethod
-    def show_for(cls, info, parent=None, source_mode: bool = False) -> bool:
+    def show_for(cls, info, parent=None, source_mode: bool = False, exit_callback: Optional[Callable[[str], None]] = None) -> bool:
         """模态展示更新框；用户完成更新流程返回 True。"""
-        dlg = cls(info, parent=parent, source_mode=source_mode)
+        dlg = cls(info, parent=parent, source_mode=source_mode, exit_callback=exit_callback)
         dlg.exec_()
         return dlg._updated
+
+    @property
+    def needs_app_exit(self) -> bool:
+        """r19：安装版 / 便携 zip 更新成功后需要退出当前进程，等后台等待器完成安装并重启。"""
+        return bool(self._updated) and not self._source_mode

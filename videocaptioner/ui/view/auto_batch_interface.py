@@ -299,9 +299,14 @@ class AutoBatchInterface(BatchProcessInterface):
         self.remove_folder_btn.setToolTip(self.tr("不再监听文件夹列表中选中的文件夹（其等待中的任务会一并移出）"))
         self.remove_folder_btn.clicked.connect(self.on_remove_folder_clicked)
         top_layout.insertWidget(top_layout.indexOf(self.add_file_btn) + 1, self.remove_folder_btn)
+        # r19：批量操作按钮（继承自基类）紧跟在「清空列表」之后 —— 任务表行头带复选框，可只对勾选的任务操作
+        batch_btn = getattr(self, "batch_btn", None)
+        if batch_btn is not None:
+            top_layout.removeWidget(batch_btn)
+            top_layout.insertWidget(top_layout.indexOf(self.clear_btn) + 1, batch_btn)
 
         self.clear_btn.setIcon(FIF.BROOM)
-        self.clear_btn.setToolTip(self.tr("停止并清空当前任务列表（不影响监听文件夹、设置与处理记录）"))
+        self.clear_btn.setToolTip(self.tr("停止并清空当前任务列表（不影响监听文件夹、设置与处理记录）。只想移除部分任务请用「批量操作 → 删除所选」"))
 
         self.auto_start_btn = TogglePushButton(self.tr("自动开始"), icon=FIF.SYNC)
         self.auto_start_btn.setCheckable(True)
@@ -563,6 +568,66 @@ class AutoBatchInterface(BatchProcessInterface):
         except Exception:  # noqa: BLE001
             pass
 
+    def on_pause_changed(self, paused: bool) -> None:
+        super().on_pause_changed(paused)
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # r18：单独取消一个「已暂停」的任务时，调度器把它结算为 CANCELLED 后会发 task_cancelled；
+    # 此时状态列显示的仍是「已暂停」，基类槽只改文字不会刷新本页的统计（等待数/暂停提示里仍算着它）。
+    def on_task_cancelled(self, file_path: str) -> None:
+        super().on_task_cancelled(file_path)
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ================================================================== r19：勾选 / 批量操作（自动批量处理页）
+    def _after_selection_action(self) -> None:
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ignored_count(self) -> int:
+        try:
+            return len(ledger.load_ignored())
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _on_rows_removed_manually(self, paths: List[str]) -> None:
+        """把「删除所选」移出列表的文件记入忽略列表：定时扫描不会再自动把它们加回来（文件本身不删）。"""
+        if not paths:
+            return
+        try:
+            ledger.ignore_paths(paths)
+        except Exception:  # noqa: BLE001
+            logger.exception("记录已忽略文件失败")
+
+    def _after_records_cleared(self, paths: List[str]) -> None:
+        """清除所选记录后：解除这些文件的忽略状态（清除记录意味着要重新处理）。"""
+        if not paths:
+            return
+        try:
+            ledger.unignore_paths(paths)
+        except Exception:  # noqa: BLE001
+            logger.exception("解除忽略状态失败")
+
+    def restore_ignored_files(self) -> int:
+        """恢复被「删除所选」移出并忽略的文件：清空忽略列表并立即扫描，让它们重新出现在列表里。"""
+        try:
+            removed = ledger.clear_ignored()
+        except Exception:  # noqa: BLE001
+            logger.exception("清空忽略列表失败")
+            removed = 0
+        added = self.scan_now() if removed else []
+        if removed:
+            self._show_info("已恢复忽略的文件", f"已恢复 {removed} 个文件，其中 {len(added)} 个重新加入任务列表")
+        self._after_batch_action()
+        return removed
+
     # ================================================================== r17：折叠面板
     def is_settings_collapsed(self) -> bool:
         """当前「监听文件夹与读取设置」面板是否处于折叠（收起）状态。"""
@@ -754,9 +819,15 @@ class AutoBatchInterface(BatchProcessInterface):
         for path in removed_rows:
             row = self._find_row(path)
             if row >= 0:
-                self.task_table.removeRow(row)
+                try:
+                    # r19：这些行可能已在调度器队列里等待（并发上限排队），移除文件夹时一并取消
+                    self.batch_thread.stop_task(path)
+                except Exception:  # noqa: BLE001
+                    logger.exception("移除文件夹时取消等待任务失败：%s", path)
+                self._remove_row(row)
         self.refresh_folder_list()
         self.refresh_stats()
+        self._refresh_batch_ui()
         return True
 
     @staticmethod
@@ -989,9 +1060,15 @@ class AutoBatchInterface(BatchProcessInterface):
         for path in removable:
             row = self._find_row(path)
             if row >= 0:
-                self.task_table.removeRow(row)
+                try:
+                    # r19：已在调度器队列里等待的任务一并取消，避免移出行后仍在后台跑
+                    self.batch_thread.stop_task(path)
+                except Exception:  # noqa: BLE001
+                    logger.exception("移出范围外等待任务失败：%s", path)
+                self._remove_row(row)
         if removable:
             logger.info("读取设置变更：%d 个等待中的文件已不在范围内，移出列表", len(removable))
+            self._refresh_batch_ui()
         return len(removable)
 
     @staticmethod
@@ -1028,13 +1105,34 @@ class AutoBatchInterface(BatchProcessInterface):
         若「自动开始」已开启，扫描后还有等待中的任务会自动开始处理。
         """
         self._last_scan_at = time.monotonic()
+        # r19：等待中的文件如果已经从磁盘消失（被移走/改名/所在磁盘暂时不可用），把它移出列表并取消
+        # 调度器里的排队项，避免之后派发时才发现文件不存在而失败；文件恢复后下次扫描会重新列出。
+        for row in range(self.task_table.rowCount() - 1, -1, -1):
+            status_item = self.task_table.item(row, 2)
+            name_item = self.task_table.item(row, 0)
+            if status_item is None or name_item is None:
+                continue
+            if status_item.text() != str(BatchTaskStatus.WAITING):
+                continue
+            path = name_item.toolTip()
+            if path and not os.path.isfile(path):
+                try:
+                    self.batch_thread.stop_task(path)
+                except Exception:  # noqa: BLE001
+                    logger.exception("取消已消失文件对应的等待任务失败：%s", path)
+                self._remove_row(row)
+                logger.info("等待中的文件已不存在，移出任务列表：%s", path)
         processed = ledger.processed_keys()
+        ignored = ledger.ignored_keys()
+        reprocess = ledger.reprocess_keys()
         exts = ledger.load_extensions()
         depth = ledger.load_depth()
         added: List[str] = []
         for folder in ledger.load_folders():
             try:
-                candidates = find_unprocessed_videos(folder, processed, extensions=exts, max_depth=depth)
+                candidates = find_unprocessed_videos(
+                    folder, processed, extensions=exts, max_depth=depth, ignored_keys=ignored
+                )
             except Exception:  # noqa: BLE001
                 logger.exception("扫描文件夹失败：%s", folder)
                 continue
@@ -1042,12 +1140,14 @@ class AutoBatchInterface(BatchProcessInterface):
                 if self._find_row(path) >= 0:
                     continue
                 # 历史遗留：视频之前已被处理过（【旧日】成片就在旁边）但不在记录表 → 补登记并跳过
+                # r19：用户明确清除了该文件的记录（要求重新处理）时不补登记，直接当作未处理视频加入。
                 try:
-                    out = expected_output_path(path)
-                    if os.path.isfile(out):
-                        ledger.mark_processed(path, output_path=out, source="detected")
-                        processed.add(ledger.normalize_key(path))
-                        continue
+                    if ledger.normalize_key(path) not in reprocess:
+                        out = expected_output_path(path)
+                        if os.path.isfile(out):
+                            ledger.mark_processed(path, output_path=out, source="detected")
+                            processed.add(ledger.normalize_key(path))
+                            continue
                 except Exception:  # noqa: BLE001
                     pass
                 self.add_task_to_table(path)
@@ -1143,7 +1243,7 @@ class AutoBatchInterface(BatchProcessInterface):
             self.scan_now()
             self._auto_start_waiting()
 
-    def _auto_start_waiting(self) -> int:
+    def _auto_start_waiting(self, announce: bool = True) -> int:
         """自动开始：只有在开关开启且确实有等待任务时才入队并发提示（不会空扫描时反复提示）。"""
         if not self.auto_start_btn.isChecked():
             return 0
@@ -1170,16 +1270,31 @@ class AutoBatchInterface(BatchProcessInterface):
         if not pending_paths:
             return 0
         concurrency = self._apply_concurrency()
-        self._show_success(
-            "自动开始处理",
-            f"发现 {len(pending_paths)} 个未处理视频，自动开始处理（同时最多 {concurrency} 个）",
-        )
+        if announce:
+            self._show_success(
+                "自动开始处理",
+                f"发现 {len(pending_paths)} 个未处理视频，自动开始处理（同时最多 {concurrency} 个）",
+            )
         return self._enqueue_waiting(concurrency)
 
     # ------------------------------------------------------------------ 记录表联动
     def on_task_completed(self, file_path: str) -> None:
         super().on_task_completed(file_path)
         self.refresh_stats()
+        # r19：自动开始开启时，一个任务完成后立即补派下一个等待中的任务（不必等最多 4 秒后的下一次定时扫描）
+        try:
+            if self.auto_start_btn.isChecked():
+                self._auto_start_waiting(announce=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("任务完成后自动开始下一批失败")
+
+    def on_task_error(self, file_path: str, error: str) -> None:
+        super().on_task_error(file_path, error)
+        # r19：错误处理只刷新本页统计（等待数/自动开始状态）
+        try:
+            self.refresh_stats()
+        except Exception:  # noqa: BLE001
+            pass
 
     def refresh_stats(self) -> None:
         try:
@@ -1214,11 +1329,12 @@ class AutoBatchInterface(BatchProcessInterface):
         except Exception:  # noqa: BLE001
             logger.exception("打开处理记录表失败")
 
-    def on_clear_records_clicked(self) -> None:
+    def on_clear_records_clicked(self) -> int:
+        """清空全部已处理记录（保留原有确认框）。返回清掉的记录条数（取消/为空时为 0）。"""
         count = ledger.processed_count()
         if count == 0:
             self._show_info("处理记录为空", "当前没有已处理视频记录")
-            return
+            return 0
         try:
             box = MessageBox(
                 self.tr("清空处理记录"),
@@ -1230,12 +1346,29 @@ class AutoBatchInterface(BatchProcessInterface):
                 self.window(),
             )
             if not box.exec():
-                return
+                return 0
         except Exception:  # noqa: BLE001
             logger.exception("显示清空记录确认框失败")
+        # r19：清空记录 = 这些原片重新当作未处理视频；同时解除「删除所选」留下的忽略标记，
+        # 否则被忽略的文件即使记录清空了也不会重新出现在任务表里（与确认框的说明不符）。
+        cleared_ignored = ledger.clear_ignored()
         removed = ledger.clear_processed()
+        # 列表里已经显示为「已完成」的行同样重置为等待中，可立即重新处理（与「清除所选记录」一致）
+        reset = self._reset_completed_rows()
         self.refresh_stats()
-        self._show_info("处理记录已清空", f"已清空 {removed} 条记录")
+        self._show_info(
+            "处理记录已清空",
+            f"已清空 {removed} 条记录"
+            + (f"，并恢复 {cleared_ignored} 个之前忽略的文件" if cleared_ignored else "")
+            + (f"，{reset} 个已完成任务已重置为等待中" if reset else ""),
+        )
+        # 立即重扫：把原片重新列入任务表（之前被忽略的也一并列出）。自动开始开启时新列出的任务照常由自动开始接管。
+        try:
+            self.scan_now()
+            self._refresh_batch_ui()
+        except Exception:  # noqa: BLE001
+            logger.exception("清空处理记录后重新扫描失败")
+        return removed
 
     # ------------------------------------------------------------------ 生命周期 / 提示 / 事件
     def _show_info(self, title: str, content: str) -> None:

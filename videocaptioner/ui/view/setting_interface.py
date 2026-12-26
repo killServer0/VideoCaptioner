@@ -277,7 +277,7 @@ class SettingInterface(ScrollArea):
         self.checkUpdateAtStartUpCard = SwitchSettingCard(
             FIF.UPDATE,
             self.tr("启动时检查更新"),
-            self.tr("仅提示新版本、不会强制更新；下载链接指向本仓库的 Releases 页面"),
+            self.tr("启动时向 GitHub 检查本仓库的新版本；发现新版本会询问是否立即更新（应用内下载、校验并安装，不会强制更新）"),
             cfg.checkUpdateAtStartUp,
             self.aboutGroup,
         )
@@ -1086,8 +1086,9 @@ class SettingInterface(ScrollArea):
     def checkUpdate(self):
         """r7：真正的自动更新。
 
-        后台请求 GitHub 最新 release → 有新版弹出 UpdateDialog（下载安装包、校验、静默安装并重启）；
-        已是最新/失败给出提示。失败时仍提供 Releases 页面链接。
+        后台请求 GitHub 最新 release → 有新版弹出 UpdateDialog（下载安装包、校验；r19：注册后台
+        安装等待器后退出当前进程，由等待器静默安装并重启）；已是最新/失败给出提示。失败时仍提供
+        Releases 页面链接。
         """
         if getattr(self, "_update_checking", False):
             return
@@ -1120,14 +1121,30 @@ class SettingInterface(ScrollArea):
                 )
             except Exception:  # noqa: BLE001
                 source_mode = False
-            updated = UpdateDialog.show_for(info, parent=self.window(), source_mode=source_mode)
+            # r19：更新成功后让主窗口真正退出（停任务 → 写正常退出标记 → 关托盘/窗口 → quit），
+            # 后台安装等待器/便携解压助手随后完成覆盖并重启；源码更新不需要退出。
+            window = self.window()
+            exit_cb = getattr(window, "request_exit_for_update", None)
+            updated = UpdateDialog.show_for(
+                info, parent=window, source_mode=source_mode, exit_callback=exit_cb if callable(exit_cb) else None
+            )
             if updated:
-                InfoBar.success(
-                    self.tr("更新已启动"),
-                    self.tr("正在安装新版本，程序会自动重启；如安装器未自动启动新版本，请手动打开。"),
-                    duration=INFOBAR_DURATION_SUCCESS,
-                    parent=self,
-                )
+                if source_mode:
+                    InfoBar.success(
+                        self.tr("源码已更新"),
+                        self.tr("已拉取最新 master，重启应用后生效。"),
+                        duration=INFOBAR_DURATION_SUCCESS,
+                        parent=self,
+                    )
+                # 安装版/便携版：程序正在退出并由后台等待器安装，这里不再弹看不到的 InfoBar；
+                # 若退出回调缺失（独立嵌入设置页的场景）则给出提示。
+                elif not callable(exit_cb):
+                    InfoBar.success(
+                        self.tr("更新包已就绪"),
+                        self.tr("后台安装助手会等待本程序退出后再安装并重启；请退出本程序以完成更新。"),
+                        duration=INFOBAR_DURATION_SUCCESS,
+                        parent=self,
+                    )
             return
 
         # 已是最新 / 失败

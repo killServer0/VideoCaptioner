@@ -3,9 +3,10 @@ import hashlib
 from datetime import datetime
 
 import requests
-from PyQt5.QtCore import QObject, QVersionNumber, pyqtSignal
+from PyQt5.QtCore import QObject, pyqtSignal
 
 from videocaptioner.config import FORK_RELEASES_URL, VERSION
+from videocaptioner.core.update import updater
 from videocaptioner.core.utils.cache import get_version_state_cache
 from videocaptioner.core.utils.logger import setup_logger
 
@@ -27,6 +28,9 @@ class VersionChecker(QObject):
         self.update_required = False
         self.download_url = ""
         self.announcement = {}
+        # r19：启动检查更新改为请求 fork 自己的 GitHub Releases（含 -rN 后缀比较）；
+        # 发现新版本时把 UpdateInfo 存在这里，主窗口据此走应用内更新对话框（不再只开浏览器）。
+        self.latest_update_info = None
 
         self.cache = get_version_state_cache()
 
@@ -69,15 +73,10 @@ class VersionChecker(QObject):
             return {}
 
     def has_new_version(self) -> bool:
-        """Check if new version is available"""
+        """latest_version 是否比当前版本新（r19：按 fork 的 ``-rN`` 语义比较，不再用只认 ``1.4.2`` 的
+        QVersionNumber —— 它会把 ``1.4.2-r18`` 当成 ``1.4.2``，导致 fork 的迭代版本永远检测不到）。"""
         try:
-            latest_ver = self.latest_version.lstrip("v")
-            current_ver = self.current_version.lstrip("v")
-
-            latest_ver_num = QVersionNumber.fromString(latest_ver)
-            current_ver_num = QVersionNumber.fromString(current_ver)
-
-            if latest_ver_num > current_ver_num:
+            if updater.is_newer(self.latest_version, self.current_version):
                 logger.info(
                     "New version found: %s (current: %s)",
                     self.latest_version,
@@ -135,6 +134,8 @@ class VersionChecker(QObject):
 
     def check_new_version_announcement(self) -> None:
         """Check new version announcement"""
+        if not str(self.update_info or "").strip():
+            return
         if self.latest_version != self.current_version:
             return
 
@@ -150,14 +151,37 @@ class VersionChecker(QObject):
             self.announcementAvailable.emit(update_announcement)
 
     def perform_check(self) -> None:
-        """Perform version and announcement check"""
+        """r19：先问 fork 的 GitHub Releases（与设置页「检查更新」同一个接口/同一套版本比较）。
+
+        发现新版本 → 记录 UpdateInfo 并发出 newVersionAvailable（主窗口弹窗，可立即在应用内更新）；
+        上游的 /api/version 仍只用来取可选公告，不再参与版本判断（上游拿它发新版提示对 fork 无意义）。
+        """
+        try:
+            info, message = updater.fetch_latest_update(self.current_version)
+            if info is not None:
+                self.latest_update_info = info
+                self.latest_version = info.version
+                self.update_info = info.notes or ""
+                self.download_url = FORK_RELEASES_URL
+                self.update_required = False
+                self.has_new_version()
+            else:
+                logger.info("启动检查更新：%s", message)
+            self.checkCompleted.emit()
+        except Exception:  # noqa: BLE001
+            logger.exception("Fork update check failed")
+        # 上游公告是可选信息：请求失败/超时都不影响上面的更新检查
         try:
             version_data = self.get_latest_version_info()
-            if not version_data:
-                return
-            self.has_new_version()
-            self.check_new_version_announcement()
-            self.check_announcement()
-            self.checkCompleted.emit()
-        except Exception:
-            logger.exception("Version and announcement check failed")
+            if version_data:
+                self.check_announcement()
+                if self.latest_update_info is not None:
+                    # 上游响应会写 latest_version/update_info/download_url：用 fork 的更新信息覆盖回来，
+                    # 避免之后查看 versionChecker 状态时显示成上游版本或上游更新说明
+                    info = self.latest_update_info
+                    self.latest_version = info.version
+                    self.update_info = info.notes or ""
+                    self.download_url = FORK_RELEASES_URL
+                    self.update_required = False
+        except Exception:  # noqa: BLE001
+            logger.exception("Announcement check failed")

@@ -214,14 +214,24 @@ def find_unprocessed_videos(
     processed_keys: Iterable[str] | Set[str],
     extensions: Optional[Sequence[str]] = None,
     max_depth: Optional[int] = DEFAULT_SCAN_DEPTH,
+    ignored_keys: Optional[Iterable[str]] = None,
 ) -> List[str]:
-    """返回该文件夹中「未处理」的媒体文件：在可识别后缀内、层级内、不在记录表、文件名无【旧日】前缀。"""
+    """返回该文件夹中「未处理」的媒体文件：在可识别后缀内、层级内、不在记录表、文件名无【旧日】前缀。
+
+    r19：额外支持
+    * ``ignored_keys`` —— 用户从任务表「删除所选」移出过的文件（规范化键），扫描不再自动加回；
+      （用户清除记录后要求重新处理的文件由页面层根据记录表的 reprocess 标记决定不自动补登记。）
+    """
     processed = set(processed_keys or ())
+    ignored = set(ignored_keys or ())
     result: List[str] = []
     for path in iter_media_files(folder, extensions=extensions, max_depth=max_depth):
         if has_old_day_prefix(path):
             continue
-        if normalize_key(path) in processed:
+        key = normalize_key(path)
+        if key in processed:
+            continue
+        if key in ignored:
             continue
         result.append(os.path.abspath(os.path.normpath(path)))
     return result
