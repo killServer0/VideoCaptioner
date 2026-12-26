@@ -53,6 +53,46 @@ class TrayIcon(QSystemTrayIcon):
         self.activated.connect(self._on_activated)
         # r22：托盘悬停只显示软件名称，不再附带操作说明
         self.setToolTip(self.tr("VideoCaptioner"))
+        # r25：正在进行的更新下载框（若用户点开过）。托盘「退出」时若它还在下载，需要先取消并等线程退出，
+        # 否则 QThread 随进程析构会触发 Qt abort（崩溃）。
+        self._update_dialog = None
+
+    def register_update_dialog(self, dialog) -> None:
+        """r25：记录当前打开的更新框（由 UpdateDialog 自己调用；关闭/销毁时自动清空）。"""
+        self._update_dialog = dialog
+
+    def unregister_update_dialog(self, dialog) -> None:
+        if self._update_dialog is dialog:
+            self._update_dialog = None
+
+    def cancel_pending_update_download(self) -> None:
+        """r25：退出前调用 —— 若更新框的下载/安装线程还在运行，取消并等待它结束（最多 8 秒，超时兜底终止）。"""
+        dlg = self._update_dialog
+        if dlg is None:
+            return
+        try:
+            worker = getattr(dlg, "_worker", None)
+            if worker is None or not worker.isRunning():
+                return
+            logger.info("托盘退出：取消正在进行的更新下载并等待下载线程退出")
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            finished = False
+            try:
+                finished = bool(worker.wait(8000))
+            except Exception:  # noqa: BLE001
+                finished = False
+            if not finished:
+                logger.warning("更新下载线程未在 8 秒内退出，强制终止以免进程退出时崩溃")
+                try:
+                    worker.terminate()
+                    worker.wait(2000)
+                except Exception:  # noqa: BLE001
+                    logger.exception("终止更新下载线程失败")
+        except Exception:  # noqa: BLE001
+            logger.exception("退出前取消更新下载失败")
 
     def _on_activated(self, reason):
         if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):

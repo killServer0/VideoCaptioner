@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r24
-uv run python scripts/build_installer.py --version 1.4.2-r24 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r25
+uv run python scripts/build_installer.py --version 1.4.2-r25 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r24
+uv run python scripts/build_installer.py --version 1.4.2-r25
 ```
 
 Outputs:
@@ -293,6 +293,15 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
   - 新增 	ests/test_r22_taskbar_toggle.py::TestMainWindowUpdateSnapshotAndRestore::test_restore_counts_rows_already_present_and_still_notifies：两行预先存在（模拟 scan_now 先跑）→ 不重复加行、恢复计数 2、显示 InfoBar、快照被消费。
   - 真机复现：r22→r23 升级后提示缺失（证据 _work\r23_e2e\：更新前日志 已保存恢复快照（233 个未完成任务），r23 启动后只有 自动读取到 233 个未处理视频，无恢复日志/提示）。
   - 修复后用 **r23 冻结版 exe + 隔离 APPDATA**（预置 jobs/update_resume.json，其中自动页路径已被 scan_now 列出）启动：pp.log 出现 更新后已把 3 个未完成任务恢复到列表（等待手动继续或自动开始），截图 _work\r23_e2e\r23_06_iso_restore_attempt.png 显示页面顶部绿色常驻提示「已恢复更新前的任务 — 更新前有 3 个任务尚未处理完，已恢复到任务列表（尚未自动开始；点「开始处理」或托盘右键「开始」继续）。」；重新打包 r24 后真机 r23→r24 升级再次验证该提示出现（见 §11）。
+
+### r25: 全面体检修复 —— 设置页检查更新与启动检查统一入口 + 退出时取消未完成的更新下载
+
+- **设置页「检查更新」→ 更新框也带上忙碌提示与关闭前确认**：r22 只让启动检查（MainWindow._show_update_dialog → UpdateDialog.show_for(..., busy_probe, hint)）带了「当前有 N 个任务在跑 → 更新会先暂停保存并在重开后恢复」提示；设置页的 SettingInterface._on_update_check_done 直接调 UpdateDialog.show_for(info, …, exit_callback=…)，没传 usy_probe/hint，两条入口行为不一致（有任务在跑时设置页入口没有提示、也没有「未开始下载时点关闭」的确认）。现在设置页在有主窗口时一律委托 window._show_update_dialog(info)；无主窗口时退回直接弹框并手动带上 probe/hint。
+- **托盘退出时取消未完成的更新下载**：更新框打开后，若用户在下载途中点托盘「退出」（或系统注销）——以前 quit_from_tray 不理会更新框，pp.quit() 时 _UpdateWorker 仍在跑 → QThread: Destroyed while thread is still running → Qt abort（探针实测退出码 -1073740791）。现在 UpdateDialog.__init__ 把自己登记到 parent.trayIcon，done() 时注销；TrayIcon.cancel_pending_update_download() 取消并 wait(8000)（超时兜底 	erminate）；MainWindow.quit_from_tray 在停批量任务之前调用它。正常「立即更新 → 下载完 → 安装助手就绪 → 退出」路径此时线程已结束，是空操作，不影响 r21–r24 真机验证的升级链路。
+- **UpdateDialog.reject() 去掉重复的 super().reject()**：r22 编辑时留下两行，首次关闭后第二次重入；改为只调一次。
+- **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
+- 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
+- 版本 bump 到 1.4.2-r25。
 
 ## CI and releases
 
