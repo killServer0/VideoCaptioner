@@ -71,7 +71,31 @@ def _empty() -> dict:
         "extensions": None,
         # r17：读取设置面板是否折叠（None = 从没进入过页面 → 首次默认展开；True/False = 上次离开时的状态）
         "settings_collapsed": None,
+        # r19：用户在任务表里「删除所选」后不再自动加入的文件（规范化路径）；
+        #      以及用户「清除记录」后明确要求重新处理、不要再被旧成片自动登记拦截的文件。
+        "ignored": [],
+        "reprocess": [],
     }
+
+
+def _normalize_key_list(value: object) -> List[str]:
+    """把 state.json 里的路径列表规范化为去重后的记录表键（损坏/非字符串条目直接忽略）。"""
+    out: List[str] = []
+    seen = set()
+    if not isinstance(value, list):
+        return out
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            key = normalize_key(item)
+        except Exception:  # noqa: BLE001
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
 
 
 def _normalize(raw: object) -> dict:
@@ -132,6 +156,8 @@ def _normalize(raw: object) -> dict:
         "depth": depth,
         "extensions": extensions,
         "settings_collapsed": collapsed,
+        "ignored": _normalize_key_list(raw.get("ignored", [])),
+        "reprocess": _normalize_key_list(raw.get("reprocess", [])),
     }
 
 
@@ -269,6 +295,9 @@ def mark_processed(
     with _LOCK:
         data = _load_raw()
         data["processed"][key] = record
+        # r19：重新处理成功 → 清掉「要求重新处理」标记（之后再由旧成片自动登记拦截）
+        if key in data.get("reprocess", []):
+            data["reprocess"] = [k for k in data["reprocess"] if k != key]
         return _save_raw(data)
 
 
@@ -285,11 +314,129 @@ def remove_processed(path: str) -> bool:
 def clear_processed() -> int:
     with _LOCK:
         data = _load_raw()
-        n = len(data["processed"])
+        removed_keys = list(data["processed"].keys())
+        n = len(removed_keys)
         if n:
             data["processed"] = {}
+            # r19：清空记录 = 这些文件被明确要求重新当作未处理视频；记录下「要求重新处理」标记，
+            # 否则扫描时旁边的【旧日】旧成片又会被当成「历史已处理」自动补登记，所谓重新列出永远不会发生。
+            reprocess = list(data.get("reprocess", []))
+            for key in removed_keys:
+                if key not in reprocess:
+                    reprocess.append(key)
+            data["reprocess"] = reprocess
             _save_raw(data)
         return n
+
+
+# --------------------------------------------------------------------- r19：忽略列表 / 要求重新处理
+#
+# 语义（与任务表的「删除所选」「清除所选记录」一一对应）：
+#   * ignored   —— 用户在自动批量处理页把任务移出列表：之后扫描不再自动把它加回来
+#                  （文件本身不删除）。点「恢复已忽略」或清除记录时解除。
+#   * reprocess —— 用户明确清除了某文件的已处理记录，要求把它重新当作未处理视频：
+#                  即使旁边已有【旧日】旧成片，扫描也不再把它自动登记为「已有成片」而跳过；
+#                  重新处理成功后（mark_processed）自动清除该标记。
+
+
+def ignored_keys() -> set:
+    with _LOCK:
+        return set(_load_raw().get("ignored", []))
+
+
+def load_ignored() -> List[str]:
+    """被移出自动列表（忽略）的文件键列表。"""
+    with _LOCK:
+        return list(_load_raw().get("ignored", []))
+
+
+def is_ignored(path: str) -> bool:
+    try:
+        return normalize_key(path) in ignored_keys()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ignore_paths(paths: Iterable[str]) -> int:
+    """把若干文件加入忽略列表（扫描时不再自动加入任务表）。返回新增数量。"""
+    keys = _normalize_key_list([str(p) for p in (paths or []) if p])
+    if not keys:
+        return 0
+    with _LOCK:
+        data = _load_raw()
+        existing = set(data.get("ignored", []))
+        added = [k for k in keys if k not in existing]
+        if not added:
+            return 0
+        data["ignored"] = list(data.get("ignored", [])) + added
+        return len(added) if _save_raw(data) else 0
+
+
+def unignore_paths(paths: Iterable[str]) -> int:
+    """取消忽略若干文件。返回实际移除的条目数。"""
+    keys = set(_normalize_key_list([str(p) for p in (paths or []) if p]))
+    if not keys:
+        return 0
+    with _LOCK:
+        data = _load_raw()
+        before = list(data.get("ignored", []))
+        after = [k for k in before if k not in keys]
+        if len(after) == len(before):
+            return 0
+        data["ignored"] = after
+        _save_raw(data)
+        return len(before) - len(after)
+
+
+def clear_ignored() -> int:
+    with _LOCK:
+        data = _load_raw()
+        before = list(data.get("ignored", []))
+        if before:
+            data["ignored"] = []
+            _save_raw(data)
+        return len(before)
+
+
+def reprocess_keys() -> set:
+    with _LOCK:
+        return set(_load_raw().get("reprocess", []))
+
+
+def is_reprocess_requested(path: str) -> bool:
+    try:
+        return normalize_key(path) in reprocess_keys()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def clear_processed_for(paths: Iterable[str]) -> int:
+    """r19：只清除给定文件的已处理记录（任务表「清除所选记录」）。
+
+    * 真正存在记录并被删除的条目 → 记入「要求重新处理」、同时解除忽略（之后扫描会把它重新列出）；
+    * 没有记录的文件不动（不会凭空变成「要求重新处理」）。
+    返回实际删除的记录条数。
+    """
+    keys = _normalize_key_list([str(p) for p in (paths or []) if p])
+    if not keys:
+        return 0
+    with _LOCK:
+        data = _load_raw()
+        removed_keys: List[str] = []
+        for key in keys:
+            if key in data["processed"]:
+                del data["processed"][key]
+                removed_keys.append(key)
+        if not removed_keys:
+            return 0
+        reprocess = list(data.get("reprocess", []))
+        for key in removed_keys:
+            if key not in reprocess:
+                reprocess.append(key)
+        data["reprocess"] = reprocess
+        data["ignored"] = [k for k in data.get("ignored", []) if k not in set(removed_keys)]
+        _save_raw(data)
+        return len(removed_keys)
 
 
 # --------------------------------------------------------------------- r16：扫描设置（层级 / 后缀）

@@ -1,6 +1,7 @@
 import atexit
 import os
 import shutil
+import sys
 
 import psutil
 from PyQt5.QtCore import QSize, QThread, QUrl
@@ -177,6 +178,44 @@ class MainWindow(FluentWindow):
             logger.exception("关闭主窗口失败")
         QApplication.quit()
 
+    # ---------------- r19：应用内自动更新成功后的退出 ----------------
+
+    def request_exit_for_update(self, message: str = "") -> None:
+        """自动更新已下载/校验并启动了后台安装等待器（或便携解压助手）→ 真正退出当前进程。
+
+        安装器（静默模式）与便携解压都需要旧进程先消失，等待器随后安装并重新启动新版本。
+        与托盘「退出」共用同一套清理：隐藏托盘、取消任务、结算任务日志、写正常退出标记、关窗并退出。
+        正常退出（退出码 0 + clean_exit）后崩溃看门狗自行结束，不会把这次退出误判为崩溃去续跑旧版本。
+        """
+        if getattr(self, "_exit_for_update_started", False):
+            return
+        self._exit_for_update_started = True
+        logger.info("自动更新：安装助手已就绪，正在退出当前版本以完成覆盖安装（%s）", message or "")
+        self.quit_from_tray()
+
+    def _show_update_dialog(self, info) -> bool:
+        """r19：启动检查更新与设置页「检查更新」共用：弹出应用内更新框，成功后退出并安装。"""
+        from videocaptioner.core.update import updater
+        from videocaptioner.ui.components.UpdateDialog import UpdateDialog
+
+        source_mode = bool(updater.is_source_checkout() and not getattr(sys, "frozen", False))
+        try:
+            updated = UpdateDialog.show_for(
+                info, parent=self, source_mode=source_mode, exit_callback=self.request_exit_for_update
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("显示更新对话框失败")
+            return False
+        if updated and source_mode:
+            InfoBar.success(
+                title=self.tr("源码已更新"),
+                content=self.tr("已拉取最新 master，重启应用后生效；如未生效请检查依赖是否需要重新安装。"),
+                duration=INFOBAR_DURATION_FOREVER,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+        return bool(updated)
+
     def _restore_pending_jobs(self):
         """读取任务日志：崩溃/异常退出留下的未完成任务自动重新入队并继续。"""
         if os.environ.get("VIDEOCAPTIONER_SMOKE_EXIT_MS", "").strip():
@@ -306,32 +345,27 @@ class MainWindow(FluentWindow):
             self.donateDialog()
 
     def onNewVersion(self, version, update_required, update_info, download_url):
-        """新版本提示"""
-        if update_required:
-            title = "发现新版本, 需要更新"
-            content = f"发现新版本 {version}\n\n" f"更新内容：\n{update_info}"
-        else:
-            title = "发现新版本"
-            content = f"发现新版本 {version}\n\n{update_info}"
+        """新版本提示（r19）。
 
-        w = MessageBox(title, content, self)
+        启动时检查已改为请求 fork 的 GitHub Releases：发现新版本时点「立即更新」直接走应用内更新
+        （UpdateDialog：下载 → 校验 → 退出后静默安装 → 自动重启），不再只是打开浏览器。
+        上游公告里的 ``update_required`` 在 fork 构建里一律忽略（不灰掉/禁用任何页面）。
+        """
+        info = getattr(self.versionChecker, "latest_update_info", None)
+        notes = str(update_info or "").strip()
+        if len(notes) > 600:
+            notes = notes[:600] + "\n…"
+        content = f"当前版本 {getattr(self.versionChecker, 'current_version', '')} → 新版本 {version}\n\n{notes or '（该版本没有填写更新说明）'}"
+        w = MessageBox("发现新版本", content, self)
         w.yesButton.setText("立即更新")
         w.cancelButton.setText("稍后再说")
-
-        if w.exec() or update_required:
-            QDesktopServices.openUrl(QUrl(download_url))
-
-        if update_required:
-            self.homeInterface.setEnabled(False)
-            self.batchProcessInterface.setEnabled(False)
-            InfoBar.error(
-                title="需要更新",
-                content=self.tr("当前版本部分功能已被禁用。请尽快更新。"),
-                isClosable=False,
-                position=InfoBarPosition.BOTTOM,
-                duration=-1,
-                parent=self,
-            )
+        if not w.exec():
+            return
+        if info is not None and str(getattr(info, "version", "")) == str(version):
+            self._show_update_dialog(info)
+        else:
+            # 没有可用的应用内更新信息（例如由旧调用方直接触发）：退回打开 fork 的 Releases 页面
+            QDesktopServices.openUrl(QUrl(download_url or GITHUB_REPO_URL))
 
     def onAnnouncement(self, content):
         """显示公告"""
@@ -389,8 +423,29 @@ class MainWindow(FluentWindow):
     def stop(self):
         # 找到 FFmpeg 进程并关闭
         process = psutil.Process(os.getpid())
+        # r19：更新助手（安装等待器 / 便携解压脚本）必须活到旧进程退出之后，不能在这里被当成子进程杀掉
+        protected = set()
+        try:
+            from videocaptioner.core.update import updater as _updater
+
+            protected = set(_updater.update_helper_pids())
+        except Exception:  # noqa: BLE001
+            protected = set()
+        for pid in list(protected):
+            try:
+                protected.update(c.pid for c in psutil.Process(pid).children(recursive=True))
+            except psutil.NoSuchProcess:
+                # 助手已退出：不再保护该 PID（避免 PID 被复用后误跳过真正需要清理的子进程）
+                protected.discard(pid)
+            except Exception:  # noqa: BLE001
+                pass
         for child in process.children(recursive=True):
-            child.kill()
+            if child.pid in protected:
+                continue
+            try:
+                child.kill()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _check_ffmpeg(self):
         """检查 FFmpeg 是否已安装"""

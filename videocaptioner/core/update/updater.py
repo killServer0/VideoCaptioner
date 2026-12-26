@@ -1,17 +1,29 @@
-"""r7：真正的自动更新（GitHub Releases）。
+"""自动更新（GitHub Releases）。r7 引入，r19 修正「下载完成后装不上 / 装完不回来」的几处断点。
 
-旧行为：设置页「检查更新」只是用浏览器打开 fork 的 Releases 网页。
-现在：请求 GitHub API 的 latest release → 比较版本 → 下载 Windows 安装包（Setup.exe，
-其次便携 zip）→ 校验 sha256（release 正文里带 ``sha256: <hex>`` 时）→ 静默安装并重启。
+请求 GitHub API 的 latest release → 比较版本（含 ``-rN`` 后缀的数值比较）→ 下载 Windows 安装包
+（Setup.exe，其次便携 zip）→ 校验大小/HTML/sha256 → 由应用自己退出后交给后台助手安装并重启。
 
-部署形态与策略
+部署形态与策略（r19）
 * **onedir 安装版（Inno Setup，安装到 %LOCALAPPDATA%\\Programs\\VideoCaptioner）**：
-  下载 ``VideoCaptioner-Setup-win64-<ver>.exe`` 后以 ``/SILENT /CLOSEAPPLICATIONS /NORESTART /SP-``
-  启动安装器；安装器会关闭正在运行的旧程序并覆盖为新版本，结束后自动启动新版本。
-* **便携 zip**（Setup.exe 不存在时）：解压覆盖当前程序目录，再启动新的 exe。
-* **源码 checkout（开发态）**：``git fetch`` + ``git merge --ff-only origin/master``。
+  安装器在静默模式下检测到 ``VideoCaptioner.exe`` / ``videocaptioner-cli.exe``（含看门狗）仍在运行会
+  直接中止（``scripts/installer.iss`` 的 PrepareToInstall，r12 决策：静默安装绝不代杀进程），而且
+  ``CloseApplications=no`` 让 ``/CLOSEAPPLICATIONS`` 不起作用、``[Run]`` 带 ``skipifsilent`` 静默装完
+  也不会自动启动。所以 r19 改为：
+    1. 下载校验完成后启动独立的 PowerShell 等待器 ``install_installer_after_exit``；
+    2. ``UpdateDialog`` 成功后请求主窗口真正退出（停任务 → 写正常退出标记 → 关托盘/窗口 → quit），
+       崩溃看门狗看到退出码 0 + clean_exit 自行退出；
+    3. 等待器等旧 PID 与 ``VideoCaptioner.exe`` / ``videocaptioner-cli.exe`` 全部退出后，以
+       ``/SILENT /CLOSEAPPLICATIONS /NORESTART /SP-`` 运行安装器；退出码 0 → 启动新版本，
+       否则重新打开现有版本并把原因写进 ``%TEMP%\\VideoCaptioner_update_install.log``。
+  ``install_installer``（r7 的直接启动接口）保留给兼容/单元测试，不再被自动更新使用。
+* **便携 zip**（Release 里没有 Setup.exe 时）：后台批处理等旧进程退出后，把 zip 解压到临时目录，
+  再把压缩包顶层 ``VideoCaptioner\\`` 里的**内容**复制覆盖到程序目录（修正 r18 及以前直接解压到
+  程序目录导致多出一层 ``VideoCaptioner\\``、旧 exe 未被覆盖的问题），必要时等看门狗退出，最后重启新 exe。
+* **源码 checkout（开发态）**：``git fetch`` + ``git merge --ff-only origin/master``（无需退出）。
 
 安全：下载必须 >= 1MB 且不是 HTML（防代理/登录页误当安装包）；sha256 不匹配直接拒绝。
+说明：安装包未做代码签名，Windows SmartScreen 可能对首次运行给出提示；GitHub API 未认证按 IP
+限流（约 60 次/小时），限流或断网时检查更新会提示稍后重试或手动到 Releases 下载。
 """
 
 from __future__ import annotations
@@ -45,6 +57,24 @@ MIN_ASSET_BYTES = 1024 * 1024  # 1 MB：比这个小的一定不是安装包
 
 _HEX64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _VERSION_CORE = re.compile(r"(\d+(?:\.\d+)*)(?:[-_.]?r(\d+))?", re.IGNORECASE)
+
+# r19：本进程启动过的更新助手（安装等待器 / 便携解压脚本）PID；主窗口退出清理子进程时必须跳过它们，
+# 否则会在 atexit 的 MainWindow.stop() 里把刚要等旧进程退出的助手一起杀掉，更新永远装不上。
+_UPDATE_HELPER_PIDS: set = set()
+
+
+def update_helper_pids() -> set:
+    """当前进程启动过的更新助手 PID 集合（供退出清理跳过）。"""
+    return set(_UPDATE_HELPER_PIDS)
+
+
+def _remember_helper_pid(proc) -> None:
+    try:
+        pid = int(getattr(proc, "pid", 0) or 0)
+    except Exception:  # noqa: BLE001
+        pid = 0
+    if pid > 0:
+        _UPDATE_HELPER_PIDS.add(pid)
 
 
 @dataclass(frozen=True)
@@ -154,6 +184,19 @@ def parse_sha256(text: str, filename: str = "") -> str:
     return ""
 
 
+def _sha256_from_asset(asset: dict) -> str:
+    """r19：GitHub Release 资产自带的 ``digest`` 字段（形如 ``sha256:<64 hex>``，2025 起可用）。"""
+    try:
+        raw = str(asset.get("digest") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    if raw.lower().startswith("sha256:"):
+        value = raw.split(":", 1)[1].strip().lower()
+        if _HEX64.fullmatch(value):
+            return value
+    return ""
+
+
 def _http_get_json(url: str, timeout: float) -> dict:
     req = urllib.request.Request(
         url,
@@ -204,6 +247,8 @@ def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Op
     asset = pick_asset(assets)
     if not asset:
         return None, f"发现新版本 {version}，但该 Release 没有可用的 Windows 安装包；请到 {RELEASES_PAGE} 手动下载。"
+    # r19：校验值优先取 release 正文里的 sha256；正文没有时退回资产自带的 digest 字段
+    sha = parse_sha256(notes, str(asset.get("name") or "")) or _sha256_from_asset(asset)
     info = UpdateInfo(
         version=version,
         notes=notes,
@@ -211,7 +256,7 @@ def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Op
         asset_name=str(asset.get("name") or ""),
         asset_url=str(asset.get("browser_download_url") or ""),
         asset_size=int(asset.get("size") or 0),
-        sha256=parse_sha256(notes, str(asset.get("name") or "")),
+        sha256=sha,
         published_at=str(data.get("published_at") or ""),
         assets=assets,
     )
@@ -335,10 +380,17 @@ def download_update(
 
 
 def _detach_kwargs() -> dict:
-    kwargs: dict = {"stdin": subprocess.DEVNULL}
+    # r19 实测：DETACHED_PROCESS 下 PowerShell 脚本根本不会执行、cmd 的 `| find` 管道会永久卡死；
+    # 改用 CREATE_NO_WINDOW（隐藏控制台、不弹黑窗，但子进程/管道/脚本都正常工作）+ 独立进程组，
+    # 并重定向 stdio，避免占用被覆盖程序的控制台。
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
     if os.name == "nt":
         kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
     return kwargs
@@ -347,8 +399,11 @@ def _detach_kwargs() -> dict:
 def install_installer(installer_path: Path) -> List[str]:
     """启动 Inno Setup 静默安装（原地覆盖升级）并返回 argv。
 
-    /SILENT 只显示进度不提问；/CLOSEAPPLICATIONS 关闭占用文件的程序；
-    /NORESTART 不自动重启系统；/SP- 跳过「准备安装」提示。
+    /SILENT 只显示进度不提问；/CLOSEAPPLICATIONS 保留在命令行里（安装器的 CloseApplications=no，
+    并不会真的关闭占用文件的程序）；/NORESTART 不自动重启系统；/SP- 跳过「准备安装」提示。
+
+    注意：这只是直接启动安装器；应用仍在运行时安装器会以「VideoCaptioner 正在运行，无法覆盖安装」
+    中止。应用内自动更新请使用 ``install_installer_after_exit``（等程序退出后再安装）。
     """
     installer_path = Path(installer_path)
     argv = [str(installer_path), "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART", "/SP-"]
@@ -356,30 +411,215 @@ def install_installer(installer_path: Path) -> List[str]:
     return argv
 
 
+def _ps_single_quote(value: object) -> str:
+    """PowerShell 单引号字符串字面量（内部单引号写成两个）。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+_INSTALLER_WAIT_TEMPLATE = r"""$ErrorActionPreference = 'SilentlyContinue'
+$log = __LOG__
+function Write-Log([string]$message) {
+    try {
+        Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $message) -Encoding UTF8
+    } catch { }
+}
+function Start-App {
+    param([string]$path, [string]$why)
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        try {
+            Start-Sleep -Milliseconds 500
+            Start-Process -FilePath $path -WorkingDirectory (Split-Path -Parent $path)
+            Write-Log ($why + ': ' + $path)
+        } catch {
+            Write-Log ('failed to start ' + $path + ': ' + $_.Exception.Message)
+        }
+    }
+}
+$oldPid = __PID__
+Write-Log ('[update] helper started, waiting for old process ' + $oldPid + ' to exit')
+$deadline = (Get-Date).AddSeconds(__PID_SECONDS__)
+while ((Get-Date) -lt $deadline) {
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 300
+}
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {
+    Write-Log '[update] timed out waiting for the old process; nothing was installed'
+    exit 2
+}
+Write-Log '[update] old process exited; waiting for VideoCaptioner.exe / videocaptioner-cli.exe (watchdog) to exit'
+$deadline = (Get-Date).AddSeconds(__IMAGE_SECONDS__)
+$names = @('VideoCaptioner', 'videocaptioner-cli')
+$left = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+while ($left.Count -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 300
+    $left = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+}
+if ($left.Count -gt 0) {
+    $ids = ($left | ForEach-Object { $_.ProcessName + ':' + $_.Id }) -join ', '
+    Write-Log ('[update] still running: ' + $ids + ' -> skip installer (it refuses to overwrite while running); reopening current version')
+    Start-App -path __RELAUNCH__ -why '[update] reopened existing version'
+    exit 3
+}
+Start-Sleep -Milliseconds __SETTLE_MS__
+$setup = __SETUP__
+Write-Log ('[update] running silent installer: ' + $setup)
+$code = -1
+try {
+    $p = Start-Process -FilePath $setup -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/NORESTART','/SP-' -PassThru -Wait -ErrorAction Stop
+    if ($p) { $code = $p.ExitCode }
+} catch {
+    Write-Log ('[update] failed to start installer: ' + $_.Exception.Message)
+}
+Write-Log ('[update] installer exit code: ' + $code)
+if ($code -eq 0) {
+    Write-Log '[update] installer finished successfully'
+    Start-App -path __RELAUNCH__ -why '[update] launched new version'
+}
+elseif ($code -eq 3010) {
+    Write-Log '[update] installer requested a reboot (3010); reopening the app'
+    Start-App -path __RELAUNCH__ -why '[update] launched new version'
+}
+else {
+    Write-Log '[update] installer did not complete (see Setup log in %TEMP%); reopening the existing version'
+    Start-App -path __RELAUNCH__ -why '[update] reopened existing version'
+}
+exit 0
+"""
+
+
+def installer_update_log_path() -> Path:
+    """r19：安装器等待器的日志文件（%TEMP%\\VideoCaptioner_update_install.log）。"""
+    return Path(tempfile.gettempdir()) / "VideoCaptioner_update_install.log"
+
+
+def build_installer_wait_script(
+    installer_path: Path,
+    wait_pid: int,
+    relaunch_exe: Optional[Path] = None,
+    log_path: Optional[Path] = None,
+    wait_pid_seconds: int = 180,
+    wait_images_seconds: int = 30,
+    settle_ms: int = 800,
+) -> str:
+    """生成等待器 PowerShell 脚本正文（纯函数，便于离线测试）。"""
+    relaunch = Path(relaunch_exe) if relaunch_exe else None
+    return (
+        _INSTALLER_WAIT_TEMPLATE.replace("__LOG__", _ps_single_quote(Path(log_path) if log_path else installer_update_log_path()))
+        .replace("__PID_SECONDS__", str(int(wait_pid_seconds)))
+        .replace("__PID__", str(int(wait_pid)))
+        .replace("__IMAGE_SECONDS__", str(int(wait_images_seconds)))
+        .replace("__RELAUNCH__", _ps_single_quote(relaunch) if relaunch else "''")
+        .replace("__SETTLE_MS__", str(int(settle_ms)))
+        .replace("__SETUP__", _ps_single_quote(Path(installer_path)))
+    )
+
+
+def install_installer_after_exit(
+    installer_path: Path,
+    wait_pid: int,
+    relaunch_exe: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+    log_path: Optional[Path] = None,
+) -> Path:
+    """r19：启动「等旧进程（及看门狗）退出 → 静默安装 → 重新启动」的等待器，返回脚本路径。
+
+    等待器是独立的 PowerShell 进程（不占用被覆盖的 exe/dll）。调用方（UpdateDialog）在调用本函数
+    之后必须让当前程序真正退出，否则等待器会在超时后放弃（退出码 2，什么都不装）。
+    """
+    installer_path = Path(installer_path)
+    out_dir = Path(script_dir) if script_dir else Path(tempfile.gettempdir())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = out_dir / f"VideoCaptioner_install_update_{int(wait_pid)}.ps1"
+    script.write_text(
+        build_installer_wait_script(installer_path, int(wait_pid), relaunch_exe=relaunch_exe, log_path=log_path),
+        encoding="utf-8-sig",  # Windows PowerShell 5.1 需要 BOM 才能正确读取含非 ASCII 路径的脚本
+    )
+    proc = subprocess.Popen(  # noqa: S603 - 启动的是本函数刚写出的等待器脚本
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        **_detach_kwargs(),
+    )
+    _remember_helper_pid(proc)
+    logger.info("已启动安装器等待器（等 pid %s 退出后静默安装）：%s", wait_pid, script)
+    return script
+
+
+def _portable_extract_command(zip_path: Path, target_dir: Path) -> str:
+    """便携 zip 的解压+覆盖命令（PowerShell -Command 的内联脚本）。
+
+    先解压到 %TEMP% 下的独立临时目录，再把压缩包内层 ``VideoCaptioner\\`` 的内容复制到程序目录；
+    这样既不会在程序目录里套出第二层 ``VideoCaptioner\\``，也不会把新 exe 放到旧 exe 旁边不生效。
+    """
+    ps_zip = str(zip_path).replace("'", "''").replace("%", "%%")
+    ps_dir = str(target_dir).replace("'", "''").replace("%", "%%")
+    return (
+        "$ErrorActionPreference='Stop'; "
+        "$tmp=Join-Path $env:TEMP ('vc_update_' + [guid]::NewGuid().ToString('N')); "
+        "$code=0; "
+        "try { "
+        f"Expand-Archive -LiteralPath '{ps_zip}' -DestinationPath $tmp -Force; "
+        "$src=Join-Path $tmp 'VideoCaptioner'; "
+        "if (-not (Test-Path -LiteralPath (Join-Path $src 'VideoCaptioner.exe'))) { $src=$tmp }; "
+        "if (-not (Test-Path -LiteralPath (Join-Path $src 'VideoCaptioner.exe'))) { throw 'archive does not contain VideoCaptioner.exe' }; "
+        f"New-Item -ItemType Directory -Path '{ps_dir}' -Force | Out-Null; "
+        f"Copy-Item -Path (Join-Path $src '*') -Destination '{ps_dir}' -Recurse -Force; "
+        "Write-Output 'extract ok' "
+        "} catch { $code=1; Write-Output ('extract failed: ' + $_.Exception.Message) } "
+        "finally { try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }; "
+        "exit $code"
+    )
+
+
 def install_portable_zip(zip_path: Path, target_dir: Path, app_exe: str, wait_pid: int) -> Path:
-    """生成并启动升级脚本：等待当前进程退出 → 解压覆盖 → 重新启动 exe。返回脚本路径。"""
+    """生成并启动便携版升级脚本：等当前进程（及看门狗）退出 → 解压到临时目录并把内层内容覆盖到
+    ``target_dir`` → 重新启动 ``app_exe``。返回脚本路径。
+
+    调用方在调用之后必须让当前程序真正退出（同 ``install_installer_after_exit``）。
+    过程日志追加到 ``%TEMP%\\VideoCaptioner_update_portable.log``。
+    """
     zip_path = Path(zip_path)
     target_dir = Path(target_dir)
     app_exe = str(app_exe)
     script = Path(tempfile.gettempdir()) / f"VideoCaptioner_update_{os.getpid()}.bat"
-    ps_zip = str(zip_path).replace("'", "''")
-    ps_dir = str(target_dir).replace("'", "''")
-    script.write_text(
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        ":wait\r\n"
-        f'tasklist /FI "PID eq {int(wait_pid)}" 2>nul | find "{int(wait_pid)}" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        "  goto wait\r\n"
-        ")\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        "powershell -NoProfile -ExecutionPolicy Bypass -Command "
-        f"\"Expand-Archive -LiteralPath '{ps_zip}' -DestinationPath '{ps_dir}' -Force\"\r\n"
-        f'start "" "{app_exe}"\r\n',
-        encoding="utf-8",
-    )
-    subprocess.Popen(["cmd.exe", "/c", str(script)], **_detach_kwargs())  # noqa: S603
+    pid = int(wait_pid)
+    ps_cmd = _portable_extract_command(zip_path, target_dir)
+    bat_app = app_exe.replace("%", "%%")
+    lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        'set "LOG=%TEMP%\\VideoCaptioner_update_portable.log"',
+        f'echo [%date% %time%] portable update helper started (pid {pid})>>"%LOG%"',
+        ":wait_pid",
+        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
+        "if not errorlevel 1 (",
+        "  ping -n 2 127.0.0.1 >nul",
+        "  goto wait_pid",
+        ")",
+        f'echo [%date% %time%] old process {pid} exited; waiting for watchdog>>"%LOG%"',
+        "set TRIES=0",
+        ":wait_cli",
+        'tasklist /FI "IMAGENAME eq videocaptioner-cli.exe" 2>nul | find /I "videocaptioner-cli.exe" >nul',
+        "if errorlevel 1 goto extract",
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 30 goto extract",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto wait_cli",
+        ":extract",
+        "ping -n 2 127.0.0.1 >nul",
+        # 解压脚本的成功/失败说明追加进日志（stdout/stderr 已由 _detach_kwargs 重定向到 DEVNULL）
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "' + ps_cmd + '" >>"%LOG%" 2>&1',
+        "if errorlevel 1 (",
+        # 注意：括号块里的 echo 文案不能含半角括号，否则 cmd 会把它当成块结束符
+        '  echo [%date% %time%] extract/copy failed; not restarting - see extract output above>>"%LOG%"',
+        "  exit /b 1",
+        ")",
+        f'echo [%date% %time%] files replaced, restarting "{bat_app}">>"%LOG%"',
+        f'start "" "{bat_app}"',
+        "exit /b 0",
+        "",
+    ]
+    script.write_text("\r\n".join(lines), encoding="utf-8")
+    proc = subprocess.Popen(["cmd.exe", "/c", str(script)], **_detach_kwargs())  # noqa: S603
+    _remember_helper_pid(proc)
     return script
 
 
@@ -443,6 +683,10 @@ __all__ = [
     "sha256_of_file",
     "download_update",
     "install_installer",
+    "update_helper_pids",
+    "installer_update_log_path",
+    "build_installer_wait_script",
+    "install_installer_after_exit",
     "install_portable_zip",
     "update_from_source",
     "release_download_dir",

@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r18
-uv run python scripts/build_installer.py --version 1.4.2-r18 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r19
+uv run python scripts/build_installer.py --version 1.4.2-r19 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r18
+uv run python scripts/build_installer.py --version 1.4.2-r19
 ```
 
 Outputs:
@@ -108,10 +108,14 @@ falls back to ffmpeg on the system PATH and `doctor` prints which one is used.
 
 ### Version check
 
-The GUI still asks upstream for its latest announcement, but fork builds never
-honour `update_required` (upstream can no longer disable pages) and the
+r19: the startup check and Settings → Check update both query **this fork's**
+GitHub Releases (`killServer0/VideoCaptioner`) and compare fork versions
+numerically including the `-rN` suffix (`1.4.2-r19 > 1.4.2-r18`). When a newer
+release exists the app offers an in-app update (UpdateDialog). Upstream
+`/api/version` is still fetched only for optional announcements; fork builds
+never honour `update_required` (upstream can no longer disable pages) and any
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r18`.
+such as `1.4.2-r19`.
 
 ### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
 
@@ -219,6 +223,19 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
 - **自动批量处理页规则**：自动开始 打开时 暂停处理 禁用（变灰，tooltip 说明「自动开始开启期间由自动开始管理任务」）；关闭自动开始后按钮可用 —— **自动开始添加/启动的任务（运行中、等待中）都能被暂停处理停下**。暂停状态下「开始处理」按钮文字变「继续处理」，点击恢复；手动开始的任务同样可暂停/恢复。暂停期间自动开始不派发新任务（扫描只列不派发）。暂停状态下直接打开自动开始：先恢复任务再交给自动开始接管、按钮重新变灰。
 - **批量处理页规则**：暂停处理 始终可用；点击后变「已暂停」，「开始处理」变「继续处理」，再点「继续处理」或再点「已暂停」按钮都恢复；清空列表解除暂停状态。状态栏/自动批量页统计文本在暂停时追加 · 已暂停（点「继续处理」恢复）。
 - 顺带修复：qfluentwidgets FlowLayout.eventFilter 在后缀标签重建/销毁时可能抛 AttributeError: 'FlowLayout' object has no attribute '_items'（_SafeFlowLayout 吞掉该异常，并在重建标签前移除/恢复父控件上的事件过滤器）。
+
+### r19: 任务表勾选与批量操作 + 自动更新链路修复
+
+- **任务表行头改为「带序号的复选框」**（批量处理页 / 自动批量处理页共用）：每行最左边一个复选框 + 灰色序号，点击切换勾选；序号按当前可视行号绘制，删行后自动重排、勾选跟随原行走。顶部新增 `全选` 三态复选框（未选/半选/全选）与 `批量操作（已选 N）` 下拉菜单：
+  - `全选 / 取消全选`、`开始所选`（只把勾选的等待中/已暂停任务入队；暂停期间拒绝并提示）、`取消所选`（等待中的立即变已取消，运行中的进入「取消中…」）、`删除所选（移出列表）`（仍在运行/排队的先取消再移出；只改列表，不删磁盘文件）、`清除所选记录`（只删勾选任务的已处理记录，并把已完成行重置为等待中，可立即重新开始）、`恢复已忽略的文件`（仅自动批量处理页、有忽略记录时可用）。
+  - 自动批量处理页的「删除所选」会把文件记入忽略列表（`auto_batch/state.json` 的 `ignored`），定时扫描不再自动加回；「恢复已忽略的文件」清空忽略列表并立即重扫。清除记录同时解除忽略并记入 `reprocess`，即使旁边已有【旧日】旧成片，扫描也按未处理视频重新列出，直到重新处理成功后自动清除标记。
+  - 审计修复：移除监听文件夹 / 超出后缀层级范围 / 磁盘上已消失的等待行现在会同时从调度器取消并让勾选行号前移；清空全部处理记录同时解除忽略并重置已完成行后立即重扫；自动开始开启时一个任务完成立即补派下一个等待任务；取消/暂停/出错后刷新自动批量页统计。
+- **自动更新链路修复**（GitHub Releases → 应用内更新 → 退出后静默安装 → 重启）：
+  - 启动检查改为请求 fork 的 GitHub Releases，版本比较支持 `-rN` 数值（`1.4.2-r19 > 1.4.2-r18`）；上游 `/api/version` 仅用于可选公告，不再参与版本判断、也不会覆盖 fork 的更新信息。
+  - 安装版：下载校验后启动独立 PowerShell 等待器（`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`，实测 `DETACHED_PROCESS` 下 PowerShell 脚本不执行、cmd 管道会卡死），等旧 PID 与 `VideoCaptioner.exe` / `videocaptioner-cli.exe` 退出后以 `/SILENT /CLOSEAPPLICATIONS /NORESTART /SP-` 静默安装；退出码 0/3010 启动新版本，否则重新打开现有版本并写日志 `%TEMP%\VideoCaptioner_update_install.log`。随后主窗口真正退出（停任务 → 正常退出标记 → 隐藏托盘 → quit），退出清理 `MainWindow.stop()` 跳过更新助手进程。
+  - 便携 zip：等待旧进程退出后解压到 `%TEMP%` 临时目录，再把压缩包内层 `VideoCaptioner\` 的内容复制覆盖到程序目录（不再套娃一层目录），失败不重启，日志 `%TEMP%\VideoCaptioner_update_portable.log`。
+  - 校验值优先取 Release 正文 sha256，正文没有时退回资产自带的 `digest` 字段。
+  - 新增测试：`tests/test_r19_selection_and_auto.py`（20 项）、`tests/test_r19_update_pipeline.py`（34 项，含真实运行一遍便携升级脚本的端到端用例）。
 
 ## CI and releases
 
