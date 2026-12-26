@@ -338,9 +338,13 @@ class MainWindow(FluentWindow):
         )
         w.yesButton.setText(self.tr("打开 GitHub"))
         w.cancelButton.setText(self.tr("打赏作者"))
+        # r20：与打赏弹窗一致 —— 点击弹窗外的遮罩区域也能关闭（此时不打开浏览器、也不打开打赏）
+        w.setClosableOnMaskClicked(True)
+        donate_requested = {"clicked": False}
+        w.cancelButton.clicked.connect(lambda *_: donate_requested.__setitem__("clicked", True))
         if w.exec():
             QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL))
-        else:
+        elif donate_requested["clicked"]:
             # 点击「打赏作者」时打开打赏对话框（单张打赏图片）
             self.donateDialog()
 

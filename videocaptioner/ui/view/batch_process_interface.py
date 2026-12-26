@@ -1130,7 +1130,9 @@ class BatchProcessInterface(QWidget):
             rows = self.checked_rows()
             n = len(rows)
             total = self.task_table.rowCount()
-            btn.setText(self.tr(f"批量操作（已选 {n}）") if n else self.tr("批量操作"))
+            # r20：按钮文字固定为「批量操作」（已选数量只放在 tooltip 里），
+            # 否则文字变长会把右侧的「全选」等控件往后推，布局随勾选数抖动。
+            btn.setText(self.tr("批量操作"))
             if n == 0:
                 tip = self.tr("先在任务表最左边勾选要处理的任务（可勾选顶部的「全选」或菜单里的「全选」），再在这里对所选任务执行开始、取消、删除或清除记录")
             else:

@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r19
-uv run python scripts/build_installer.py --version 1.4.2-r19 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r20
+uv run python scripts/build_installer.py --version 1.4.2-r20 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r19
+uv run python scripts/build_installer.py --version 1.4.2-r20
 ```
 
 Outputs:
@@ -115,7 +115,7 @@ release exists the app offers an in-app update (UpdateDialog). Upstream
 `/api/version` is still fetched only for optional announcements; fork builds
 never honour `update_required` (upstream can no longer disable pages) and any
 "download" link points to this fork's releases page. Builds carry a fork version
-such as `1.4.2-r19`.
+such as `1.4.2-r20`.
 
 ### r15: unified film-strip/play icon, readable donate dialog, auto batch processing
 
@@ -236,6 +236,12 @@ esume_all() / is_paused / 	ask_paused、pause_changed 信号；BatchTaskStatus.P
   - 便携 zip：等待旧进程退出后解压到 `%TEMP%` 临时目录，再把压缩包内层 `VideoCaptioner\` 的内容复制覆盖到程序目录（不再套娃一层目录），失败不重启，日志 `%TEMP%\VideoCaptioner_update_portable.log`。
   - 校验值优先取 Release 正文 sha256，正文没有时退回资产自带的 `digest` 字段。
   - 新增测试：`tests/test_r19_selection_and_auto.py`（20 项）、`tests/test_r19_update_pipeline.py`（34 项，含真实运行一遍便携升级脚本的端到端用例）。
+
+### r20: GitHub 信息弹窗点外部关闭 + 批量操作按钮文字固定（布局稳定）
+
+- **GitHub 信息弹窗**（左下角 GitHub 入口的 `MessageBox`）：`setClosableOnMaskClicked(True)` —— 点击弹窗外的遮罩区域即可关闭，效果与打赏弹窗一致；点外部关闭时既不打开浏览器也不打开打赏框。「打赏作者」按钮单独记录是否被点击（只有点它才打开 `DonateDialog`），「打开 GitHub」仍打开 fork 仓库，Esc 仍可关闭。
+- **批量操作按钮文字固定**：按钮文字恒为 `批量操作`，不再随勾选数量变成 `批量操作（已选 N）` —— 顶栏的「全选 / 自动开始 / 暂停处理 / 开始处理」不再因为文字变长而被往后推，布局在勾选 0 个、部分、全选时保持完全一致。已选数量只写在按钮的 tooltip 里（`已勾选 N 个任务：…`）。
+- 新增测试：`tests/test_r20_layout_and_dialogs.py`（8 项：真实 `MessageBox` 上点外部/点内部/打赏作者/打开 GitHub/Esc 五种路径；批量页与自动批量页勾选 0→N→全选→清空过程中按钮文字、宽度与顶栏控件坐标完全不变）；同步更新 `tests/test_r19_selection_and_auto.py` 的按钮文案断言。
 
 ## CI and releases
 

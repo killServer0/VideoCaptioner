@@ -433,7 +433,9 @@ class TestBatchSelectionUI:
         _click_row_checkbox(w, 1)
         assert w.checked_rows() == [1]
         assert w.checked_file_paths() == [w.task_table.item(1, 0).toolTip()]
-        assert w.batch_btn.text() == "批量操作（已选 1）"
+        # r20：按钮文字固定为「批量操作」，已选数量只放在 tooltip（布局不随勾选数抖动）
+        assert w.batch_btn.text() == "批量操作"
+        assert "已勾选 1" in w.batch_btn.toolTip()
         assert w.select_all_checkbox.checkState() == 1  # PartiallyChecked
         # 点序号区域也能切换（整格都是点击区）
         rect = header._row_check_rect(1)
@@ -447,7 +449,8 @@ class TestBatchSelectionUI:
         _click_row_checkbox(w, 0)
         _click_row_checkbox(w, 2)
         assert w.checked_rows() == [0, 2]
-        assert w.batch_btn.text() == "批量操作（已选 2）"
+        assert w.batch_btn.text() == "批量操作"
+        assert "已勾选 2" in w.batch_btn.toolTip()
         # 菜单项可用状态：有等待任务 → 开始/取消/删除/清除都可用
         for act in (w.start_selected_action, w.cancel_selected_action, w.remove_selected_action, w.clear_records_selected_action):
             assert act.isEnabled() is True, act.text()
@@ -479,7 +482,8 @@ class TestBatchSelectionUI:
         assert w.checked_rows() == [0, 1, 2, 3]
         assert w.select_all_checkbox.checkState() == Qt.Checked
         assert w.select_all_action.text() == "取消全选"
-        assert "已选 4" in w.batch_btn.text()
+        assert w.batch_btn.text() == "批量操作"
+        assert "已勾选 4" in w.batch_btn.toolTip()
         # 再点一次 → 全不选
         w.select_all_checkbox.click()
         _qapp().processEvents()
