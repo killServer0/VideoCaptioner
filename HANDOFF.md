@@ -18,7 +18,7 @@
 | fork / PR 目标 | `killServer0/VideoCaptioner`，主线 `master`；只向该仓库写（上游 `WEIFENG2333/VideoCaptioner` 只读） |
 | 当前版本 | `1.4.2-r21`（源码工作树里 `videocaptioner/_version.py` 被 gitignore，仍是旧的 `1.4.2-r4`，**以 workflow `DEFAULT_BUILD_VERSION` / 构建脚本为准**） |
 | 最新 Release | https://github.com/killServer0/VideoCaptioner/releases/tag/v1.4.2-r21 （安装版 + 便携 zip 两个资产，带 `digest: sha256:…`；id `498304100`） |
-| 真实安装目录 | `D:\VideoCaptioner` —— **2026-12-26 晚用户明确要求做 R20→R21 应用内升级测试后，已由软件自己的更新器从 r20 升到 r21**。真实用户数据根目录是 `%LOCALAPPDATA%\VideoCaptioner\VideoCaptioner\videocaptioner`（目录名 `VideoCaptioner\VideoCaptioner`）；`%LOCALAPPDATA%\VideoCaptioner\videocaptioner`（小写 v）是早期测试留下的旧目录，两边都有 settings.json / auto_batch / state.json 且内容一致（升级后应用又写了一份）。`VIDEOCAPTIONER_APPDATA` 环境变量可重定向（测试/冒烟用）。今后改动真实安装前先备份，见 §9。 |
+| 真实安装目录 | `D:\VideoCaptioner` —— 用户真实在用的安装，**2026-12-26 晚经软件自己的更新器连续完成 r20→r21→r22 两次应用内升级**（当前 = r22，文件 SHA-256 与 r22 dist 一致；见 §9、§10）。**真实用户数据目录是 `%LOCALAPPDATA%\videocaptioner\videocaptioner`**（启动器/实际运行进程打开的就是这个路径）；`%LOCALAPPDATA%\VideoCaptioner\VideoCaptioner\videocaptioner` 是大小写不同的同一个目录（Windows 文件系统大小写不敏感）。`VIDEOCAPTIONER_APPDATA` 环境变量可重定向（测试/冒烟用）。改动前先备份，见 §9。 |
 | 提交身份 | `git -c user.name='Server10109' -c user.email='273378210+Server10109@users.noreply.github.com' commit` |
 | 推送认证 | `GIT_ASKPASS=D:/!XZ/TRAE_Work/Video/_work/askpass.cmd`、`GIT_ASKPASS_REQUIRE=force`、`GIT_TERMINAL_PROMPT=0`（用完 `Remove-Item Env:...`） |
 
@@ -78,6 +78,7 @@
 | r19 | **任务表「带序号的复选框」+ 批量操作菜单** + **自动更新链路修复** + 自动批量处理审计修复 | 见 §3.1、§3.2；`test_r19_selection_and_auto.py` 20 项、`test_r19_update_pipeline.py` 34 项（r21 又加 1 项 = 35） |
 | r20 | GitHub 信息弹窗点外部关闭；批量操作按钮文字固定（不再拼「已选 N」，布局稳定） | `test_r20_layout_and_dialogs.py` 8 项；`test_r19_selection_and_auto.py` 改断言 |
 | r21（已发布，PR #23，merge `e1bf873`，Release id `498304100`） | ① **检查更新备用通道**：API 返回 403/429/5xx/连接失败/超时/非 JSON 时自动改走 Releases 网页（`releases/latest` 302 + `releases.atom` + `releases/expanded_assets/<tag>`），版本比较/pick_asset/sha256/下载校验/安装链路完全沿用；② 测试隔离修复（`tempfile.gettempdir` 被永久替换、缓存开关不还原，见 §4.4）；③ 新增 `HANDOFF.md`；版本 bump 到 `1.4.2-r21` | 产品代码只动 `videocaptioner/core/update/updater.py`；新增 `tests/test_r21_update_fallback.py` 21 项；fork 回归 598 passed；**真机 r20→r21 应用内升级实测通过，见 §9** |
+| r22（已发布，PR #25，merge `2fb1161`，Release id `498346577`） | ① **托盘悬停提示只显示 `VideoCaptioner`**；② **托盘右键菜单新增「开始 / 暂停」**（无任务在跑 → 开始/播放图标；有任务在跑 → 暂停/暂停图标；点击 = `MainWindow.on_tray_toggle()`）；③ **更新时任务保护**：更新框预检并提示正在跑的任务数；下载期间禁止关闭（稍后置灰、Esc/点外/× 忽略）；未开始时关闭且任务在跑/正在下载 → 确认框；退出更新前把未完成任务写入 `jobs/update_resume.json`，新版本首次启动恢复到列表并提示（不自动开跑；处理中的任务在最近检查点停下后从头重排，不是断点续传）；④ `updater.is_downloading_update()`；版本 → `1.4.2-r22` | 改 `tray_icon.py / main_window.py / batch_process_thread.py / batch_process_interface.py / auto_batch_interface.py / UpdateDialog.py / updater.py / job_journal.py`；新增 `tests/test_r22_taskbar_toggle.py` 24 项；fork 回归 **622 passed**；**真机 r21→r22 应用内升级 + 托盘菜单 开始→暂停→退出 实测通过（§10）** |
 
 ---
 
@@ -101,7 +102,8 @@
 ### 3.2 自动更新链路（r19 修复，后续别踩回去）
 
 - **检查更新（r21）**：`updater.fetch_latest_update(current_version)` 先请求 `https://api.github.com/repos/killServer0/VideoCaptioner/releases/latest`（UA `VideoCaptioner-Updater`，未登录）。API 返回 403（未登录限流 60 次/小时/IP，共享出口 IP 上会提前用尽）/429/5xx、`URLError`、超时、非 JSON 时**自动回退** `_fetch_release_via_web(timeout)`：`releases.atom` 取最新条目（版本 tag、说明 HTML→纯文本、发布时间）、`releases/latest`（302 → `/releases/tag/<tag>`）确认最新正式 tag（失败时取 atom 第一条）、`releases/expanded_assets/<tag>` 解析资产行（`<a href=".../releases/download/...">`、`sha256:<64hex>` digest、近似大小如 `202 MB`，跳过 Source code 行、忽略非本仓库链接）。返回与 REST 同形的 dict，之后的 `is_newer/pick_asset/parse_sha256/_sha256_from_asset/UpdateInfo` 与 API 通道共用。两通道都失败才返回失败串，含两个原因。下载 `download_update` 打的是 `github.com/.../releases/download/...` 直链（不走 API），sha256 来自 atom 正文或 expanded_assets digest，照常校验。**注意**：网页通道的 `size` 是近似值（`_parse_human_size`），仅作 `Content-Length` 缺失时的进度条兜底；`releases/latest` 只认正式版（pre-release 不会成为 latest，与 REST `/releases/latest` 语义一致）。日志关键字：`尝试 Releases 网页备用通道` / `已通过 Releases 网页备用通道获取最新版本信息` / `Releases 网页备用通道也不可用`。
-- **升级到 r21 之后**，限流时点「检查更新」仍能正常发现新版并走完整个应用内更新（真机日志见 §9）。但**从 r20 升到 r21 那次运行的是 r20 自己的旧代码**：r20 没有备用通道，若当时 API 恰被限流会提示失败，稍后重试或手动装 r21 即可。
+- **升级到 r21 之后**，限流时点「检查更新」仍能正常发现新版并走完整个应用内更新（真机日志见 §9、§10：r21→r22 那次检查更新 API 正 403，自动走网页备用通道拿到 r22 并升级成功）。
+- **r22 起：更新期间正在跑的任务怎么办**（`main_window.update_busy_state()` / `UpdateDialog(report_busy / _on_worker_busy / closeEvent / reject)` / `job_journal.save_update_resume / load_update_resume / clear_update_resume` / `MainWindow._save_update_resume_snapshot / _restore_update_resume`）：更新框打开时预检「有任务在跑 → 提示 N 个任务、点立即更新会先暂停保存、重开后恢复到列表」；下载/安装助手启动期间 `稍后` 置灰，Esc、点外部、标题栏 × 都只提示等待；尚未点立即更新时关闭，如果任务在跑或正在下载会弹 `QMessageBox`（返回 / 关闭更新窗口）。点立即更新后：下载 → sha256 校验 → 等旧进程退出 → 静默安装 → 启动新版本**不可中断**；`request_exit_for_update → quit_from_tray` 在 `stop_all` **之前**把两页未完成任务（处理中/等待中/已暂停）写 `jobs/update_resume.json`；停任务走 r18 的协作暂停语义（运行中任务在最近检查点停下，进度不保留，恢复后从头重新排队）；重启后 `_restore_pending_jobs` 先读快照，把仍存在的文件加回页面（批量页恢复任务类型），**不自动开跑**，常驻 InfoBar 提示点开始/托盘右键开始；文件已不存在的跳过。自动批量页若开着「自动开始」，扫描后会自动开跑（页面语义）。快照存在时不再走旧的崩溃续跑（避免重复入队）。真机 r21→r22 时真实任务列表为空，此路径只由单测覆盖（§4.2 r22 模块 24 项）。
 - 检查更新：`updater.fetch_latest_update(current_version)` 请求 `https://api.github.com/repos/killServer0/VideoCaptioner/releases/latest`；`is_newer/parse_version` 支持 `-rN`（`1.4.2-r19 > 1.4.2-r18`，`1.4.3 > 1.4.2-r99`）。启动检查 `VersionChecker.perform_check` 与设置页 `UpdateCheckThread` 都走它；上游 `/api/version` 只用于可选公告，**不得**让上游 `latest_version/update_required/download_url` 覆盖 fork 结果。
 - sha256：`parse_sha256(notes)` 优先，空则 `_sha256_from_asset(asset)` 读 `digest: "sha256:<64hex>"`。
 - 安装版（.exe）：**不能**在当前进程里直接 `Popen(Setup.exe)`（安装器 r12 的 PrepareToInstall 检测到 `VideoCaptioner.exe`/`videocaptioner-cli.exe` 在运行会中止；`CloseApplications=no` 让 `/CLOSEAPPLICATIONS` 无效；`[Run]` 带 `skipifsilent` 静默装完不启动）。流程：`_UpdateWorker._default_installer` → `updater.install_installer_after_exit(path, os.getpid(), relaunch_exe=…)` 写 `%TEMP%\VideoCaptioner_install_update_<pid>.ps1`（utf-8-sig / BOM）并 `Popen(["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File",script], **_detach_kwargs())` → 返回文案 → `UpdateDialog._on_done` accept 后 `_on_restart_requested` → 注入的 `exit_callback`（`MainWindow.request_exit_for_update`）→ `quit_from_tray()`（停批量/自动任务、关首页、`job_journal.mark_clean_exit()`、`close()`、`QApplication.quit()`；看门狗见 exit 0 + clean_exit 自行退出）。
@@ -138,7 +140,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 
 `_work\r20_run_pytest.py <timeout秒> <pytest参数…>` 是一个带硬超时的包装（输出最后 45 行 + `EXIT n`），**建议用它跑大套件**：直接 `python -m pytest` 遇到挂死的用例会无限等；某些旧用例（见 4.4）会触发无法退出的情况。
 
-### 4.2 fork 自己的回归（权威集合，**598 passed / 0 failed**，约 2 分 16 秒，2026-12-26 晚 r21 实测）
+### 4.2 fork 自己的回归（权威集合，**622 passed / 0 failed**，约 3 分钟，2026-12-26 晚 r22 实测；日志 `_work\r22_final_regression.txt`）
 
 ```powershell
 & .\.venv\Scripts\python.exe -X utf8 _work\r20_run_pytest.py 600 tests/test_cli tests/test_r4_fixes.py tests/test_r5_fixes.py `
@@ -148,11 +150,12 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
   tests/test_restored_features.py tests/test_old_day_channel.py tests/test_public_service.py tests/test_public_quota_paths.py `
   tests/test_console_windows.py tests/test_fork_defaults_branding.py tests/test_settings_layout.py tests/test_r15_icon_autobatch.py `
   tests/test_r16_upgrade_autobatch_options.py tests/test_r17_collapse_settings.py tests/test_r18_pause_processing.py `
-  tests/test_r19_selection_and_auto.py tests/test_r19_update_pipeline.py tests/test_r20_layout_and_dialogs.py tests/test_r21_update_fallback.py
+  tests/test_r19_selection_and_auto.py tests/test_r19_update_pipeline.py tests/test_r20_layout_and_dialogs.py tests/test_r21_update_fallback.py tests/test_r22_taskbar_toggle.py
 ```
-（口径变化：r20 时 556 没算 `test_console_windows.py`/`test_public_quota_paths.py`；体检轮把 r19 更新链测试 +1 并纳入这两个模块 = 577；**正式发布的 r21** 又加了 `test_r21_update_fallback.py` 21 项 = **598**。日志 `_work\r21_final_regression.txt`。）
+（口径变化：r20 时 556 没算 `test_console_windows.py`/`test_public_quota_paths.py`；体检轮把 r19 更新链测试 +1 并纳入这两个模块 = 577；r21 加 `test_r21_update_fallback.py` 21 项 = 598（`_work\r21_final_regression.txt`）；**r22 加 `test_r22_taskbar_toggle.py` 24 项 = 622**（`_work\r22_final_regression.txt`）。）
 
 - ruff：`& .\.venv\Scripts\ruff.exe check videocaptioner tests --output-format concise` → All checks passed。
+- r22 新增 `tests/test_r22_taskbar_toggle.py` 24 项（见该文件头文档）；同步改了 `test_r7_model_picker.py::TestTrayIcon`（菜单 3 项、tooltip 只有软件名）与 `test_r19_update_pipeline.py` 里两个 `show_for` 假实现的签名（新增 `busy_probe`/`hint` 关键字）。
 - 新增测试：`test_r19_selection_and_auto.py` 20、`test_r19_update_pipeline.py` 35（含体检轮新增 1 项 tempfile 守卫）、`test_r20_layout_and_dialogs.py` 8、**`test_r21_update_fallback.py` 21**（API 成功不碰网页；API 403/429/502/URLError/Timeout/非JSON 六种失败都回退并发现新版；网页通道已是最新/旧版/无安装包/仅便携 zip/正文 sha 优先/digest 校验下载/两通道都挂；atom 与 expanded_assets 解析器含外站链接与缺 digest 容错）。
 - 注意：跑 r15–r20 这类「UI 重」的测试会创建真实 qfluentwidgets 窗口（offscreen），耗时主要在这里；`_UIHarness` 用假工作线程（`tests/test_r19_selection_and_auto.py::_UIHarness` 可复用），并把 `task_type_combo` 设成「批量转录」（全流程的假线程会一路重试到跑完整流程）。
 
@@ -235,7 +238,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 
 - **语言**：回复用户用简体中文；代码标识符/命令/日志保持原样。
 - **只写 fork**：PR/Release/分支只能动 `killServer0/VideoCaptioner`；上游 `WEIFENG2333/VideoCaptioner` 只读（不 PR、不评论、不打 tag）。
-- **真实安装**：`D:\VideoCaptioner` 与 HKCU 卸载键 `{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}_is1` 是用户真实在用的安装（截至 2026-12-26 晚 = r21）。**2026-12-26 晚经用户明确要求（"用 R21 做一次测试…点击检查更新后能否正确拉取并更新至 R21"）已在该安装上端到端跑通应用内升级**（§9）。今后要再动它（发新版后升级/重装/回退）：先把安装目录、真实用户数据、两个注册表键备份到 `_work\rNN_backup\`；平时验证用隔离 `VIDEOCAPTIONER_APPDATA` 冒烟/离屏测试，只有在用户明确要求真机升级时才动真实安装；绝不要动 `HKCU\Software\OldDayVideoCaptioner` 的 `InstallDir`（回退时用 `.reg` 恢复）。
+- **真实安装**：`D:\VideoCaptioner` 与 HKCU 卸载键 `{7B1E4C1A-6D0E-4B8B-9E3C-5F0A2D9C4E61}_is1` 是用户真实在用的安装（截至 2026-12-26 晚 = r22；当晚经用户要求连续完成 r20→r21→r22 两次应用内升级，§9、§10）。今后要再动它（发新版后升级/重装/回退）：先把安装目录、真实用户数据（`%LOCALAPPDATA%\videocaptioner\videocaptioner`）、两个注册表键备份到 `_work\rNN_backup\`；平时验证用隔离 `VIDEOCAPTIONER_APPDATA` 冒烟/离屏测试，只有在用户明确要求真机升级/真机验证时才动真实安装；绝不要动 `HKCU\Software\OldDayVideoCaptioner` 的 `InstallDir`（回退时用 `.reg` 恢复）。**特别注意**：在真实安装上点托盘的「开始」会真的开始处理自动批量页列表里的任务（本机真实设置监听了 `D:\!XZ\TRAE_Work\Video` 整个目录，扫出 200+ 个文件）；本机没有可用转录模型时它们会秒失败重试，但仍会写大量日志并消耗 CPU。测试托盘按钮前先确认列表内容；测完点「暂停」再点「退出」，并确认 `auto_batch\state.json` 与 `settings.json` 没被改写。
 - **删除只进回收站**（`Microsoft.VisualBasic.FileIO.FileSystem::DeleteFile/DeleteDirectory … SendToRecycleBin`），不要 `Remove-Item -Recurse -Force` 删数据目录/仓库文件；临时构建产物清理用回收站或留着。
 - **artifacts/ 永不提交**（untracked；`.gitignore` 没写 artifacts，靠自觉）；`videocaptioner/_version.py` 被 gitignore（仓库里那份是旧的 `1.4.2-r4`，不要惊讶；打包脚本会写 `STAGE/videocaptioner/_version.py`）。
 - **不要未经用户要求就 `git commit` / `push` / 发 Release**（每轮用户明确要求才做；2026-12-26 晚用户要求用 r21 做 R20→R21 真机更新测试，为让软件能拉到 r21 已按流程发布 r21 并完成测试）。
@@ -292,3 +295,32 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 **证据目录** `_work\r21_e2e\`：`r21_01_launched.png`、`r21_02_later.png`、`r21_03b_settings.png`、`r21_04_settings_bottom.png`、`r21_05_checking.png`、`r21_06_update_dialog.png`、`r21_07_downloading.png`、`r21_09_after_restart.png`、`r21_10_r21_settings_bottom.png`、`r21_11_r21_up_to_date.png`、`r21_15_checking2.png`；日志副本 `update_install_helper.log`、`update_install_helper_24712.ps1`、`real_app_log_after_update.txt`、`install_r20.log`；输入工具 `_work\r21_gui.py`（Win32 `SendInput` 真实鼠标 + PIL 截图；屏幕 2560×1600、150% 缩放，Qt 逻辑坐标×1.333=物理像素）。
 
 **操作备注（下次真机验证直接抄）**：① 本机 DSH 占用前台，先 `python _work\r21_gui.py activate <hwnd>` 把 VideoCaptioner 窗口正常置前（不要把 DSH 窗口最小化/关闭）；② 物理坐标：齿轮 (531,1309)、设置页滚动区中心 (1300,1000) 滚轮 -45、关于卡片「检查更新」按钮 (1927,1162)、更新对话框「立即更新」按钮中心约 (1658,1118)；不同 DPI/窗口位置坐标会变，先截图按颜色/文字定位；③ 真实更新后旧进程 PID、窗口句柄都会变，要重新 `windows` 列；④ 本机 CUA 对 explorer 的授权超时，所以用 Win32 SendInput + PIL 截屏（真实系统输入，与手动操作等价）；⑤ `%LOCALAPPDATA%\VideoCaptioner\videocaptioner\updates\`（旧目录）与真实目录 `...\VideoCaptioner\VideoCaptioner\videocaptioner\updates\` 里各留着下载的 r21 安装包（212 MB）——这是自动更新下载缓存，可留可清；⑥ 当前真实安装已是 r21 且 r21 进程仍在运行（PID 17852 + 看门狗 21672），不要误杀。
+
+
+---
+
+## 10. 真机 R21→R22 应用内升级 + 托盘「开始/暂停」验证（2026-12-26 晚第二轮，r22 已发布）
+
+**发布**：`1.4.2-r22` 提交 `77ff9bd` → PR #25 → merge `2fb1161`；Release `v1.4.2-r22` id `498346577`，资产 `VideoCaptioner-Setup-win64-1.4.2-r22.exe` 212,198,951 B sha256 `c582e755ce62c82132c041364ae12f0e0b23563b62ee38737e234621ae66a6ce`、`VideoCaptioner-1.4.2-r22-windows-x64.zip` 289,399,932 B sha256 `8c94be64b3cc5859d584a8340f39a05c5760baf9d8ece63dd241d60fc6ba0e5c`（digest 已核对，已复制到 `artifacts\`）；载荷/回执 `_work\r22_release.json`、`r22_release_final.json`、`r22_upload_{exe,zip}_resp.json`。构建脚本 `build_r22_staged.py`（staged `_work\r22_build`，约 5 分钟），GUI 冒烟 exit 0（隔离 APPDATA）。
+
+**起点**：真实安装 `D:\VideoCaptioner` 为 r21（PID 17852，看门狗 21672），已备份到 `_work\r22_backup\`（`install_r21\` 391 文件 630.9 MB、`appdata_r21\` 31 文件 233.6 MB（含之前下载的 r21/r22 安装包缓存）、两个注册表键 `.reg`、开始菜单快捷方式）。真实设置里「自动开始」为关。
+
+**时间线（真实鼠标点击，未注入 mock）**：
+1. 19:40:42 在 r21 设置页真实点击「检查更新」。真实 `app.log`：`updater - WARNING - GitHub API 检查更新失败（…403…），尝试 Releases 网页备用通道` → `已通过 Releases 网页备用通道获取最新版本信息：v1.4.2-r22`（**r21 备用通道真机生效**）。更新框显示 `当前版本 v1.4.2-r21 → 最新版本 v1.4.2-r22`、`VideoCaptioner-Setup-win64-1.4.2-r22.exe（202.0 MB）· 带 sha256 校验`、r22 更新说明（`r22_02_after_check_click.png`）。
+2. 19:41:13 点「立即更新」（`r22_03_downloading.png` 正在准备/下载，稍后置灰）。**下载很慢**：19:42–19:44 一度约 0–50 KB/s（同一时刻 `curl` 和新建 `urllib` 连接能到 0.65–1.4 MB/s），19:45:11 起恢复到 1.2 MB/s → 峰值约 7.4 MB/s（同样的 CDN，波动来自出口网络/代理 198.18.0.28，与更新器逻辑无关）；19:45:44 下完 212,198,951 B（含下载中多次停顿，总计约 4.5 分钟），sha256 校验通过后等待器启动。
+3. 等待器日志（副本 `_work\r22_e2e\update_install_helper.log`）：19:45:45 旧 PID 17852 退出、看门狗 21672 随后退出 → 19:45:46 启动静默安装 `…\videocaptioner\updates\VideoCaptioner-Setup-win64-1.4.2-r22.exe` → 19:46:08 安装器 exit 0、`launched new version: D:\VideoCaptioner\VideoCaptioner.exe`。新进程 PID 5968（19:46:08 起）、新看门狗 5064（19:46:12）；真实 `app.log`：`已启动安装器等待器（等 pid 17852 退出后静默安装）`、`自动更新：安装助手已就绪，正在退出当前版本…`、`托盘退出：正在停止任务并退出`、`启动检查更新：已是最新版本（1.4.2-r22）`、`Successfully fetched version info: 1.4.2-r22`。
+4. 核对：`VideoCaptioner.exe` 33,745,311 B / `videocaptioner-cli.exe` 33,572,859 B，ProductVersion `1.4.2-r22`，两者 SHA-256 与 r22 dist 一致；dist 全部文件存在于安装目录且大小一致；卸载键与 `OldDayVideoCaptioner.Version` 均为 `1.4.2-r22`；开始菜单 3 个快捷方式 19:46:07 重建；`settings.json`（3949 B）与 `auto_batch\state.json`（4064 B，10 条处理记录）与升级前备份**逐字节相同**；`jobs\update_resume.json` 不存在（更新前无未完成批量任务，符合预期）。
+5. 桌面出现 r22 主界面（`r22_04_after_restart_r22.png`，底部 `© VideoCaptioner 1.4.2-r22`）。
+
+**托盘菜单真机验证**（r22 进程 5968；Win32 SendInput 真实鼠标）：
+- 托盘图标物理坐标约 (2006,1564)（2560×1600 屏幕、底部任务栏展开区）；右键后出现 Qt 弹出菜单（窗口类 `Qt5152QWindowPopupDropShadowSaveBits`，rect (2007,1446)-(2285,1563)），截图 `r22_11_tray_menu_open.png` / 裁剪 `_menu_crop2.png`：**显示主窗口 / 开始（播放图标） / 退出 VideoCaptioner**（空闲时）。
+- 托盘悬停 tooltip：单元测试断言 `TrayIcon.toolTip() == "VideoCaptioner"`（无长说明）、菜单项切换文字与真实图标像素（PLAY vs PAUSE）；**真机截图未捕捉到 Explorer 的 tooltip 气泡**（本机 DSH 窗口占前台、截屏由工具进程抓取，悬停多秒也未见 tooltip 窗口）——列为未真机验证项，逻辑由离屏真实 QSystemTrayIcon 对象单测覆盖。
+- 点「开始」：真实点击后 `batch_process_thread` 日志出现 `开始任务：D:\!XZ\TRAE_Work\Video\_work\...（全流程处理）`——托盘「开始」真的让等待中的批量任务开跑了（这些任务来自用户真实设置里自动批量页对 `D:\!XZ\TRAE_Work\Video` 的扫描列表；本机当前没有可用转录模型，任务很快报「音频转换失败」并自动重试，**没有产生任何输出文件/处理记录**：`auto_batch\state.json` 仍与备份逐字节相同）。
+- 有任务在跑时再右键托盘：`r22_14_tray_menu_while_running.png` / `_menu_crop4.png` 显示菜单第二项已变成 **「暂停」（暂停图标）**。点「暂停」后日志 `批量处理已暂停：185 个任务受影响（运行中 1）`，之后不再有新任务日志、`journal.json` 无 running、`ffmpeg/ffprobe` 子进程为 0。
+- 暂停后再右键：`r22_16_tray_menu_after_pause.png` / `_menu_crop5.png` 第二项变回 **「开始」**。
+- 最后点「退出 VideoCaptioner」：进程 5968/5064 全部退出，日志 `托盘退出：正在停止任务并退出`，`journal.json` → `clean_exit: true, running: []`。本次测试打开的 r22 实例已正常关闭；真实安装保持 r22，`settings.json` / `auto_batch/state.json` 与测试前备份逐字节一致。
+- **副作用说明**：真机点「开始」让自动批量页那次会话的 220 条扫描列表进入处理（约 185 条被排队/运行，全部因缺少可用转录模型立即失败重试并最终被暂停/取消，未写入处理记录、未生成成片）；`app.log` 多了这批重试记录（副本 `_work\r22_e2e\real_app_log_final.txt`）。自动批量页的监听文件夹 / 记录表 / 忽略表均未改变。下次打开 r22 时自动批量页会像以前一样重新扫出这些"未处理"视频（只列出，不自动开始）。
+
+**证据目录** `_work\r22_e2e\`：`r22_01_r21_start.png`、`r22_02_after_check_click.png`、`r22_03_downloading.png`、`r22_04_after_restart_r22.png`、`r22_11_tray_menu_open.png`、`r22_14_tray_menu_while_running.png`、`r22_16_tray_menu_after_pause.png`、`r22_17_after_tray_quit.png`、`_menu_crop*.png`；`update_install_helper.log`、`update_install_helper_17852.ps1`、`real_app_log_final.txt`。
+
+**已知限制（r22）**：① 「开始/暂停」在 Windows 通知区域图标的右键菜单里；任务栏按钮本身的 Jump List / 缩略图工具栏未做（设计文档 `taskbar_button.py` 的探索已放弃并移入回收站），如果用户要的是"任务栏图标右键 Jump List"，需要另开一轮用原生 COM（ICustomDestinationList 或 ITaskbarList3.ThumbBarAddButtons）实现；② 更新退出时正在跑的任务是"最近检查点停下 → 新版本启动后恢复到列表、手动/自动重新从头跑"，不是断点续传；③ 下完更新包到安装器启动之间程序无法取消（已校验、等待器已启动），这是 r19 设计；④ 下载期间窗口关闭被禁用（只能等下载完成/失败）。
