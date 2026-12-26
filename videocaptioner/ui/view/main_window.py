@@ -63,6 +63,7 @@ class MainWindow(FluentWindow):
         self._force_quit = False
         self._resume_job_id = resume_job_id
         self.trayIcon = None
+        self._processing_running = False
         # r7：标记本次启动（clean_exit=False），异常退出后下次启动据此续跑
         try:
             job_journal.mark_app_start()
@@ -130,8 +131,117 @@ class MainWindow(FluentWindow):
         if tray is not None:
             tray.showRequested.connect(self._show_from_tray)
             tray.quitRequested.connect(self.quit_from_tray)
+            # r22：托盘右键菜单「开始 / 暂停」；初始无任务在跑 → 显示「开始」
+            tray.toggleRequested.connect(self.on_tray_toggle)
+            tray.set_processing_running(False)
             # 关了窗口也不退出：任务继续在后台跑
             QApplication.setQuitOnLastWindowClosed(False)
+        # r22：两个批量页的调度器「有任务在跑 ⇄ 停下」→ 同步托盘菜单文字
+        for page_name in ("batchProcessInterface", "autoBatchInterface"):
+            page = getattr(self, page_name, None)
+            if page is None:
+                continue
+            try:
+                page.batch_thread.processing_active.connect(self.on_processing_active_changed)
+            except Exception:  # noqa: BLE001
+                logger.debug("页面 %s 的批量线程不支持 processing_active", page_name, exc_info=True)
+
+    # ---------------- r22：托盘「开始 / 暂停」与处理状态 ----------------
+
+    def on_processing_active_changed(self, _active: bool = False) -> None:
+        """任一批量页报告处理状态变化 → 重新计算「现在有没有任务在跑」并刷新托盘菜单项文字/图标。"""
+        try:
+            self._refresh_tray_processing_action()
+        except Exception:  # noqa: BLE001
+            logger.exception("刷新托盘处理按钮失败")
+
+    def _any_processing_running(self) -> bool:
+        """当前是否有任务真的在跑（批量处理页或自动批量处理页的调度器）。"""
+        for page_name in ("batchProcessInterface", "autoBatchInterface"):
+            page = getattr(self, page_name, None)
+            if page is None:
+                continue
+            try:
+                if page.batch_thread.has_active_work():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def _refresh_tray_processing_action(self) -> None:
+        running = self._any_processing_running()
+        self._processing_running = running
+        tray = getattr(self, "trayIcon", None)
+        if tray is not None:
+            try:
+                tray.set_processing_running(running)
+            except Exception:  # noqa: BLE001
+                logger.debug("更新托盘菜单项失败", exc_info=True)
+
+    def on_tray_toggle(self) -> None:
+        """托盘右键菜单「开始 / 暂停」。
+
+        * 有任务在跑 → 交给正在跑的那个页面暂停（暂停不是取消：等待中的保持排队，已暂停的可继续）；
+        * 没有任务在跑 → 先看自动批量处理页（它受「自动开始」约束），再看批量处理页；
+          哪一页有等待中/已暂停的任务就由哪一页开始/继续。
+        """
+        pages = [p for p in (getattr(self, "autoBatchInterface", None), getattr(self, "batchProcessInterface", None)) if p is not None]
+        running_pages = []
+        for page in pages:
+            try:
+                if page.batch_thread.has_active_work():
+                    running_pages.append(page)
+            except Exception:  # noqa: BLE001
+                pass
+        if running_pages:
+            for page in running_pages:
+                try:
+                    page.tray_toggle()  # 各自 pause_processing()
+                except Exception:  # noqa: BLE001
+                    logger.exception("托盘暂停任务失败")
+            self._refresh_tray_processing_action()
+            return
+        # 没有在跑的任务：优先交给有等待任务的页面开始/继续
+        ordered = []
+        for page in pages:
+            if not getattr(page, "tray_toggle_supported", lambda: True)():
+                continue
+            ordered.append(page)
+        # 有等待/已暂停任务的页面排在前面
+        def _waiting(page) -> int:
+            try:
+                n = 0
+                for row in range(page.task_table.rowCount()):
+                    item = page.task_table.item(row, 2)
+                    if item is not None and item.text() in ("等待中", "已暂停"):
+                        n += 1
+                return n
+            except Exception:  # noqa: BLE001
+                return 0
+
+        ordered.sort(key=lambda p: -_waiting(p))
+        started_any = False
+        for page in ordered:
+            if _waiting(page) <= 0:
+                continue
+            try:
+                result = page.tray_toggle()
+            except Exception:  # noqa: BLE001
+                logger.exception("托盘开始任务失败")
+                continue
+            if result in ("started", "paused"):
+                started_any = True
+                break
+        self._refresh_tray_processing_action()
+        if not started_any:
+            # 没有可开始的任务：切到批量处理页给出原有提示（无任务/无待处理任务），不让用户觉得点了没反应
+            batch = getattr(self, "batchProcessInterface", None)
+            if batch is not None:
+                try:
+                    self.switchTo(batch)
+                    batch.start_all_tasks()
+                except Exception:  # noqa: BLE001
+                    logger.exception("托盘开始提示失败")
 
     def _show_from_tray(self):
         try:
@@ -145,6 +255,14 @@ class MainWindow(FluentWindow):
         """托盘菜单「退出」：真正结束——停任务、写正常退出标记、隐藏托盘并退出。"""
         if self._force_quit:
             return
+        # r22：如果是「自动更新」触发的退出，在停任务之前先记下还没处理完的批量任务，
+        # 新版本重启后由 _restore_pending_jobs 恢复到列表并提示用户继续。
+        if getattr(self, "_exit_for_update_started", False) and not getattr(self, "_update_resume_saved", False):
+            self._update_resume_saved = True
+            try:
+                self._save_update_resume_snapshot()
+            except Exception:  # noqa: BLE001
+                logger.exception("保存更新恢复快照失败")
         self._force_quit = True
         logger.info("托盘退出：正在停止任务并退出")
         try:
@@ -191,7 +309,189 @@ class MainWindow(FluentWindow):
             return
         self._exit_for_update_started = True
         logger.info("自动更新：安装助手已就绪，正在退出当前版本以完成覆盖安装（%s）", message or "")
+        try:
+            busy, detail = self.update_busy_state()
+            if busy:
+                # 走到这里说明后台等待器已经启动、更新包也已校验：退出不可取消，只能如实记录将中断什么
+                logger.warning(
+                    "自动更新：退出时仍有任务/下载在进行（%s）——将暂停保存并在新版本启动后恢复",
+                    detail.replace("\n", " ")[:300],
+                )
+        except Exception:  # noqa: BLE001
+            pass
         self.quit_from_tray()
+
+    def _save_update_resume_snapshot(self) -> int:
+        """r22：更新退出前把两个批量页里还没处理完的任务（处理中/等待中/已暂停）写进恢复快照。"""
+        pages = []
+        for page_name, source in (("batchProcessInterface", "batch"), ("autoBatchInterface", "auto")):
+            page = getattr(self, page_name, None)
+            if page is None:
+                continue
+            try:
+                paths = list(page.pending_tray_items())
+            except Exception:  # noqa: BLE001
+                logger.debug("读取 %s 未完成任务失败", page_name, exc_info=True)
+                continue
+            if not paths:
+                continue
+            try:
+                batch_type = page.task_type_combo.currentText()
+            except Exception:  # noqa: BLE001
+                batch_type = ""
+            pages.append({"source": source, "paths": paths, "batch_type": batch_type})
+        saved = job_journal.save_update_resume(pages)
+        total = sum(len(p["paths"]) for p in pages)
+        if saved:
+            logger.info("自动更新：已保存恢复快照（%d 个未完成任务）→ 新版本启动后会恢复到列表", total)
+        else:
+            logger.info("自动更新：没有未完成的批量任务，无需恢复快照")
+        return total if saved else 0
+
+    def update_busy_state(self) -> tuple:
+        """r22：此刻关闭更新窗口/退出更新会发生什么。
+
+        返回 ``(busy: int, detail: str)``：busy=0 没有正在进行的任务或下载；busy=1 有任务正在处理；
+        busy=2 正在下载更新；busy=3 两者都有。detail 是给用户看的中文说明（含具体任务数）。
+        """
+        running = self._any_processing_running() if (hasattr(self, "batchProcessInterface") or hasattr(self, "autoBatchInterface")) else False
+        downloading = False
+        try:
+            from videocaptioner.core.update import updater as _U
+
+            downloading = bool(_U.is_downloading_update())
+        except Exception:  # noqa: BLE001
+            downloading = False
+        # 更新对话框自己的下载线程也在忙（updater 计数在 read 循环里才置位，这里补上「刚点立即更新」的间隙）
+        dialog_busy = False
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            for w in QApplication.topLevelWidgets():
+                if getattr(w, "_updated", None) is True or not hasattr(w, "report_busy"):
+                    continue
+                if str(getattr(w, "windowTitle", lambda: "")()) != "发现新版本":
+                    continue
+                b, _ = w.report_busy()
+                if b:
+                    dialog_busy = True
+        except Exception:  # noqa: BLE001
+            dialog_busy = False
+        downloading = downloading or dialog_busy
+        n_tasks = 0
+        for page_name in ("batchProcessInterface", "autoBatchInterface"):
+            page = getattr(self, page_name, None)
+            if page is None:
+                continue
+            try:
+                for t in page.batch_thread.current_tasks.values():
+                    if str(getattr(t, "status", "")) in ("处理中", "等待中", "已暂停"):
+                        n_tasks += 1
+            except Exception:  # noqa: BLE001
+                pass
+        busy = (1 if running else 0) + (2 if downloading else 0)
+        parts = []
+        if downloading:
+            parts.append(self.tr("正在下载更新包。"))
+        if running:
+            if n_tasks:
+                parts.append(self.tr(f"当前有 {n_tasks} 个任务正在处理（含排队/已暂停）。"))
+            else:
+                parts.append(self.tr("当前有任务正在处理。"))
+        detail = "\n".join(parts)
+        if busy:
+            if downloading and running:
+                detail += self.tr("\n点「立即更新」：等待下载/校验完成后直接进入安装；处理中的任务会在最近检查点暂停并保存，新版本启动后恢复到列表。")
+            elif running:
+                detail += self.tr("\n点「立即更新」：先下载并校验，随后暂停任务、保存并在新版本启动后恢复；也可以在任务空闲时再更新。")
+            else:
+                detail += self.tr("\n更新下载期间请勿关闭程序；下载完成后会提示。")
+        return busy, detail
+
+    def _restore_update_resume(self) -> None:
+        """r22：应用内更新后首次启动 —— 把更新前没处理完的批量任务恢复到各自列表（不自动开跑），并提示。"""
+        snap = job_journal.load_update_resume()
+        if not snap:
+            return
+        pages = snap.get("pages") or []
+        self._update_resume_pending = snap
+        restored = 0
+        rows = []
+        for page in pages:
+            source = page.get("source")
+            paths = [p for p in page.get("paths") or [] if os.path.isfile(p)]
+            missing = len(page.get("paths") or []) - len(paths)
+            if source == "auto":
+                page_obj = getattr(self, "autoBatchInterface", None)
+                if page_obj is None:
+                    continue
+                try:
+                    added = 0
+                    for p in paths:
+                        if page_obj._find_row(p) < 0:
+                            page_obj.add_task_to_table(p)
+                            added += 1
+                    if added:
+                        try:
+                            page_obj.refresh_stats()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    restored += added
+                    if added or missing:
+                        label = "自动批量处理"
+                        rows.append(f"{label}：{added} 个任务已恢复到列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
+                except Exception:  # noqa: BLE001
+                    logger.exception("恢复自动批量任务失败")
+            elif source == "batch":
+                page_obj = getattr(self, "batchProcessInterface", None)
+                if page_obj is None:
+                    continue
+                try:
+                    want_type = str(page.get("batch_type") or "").strip()
+                    if want_type and page_obj.task_type_combo.currentText() != want_type:
+                        page_obj.task_type_combo.blockSignals(True)
+                        try:
+                            page_obj.task_type_combo.setCurrentText(want_type)
+                        finally:
+                            page_obj.task_type_combo.blockSignals(False)
+                    added = 0
+                    for p in paths:
+                        if page_obj._find_row(p) < 0:
+                            page_obj.add_task_to_table(p)
+                            added += 1
+                    restored += added
+                    if added or missing:
+                        rows.append(f"批量处理：{added} 个任务已恢复到列表" + (f"（{missing} 个文件已不在磁盘，已跳过）" if missing else ""))
+                except Exception:  # noqa: BLE001
+                    logger.exception("恢复批量任务失败")
+        try:
+            job_journal.clear_update_resume()
+        except Exception:  # noqa: BLE001
+            logger.debug("清除更新恢复快照失败", exc_info=True)
+        if not restored:
+            return
+        self._update_resume_pending = dict(snap, restored=restored)
+        logger.info("更新后已把 %d 个未完成任务恢复到列表（等待手动继续或自动开始）", restored)
+        try:
+            target = None
+            for page in pages:
+                if page.get("source") == "batch":
+                    target = getattr(self, "batchProcessInterface", None)
+                elif page.get("source") == "auto":
+                    target = getattr(self, "autoBatchInterface", None)
+            if target is not None:
+                self.switchTo(target)
+            InfoBar.success(
+                title=self.tr("已恢复更新前的任务"),
+                content=self.tr(
+                    f"更新前有 {restored} 个任务尚未处理完，已恢复到任务列表（尚未自动开始；点「开始处理」或托盘右键「开始」继续）。"
+                ),
+                duration=INFOBAR_DURATION_FOREVER,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("显示更新恢复提示失败")
 
     def _show_update_dialog(self, info) -> bool:
         """r19：启动检查更新与设置页「检查更新」共用：弹出应用内更新框，成功后退出并安装。"""
@@ -199,9 +499,21 @@ class MainWindow(FluentWindow):
         from videocaptioner.ui.components.UpdateDialog import UpdateDialog
 
         source_mode = bool(updater.is_source_checkout() and not getattr(sys, "frozen", False))
+        probe = getattr(self, "update_busy_state", None)
+        busy_detail = ""
+        try:
+            if callable(probe):
+                _, busy_detail = probe()
+        except Exception:  # noqa: BLE001
+            busy_detail = ""
         try:
             updated = UpdateDialog.show_for(
-                info, parent=self, source_mode=source_mode, exit_callback=self.request_exit_for_update
+                info,
+                parent=self,
+                source_mode=source_mode,
+                exit_callback=self.request_exit_for_update,
+                busy_probe=probe if callable(probe) else None,
+                hint=busy_detail,
             )
         except Exception:  # noqa: BLE001
             logger.exception("显示更新对话框失败")
@@ -220,6 +532,13 @@ class MainWindow(FluentWindow):
         """读取任务日志：崩溃/异常退出留下的未完成任务自动重新入队并继续。"""
         if os.environ.get("VIDEOCAPTIONER_SMOKE_EXIT_MS", "").strip():
             # 打包冒烟测试只验证窗口能起能退，不碰用户真实任务
+            return
+        # r22：应用内更新前的任务恢复（不自动开跑；先处理它，避免和崩溃续跑重复入队同一任务）
+        try:
+            self._restore_update_resume()
+        except Exception:  # noqa: BLE001
+            logger.exception("恢复更新前任务失败")
+        if getattr(self, "_update_resume_pending", None):
             return
         try:
             # r10：CLI 与 GUI 共用任务日志——GUI 只恢复自己的 single/batch 任务，CLI 任务交给 CLI 看门狗
@@ -360,6 +679,14 @@ class MainWindow(FluentWindow):
         if len(notes) > 600:
             notes = notes[:600] + "\n…"
         content = f"当前版本 {getattr(self.versionChecker, 'current_version', '')} → 新版本 {version}\n\n{notes or '（该版本没有填写更新说明）'}"
+        # r22：启动时若此刻已有任务在跑（例如刚自动恢复的续跑任务），先把「更新会暂停并保存任务」说清楚
+        try:
+            probe = getattr(self, "update_busy_state", None)
+            busy, detail = probe() if callable(probe) else (0, "")
+            if busy and detail:
+                content += "\n\n" + detail
+        except Exception:  # noqa: BLE001
+            pass
         w = MessageBox("发现新版本", content, self)
         w.yesButton.setText("立即更新")
         w.cancelButton.setText("稍后再说")

@@ -705,13 +705,15 @@ class _FakeMainWindow:
     stop = None
     _show_update_dialog = None
     onNewVersion = None
+    update_busy_state = None
+    _processing_running = False
 
 
 def _fake_main_window():
     from videocaptioner.ui.view.main_window import MainWindow
 
     w = _FakeMainWindow()
-    for name in ("quit_from_tray", "request_exit_for_update", "stop", "_show_update_dialog", "onNewVersion"):
+    for name in ("quit_from_tray", "request_exit_for_update", "stop", "_show_update_dialog", "onNewVersion", "update_busy_state"):
         setattr(w, name, getattr(MainWindow, name).__get__(w, _FakeMainWindow))
     return w
 
@@ -829,6 +831,7 @@ class TestMainWindowUpdate:
         w = _fake_main_window()
         w.versionChecker = type("VC", (), {"current_version": "1.4.2-r18", "latest_update_info": info})()
         shown = []
+        w.update_busy_state = lambda: (0, "")
         w._show_update_dialog = lambda i: shown.append(i) or True
         w.onNewVersion("1.4.2-r19", False, "fork r19 notes", "https://github.com/killServer0/VideoCaptioner/releases")
         assert len(boxes) == 1 and "发现新版本" in boxes[0][0] and "1.4.2-r18" in boxes[0][1] and "1.4.2-r19" in boxes[0][1]
@@ -852,6 +855,7 @@ class TestMainWindowUpdate:
         w = _fake_main_window()
         w.versionChecker = type("VC", (), {"current_version": "1.4.2-r18", "latest_update_info": _info()})()
         shown = []
+        w.update_busy_state = lambda: (0, "")
         w._show_update_dialog = lambda i: shown.append(i) or True
         w.onNewVersion("1.4.2-r19", False, "notes", "url")
         assert shown == [] and opened == []
@@ -905,8 +909,8 @@ class TestMainWindowUpdate:
 
         class FakeDlg:
             @classmethod
-            def show_for(cls, info, parent=None, source_mode=False, exit_callback=None):
-                seen.update(info=info, parent=parent, source_mode=source_mode, exit_callback=exit_callback)
+            def show_for(cls, info, parent=None, source_mode=False, exit_callback=None, busy_probe=None, hint=""):
+                seen.update(info=info, parent=parent, source_mode=source_mode, exit_callback=exit_callback, busy_probe=busy_probe, hint=hint)
                 return True
 
         monkeypatch.setattr(UD, "UpdateDialog", FakeDlg)
@@ -927,8 +931,8 @@ class TestMainWindowUpdate:
 
         class FakeDlg2:
             @classmethod
-            def show_for(cls, info, parent=None, source_mode=False, exit_callback=None):
-                seen.update(source_mode=source_mode, cb=exit_callback)
+            def show_for(cls, info, parent=None, source_mode=False, exit_callback=None, busy_probe=None, hint=""):
+                seen.update(source_mode=source_mode, cb=exit_callback, busy_probe=busy_probe, hint=hint)
                 return False
 
         import videocaptioner.ui.components.UpdateDialog as UD

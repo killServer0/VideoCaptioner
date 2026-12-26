@@ -755,13 +755,18 @@ class TestTrayIcon:
         tray = create_tray(None, "")
         assert isinstance(tray, TrayIcon)
         actions = [a.text() for a in tray.menu.actions() if not a.isSeparator()]
-        assert len(actions) == 2 and "退出" in actions[1]
+        # r22：托盘菜单 = 显示主窗口 / 开始(或暂停) / 退出；悬停提示只显示软件名
+        assert len(actions) == 3 and "退出" in actions[2]
+        assert actions[1] == "开始"
+        assert tray.toolTip() == "VideoCaptioner"
         shots = []
         tray.showRequested.connect(lambda: shots.append("show"))
+        tray.toggleRequested.connect(lambda: shots.append("toggle"))
         tray.quitRequested.connect(lambda: shots.append("quit"))
         tray.showAction.trigger()
+        tray.toggleAction.trigger()
         tray.quitAction.trigger()
-        assert shots == ["show", "quit"]
+        assert shots == ["show", "toggle", "quit"]
         # notify dedupe within 30s
         msgs = []
         monkeypatch.setattr(tray, "showMessage", lambda *a, **k: msgs.append(a))

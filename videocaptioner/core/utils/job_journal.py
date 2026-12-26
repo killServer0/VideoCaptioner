@@ -37,6 +37,11 @@ RESTART_WINDOW_SECONDS = 600
 
 _LOCK = threading.RLock()
 
+# r22：应用内更新前保存的「更新后要恢复的工作」快照文件（与 journal.json 同目录）：
+#   {"version": 1, "pages": [{"source": "auto"|"batch", "paths": [...], "batch_type": "全部流程"}], "at": "..."}
+# 新版本首次启动时由 MainWindow._restore_pending_jobs 读取（不自动开跑，只恢复列表并提示）。
+UPDATE_RESUME_FILE = "update_resume.json"
+
 
 @dataclass
 class JobRecord:
@@ -294,6 +299,112 @@ def reset_all_running_jobs(status: str = "failed", kinds: Optional[list] = None)
 
 def reset_job(job_id: str, status: str = "cancelled") -> None:
     finish_job(job_id, status)
+
+
+# ---------------- r22：更新后恢复处理（应用内更新退出前写快照，新版本启动后读回） ----------------
+
+
+def update_resume_path() -> Path:
+    from videocaptioner.config import APPDATA_PATH
+
+    return Path(APPDATA_PATH) / "jobs" / UPDATE_RESUME_FILE
+
+
+def save_update_resume(pages: list, source: str = "", paths: Optional[List[str]] = None, batch_type: str = "") -> bool:
+    """应用内更新退出前调用：记下更新前哪些媒体还没处理完（批量页/自动批量页的等待中、处理中、已暂停任务）。
+
+    ``pages`` 是 ``[{"source": "batch"|"auto", "paths": [...], "batch_type": "..."}]``（也接受旧的
+    单页调用 ``save_update_resume(source=..., paths=..., batch_type=...)``）。写入 ``jobs/update_resume.json``
+    （原子写）。返回是否写入成功；没有任何路径时不写并返回 False。
+    """
+    raw_pages = list(pages or [])
+    if source or paths:
+        raw_pages.append({"source": source or "batch", "paths": list(paths or []), "batch_type": batch_type})
+    clean_pages = []
+    for page in raw_pages:
+        if not isinstance(page, dict):
+            continue
+        clean_paths = []
+        for p in page.get("paths") or []:
+            s = str(p or "").strip()
+            if s and s not in clean_paths:
+                clean_paths.append(s)
+        if clean_paths:
+            clean_pages.append(
+                {
+                    "source": str(page.get("source") or "batch"),
+                    "paths": clean_paths,
+                    "batch_type": str(page.get("batch_type") or ""),
+                }
+            )
+    if not clean_pages:
+        return False
+    payload = {
+        "version": 1,
+        "pages": clean_pages,
+        "at": _now(),
+    }
+    path = update_resume_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".update_resume-{uuid.uuid4().hex[:8]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("写入更新恢复快照失败：%s (%s)", path, e)
+        return False
+
+
+def load_update_resume() -> Optional[dict]:
+    """读取更新恢复快照（没有/损坏/格式不对返回 None；不删除文件，由调用方 consume）。"""
+    path = update_resume_path()
+    try:
+        if not path.exists():
+            return None
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return None
+        pages = raw.get("pages")
+        clean_pages = []
+        if isinstance(pages, list):
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                paths = [str(p).strip() for p in (page.get("paths") or []) if isinstance(p, str) and p.strip()]
+                if paths:
+                    clean_pages.append(
+                        {
+                            "source": str(page.get("source") or "batch"),
+                            "paths": paths,
+                            "batch_type": str(page.get("batch_type") or ""),
+                        }
+                    )
+        if not clean_pages:
+            return None
+        return {
+            "version": int(raw.get("version") or 1),
+            "pages": clean_pages,
+            "total": sum(len(p["paths"]) for p in clean_pages),
+            "at": str(raw.get("at") or ""),
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取更新恢复快照失败，忽略：%s (%s)", path, e)
+        return None
+
+
+def clear_update_resume() -> None:
+    """消费掉更新恢复快照（恢复完成后调用）。文件不存在时静默返回。"""
+    path = update_resume_path()
+    try:
+        if path.exists():
+            path.unlink()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("清除更新恢复快照失败：%s (%s)", path, e)
 
 
 # ---------------- 崩溃重启防抖 ----------------
