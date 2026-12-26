@@ -1,8 +1,8 @@
 # VideoCaptioner（旧日字幕助手改版）项目交接文档
 
-> 最后更新：2026-12-26 深夜三轮（r23 下载加速、r24 修复更新后恢复提示静默均已发布；真机 r22→r23→r24 连续两次应用内升级通过）  
+> 最后更新：2026-12-27 凌晨四轮（r25 全面体检：设置页检查更新统一入口、退出时取消未完成下载；看门狗真机复核通过；真机 r24→r25 应用内升级通过）  
 > 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
-> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `ebc9305`（r24 合并提交，PR #28；之前 `94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r24`（id `498428416`）。  
+> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `f38e0c4`（r25 合并提交，PR #30；之前 `ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r25`（id `498563305`）。  
 > 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
 
 ---
@@ -16,9 +16,9 @@
 | 产物目录 | `<repo>\artifacts\`（untracked，永不提交；里面是 r4…r21 的 Setup.exe / portable zip） |
 | Python venv | `<repo>\.venv\Scripts\python.exe`（Py3.12；pytest / ruff / pyright 同目录） |
 | fork / PR 目标 | `killServer0/VideoCaptioner`，主线 `master`；只向该仓库写（上游 `WEIFENG2333/VideoCaptioner` 只读） |
-| 当前版本 | `1.4.2-r24`（源码工作树里 `videocaptioner/_version.py` 被 gitignore，仍是旧的 `1.4.2-r4`，**以 workflow `DEFAULT_BUILD_VERSION` / 构建脚本为准**） |
-| 最新 Release | https://github.com/killServer0/VideoCaptioner/releases/tag/v1.4.2-r24 （安装版 + 便携 zip 两个资产，带 `digest: sha256:…`；id `498428416`） |
-| 真实安装目录 | `D:\VideoCaptioner` —— 用户真实在用的安装，**2026-12-26 晚经软件自己的更新器连续完成 r20→r21→r22→r23→r24 四次应用内升级**（当前 = r24，文件 SHA-256 与 r24 dist 一致；见 §9、§10、§11）。**真实用户数据目录是 `%LOCALAPPDATA%\videocaptioner\videocaptioner`**（启动器/实际运行进程打开的就是这个路径）；`%LOCALAPPDATA%\VideoCaptioner\VideoCaptioner\videocaptioner` 是大小写不同的同一个目录（Windows 文件系统大小写不敏感）。`VIDEOCAPTIONER_APPDATA` 环境变量可重定向（测试/冒烟用）。改动前先备份，见 §9。 |
+| 当前版本 | `1.4.2-r25`（源码工作树里 `videocaptioner/_version.py` 被 gitignore，仍是旧的 `1.4.2-r4`，**以 workflow `DEFAULT_BUILD_VERSION` / 构建脚本为准**） |
+| 最新 Release | https://github.com/killServer0/VideoCaptioner/releases/tag/v1.4.2-r25 （安装版 + 便携 zip 两个资产，带 `digest: sha256:…`；id `498563305`） |
+| 真实安装目录 | `D:\VideoCaptioner` —— 用户真实在用的安装，**2026-12-26 晚至 27 凌晨经软件自己的更新器连续完成 r20→r21→r22→r23→r24→r25 五次应用内升级**（当前 = r25，文件 SHA-256 与 r25 dist 一致；见 §9、§10、§11、§12）。**真实用户数据目录是 `%LOCALAPPDATA%\videocaptioner\videocaptioner`**（启动器/实际运行进程打开的就是这个路径）；`%LOCALAPPDATA%\VideoCaptioner\VideoCaptioner\videocaptioner` 是大小写不同的同一个目录（Windows 文件系统大小写不敏感）。`VIDEOCAPTIONER_APPDATA` 环境变量可重定向（测试/冒烟用）。改动前先备份，见 §9。 |
 | 提交身份 | `git -c user.name='Server10109' -c user.email='273378210+Server10109@users.noreply.github.com' commit` |
 | 推送认证 | `GIT_ASKPASS=D:/!XZ/TRAE_Work/Video/_work/askpass.cmd`、`GIT_ASKPASS_REQUIRE=force`、`GIT_TERMINAL_PROMPT=0`（用完 `Remove-Item Env:...`） |
 
@@ -81,6 +81,7 @@
 | r22（已发布，PR #25，merge `2fb1161`，Release id `498346577`） | ① **托盘悬停提示只显示 `VideoCaptioner`**；② **托盘右键菜单新增「开始 / 暂停」**（无任务在跑 → 开始/播放图标；有任务在跑 → 暂停/暂停图标；点击 = `MainWindow.on_tray_toggle()`）；③ **更新时任务保护**：更新框预检并提示正在跑的任务数；下载期间禁止关闭（稍后置灰、Esc/点外/× 忽略）；未开始时关闭且任务在跑/正在下载 → 确认框；退出更新前把未完成任务写入 `jobs/update_resume.json`，新版本首次启动恢复到列表并提示（不自动开跑；处理中的任务在最近检查点停下后从头重排，不是断点续传）；④ `updater.is_downloading_update()`；版本 → `1.4.2-r22` | 改 `tray_icon.py / main_window.py / batch_process_thread.py / batch_process_interface.py / auto_batch_interface.py / UpdateDialog.py / updater.py / job_journal.py`；新增 `tests/test_r22_taskbar_toggle.py` 24 项；fork 回归 **622 passed**；**真机 r21→r22 应用内升级 + 托盘菜单 开始→暂停→退出 实测通过（§10）** |
 | r23（已发布，PR #27，merge `94a6122`，Release id `498406200`） | **更新包下载加速**（`updater.download_update`）：Range 探测（206）→ 4 连接 × 8 MB 分片并行写预分配 `*.dlpart`；单分片断线/读超时从已写入偏移续传、最多 4 次退避重试；ETag 校验、不支持 Range/小文件回退单连接；sha256/取消/`.part` 语义不变；进度消息含 `MB/s` 与连接数。真实 212 MB 资产：旧单连接峰值 0.87 MB/s、抖动时 0–50 KB/s（约 4.5 分钟）→ 新 **44.4 s ≈ 4.6 MB/s** | `updater.py` + `tests/test_r23_fast_download.py` 13 项（真实本地 HTTP 服务器，网络 Range 探测一项无网络时跳过）；fork 回归 634 passed |
 | r24（已发布，PR #28，merge `ebc9305`，Release id `498428416`） | **修复更新后恢复提示静默**（r22 真机验证发现的 bug）：新版本启动时自动批量页 `scan_now` 先跑把同一批文件扫回列表，`_restore_update_resume` 只数本次新增 `added=0` → 不提示/不记日志。改为按「路径当前仍在列表（`_find_row>=0`）」计数 `present`；仍不自动开跑。另：r23 续传测试改为服务器记录 `cut_range` 判定（并发下被截断分片不固定） | `main_window.py::_restore_update_resume`；`tests/test_r22_taskbar_toggle.py` 25 项；隔离 APPDATA + 真机 r23→r24 都验证到提示出现（§11） |
+| r25（已发布，PR #30，merge `f38e0c4`，Release id `498563305`） | ① **设置页「检查更新」统一入口**：`_on_update_check_done` 有主窗口时委托 `window._show_update_dialog(info)`（带 busy_probe/hint，与启动检查一致）；② **退出时取消未完成的更新下载**：`UpdateDialog` 登记到 `parent.trayIcon`、`done()` 注销；`TrayIcon.cancel_pending_update_download()` 取消并 wait(8000) 超时 terminate；`quit_from_tray` 在停批量任务前调用（修复下载中点托盘退出时 `QThread: Destroyed while thread is still running` abort）；③ `reject()` 去掉重复 `super().reject()` | 改 `setting_interface.py / UpdateDialog.py / tray_icon.py / main_window.py`；新增 `tests/test_r25_update_edge_cases.py` 12、`tests/test_r25_crash_resume_scheduler.py` 4、`tests/test_r25_quit_during_update_download.py` 4；fork 全量回归 **655 passed / 0 failed**（33 模块）；**真机 r24→r25 应用内升级通过（§12）** |
 
 ---
 
@@ -365,3 +366,44 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - **任务栏按钮的 Jump List 没做出来**：从 r22 起「开始/暂停」只在托盘子菜单；本轮又用原生 ctypes COM 试了 `ICustomDestinationList`（CLSID/IID 对、vtable 顺序按 SDK 头 `ShObjIdl_core.h` 核对、ShellLink SetPath/SetArguments/PKEY_Title/IPropertyStore/IShellLink/IObjectArray 齐全、AddUserTasks 仍返回 `0x80070057 E_INVALIDARG`，CommitList 空列表 S_OK；pywin32 typed wrapper 同样 E_INVALIDARG；本机 C# interop 探针 BeginList AccessViolation 未跑通），怀疑本机 shell/会话环境（远端/桌面会话）对 Tasks 注册有限制，**未实现、未作为交付**。若要做，可在带真实前台 explorer 交互的会话里按 Microsoft CustomJumpList 示例核对 `SetArguments` 必须非空（已满足）后重试。
 - 下载加速未同时做「多镜像源/断点跨进程续传」；单连接回退路径的 20s 读超时保持原 `urlopen(timeout=30)` 不变（r23 仅并行路径用 `DOWNLOAD_READ_TIMEOUT`）。
 - 真机 r24 升级时下载约 57 秒（同 212 MB），说明并行确实把之前 4.5 分钟缩短到约 1 分钟；没有做「任务运行中点击更新 → 暂停 → 重启恢复」的真机端到端（真实环境没有可用转录模型），该组合只在单测覆盖（r22 面板 + r24 回归）。
+
+
+---
+
+## 12. r25 全面体检（检查更新各入口/各情况 + 崩溃看门狗真机复核 + 真机 r24→r25）— 2026-12-26 夜/27 凌晨
+
+### 12.1 本轮方式与范围
+- 原工作树 `D:\!XZ\TRAE_Work\Video\VideoCaptioner` 当时有**另一个并行任务留下的未提交改动**（r25 网盘流水线：`videocaptioner/core/media_pipeline/`、`media_pipeline_interface.py`、`media_pipeline_thread.py`、`tests/test_r25_media_pipeline*.py`、`docs/decisions-media-pipeline.md`、`main_window.py` 里注册 MediaPipelineInterface 的 9 行）。本轮体检**不动它们**：另建干净的 detached worktree `_work\r25_audit`（基于 master `3011350`），所有修复/测试/构建/发布都在 worktree 里完成；发布后主工作树用 `git stash push -- main_window.py` → `git merge --ff-only origin/master` → `git stash pop` 快进到 `f38e0c4` 并保留并行改动（备份 `_work\r25_main_window_concurrent_backup.py`）。注意：主工作树里 `tests/test_r25_media_pipeline*.py` 属于并行任务，与本节的 r25 体检测试（`test_r25_update_edge_cases.py` 等，已提交）同名前缀但不是同一批文件。
+- 运行测试时务必让 cwd 在对应工作树（`_work\r25_run_pytest.py` 是给 worktree 用的 runner；旧的 `r20_run_pytest.py` 把 cwd 写死为主仓库）。
+
+### 12.2 体检发现并修复（PR #30 → `f38e0c4`，Release `v1.4.2-r25` id `498563305`）
+1. **设置页「检查更新」入口缺忙碌提示/关闭前确认**（真实不一致）：`SettingInterface._on_update_check_done` 直接调 `UpdateDialog.show_for(info, parent, source_mode, exit_callback)`，没传 `busy_probe`/`hint`；r22 只给启动检查 `MainWindow._show_update_dialog` 加了。修复：有主窗口时委托 `window._show_update_dialog(info)`；无主窗口退回直接弹框并手动带 probe/hint。先写测试见红（`assert callable(call["busy_probe"])` 失败）再修复见绿。
+2. **下载途中点托盘「退出」→ 进程 abort**：探针 `_work\r25_quit_during_download_probe.py`：`app.quit()` 时 `_UpdateWorker` 仍在跑 → 解释器退出时 `QThread: Destroyed while thread is still running`，退出码 `-1073740791`（0xC0000409）。修复：`UpdateDialog.__init__` 向 `parent.trayIcon` 登记自己、`done()` 注销；`TrayIcon.cancel_pending_update_download()` 取消并 `wait(8000)`，超时 `terminate()`；`MainWindow.quit_from_tray` 在 `stop_all` 之前调用。修复后同探针退出码 0、`worker running after hook: False`（`_work\r25_qdd_fixed_out.txt` / `_work\r25_qdd_crash_out.txt`）。
+3. `UpdateDialog.reject()` 里 r22 误留的两行 `super().reject()` 去掉一行（重复调用 Qt 槽）。
+- r25 资产：`VideoCaptioner-Setup-win64-1.4.2-r25.exe` 212,399,361 B sha256 `8c4b7ab5c6d510258755e3747e42380d78632942a0327eebf8b66e33fec762ec`；`VideoCaptioner-1.4.2-r25-windows-x64.zip` 289,610,759 B sha256 `0903e473cd5ad5b04ff4c0d7209b27cf570f3a8b14a2c710ca4ff4ebff049be2`（digest 核对、复制 `artifacts\`）；staged `_work\r25_build`（build_r25_staged.py），GUI 隔离冒烟 exit 0。
+
+### 12.3 测试（r25 worktree）
+- 新增 3 个文件共 20 项（见 PR #30 / 文件头 docstring）：`test_r25_update_edge_cases.py`（设置页 checkUpdate 已是最新/失败带手动链接/发现新版传 exit_callback + 委托后带 probe/连点防重入；UpdateDialog 下载中 reject/close 被忽略→放行后 accept 一次、失败后重试成功、report_busy、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、`test_r25_crash_resume_scheduler.py`（真实调度器 + 真实 job_journal：STAGE_SUBTITLE 续跑不重转录→合成→已完成→journal done；STAGE_TRANSCRIBE 从头；重复 restore 幂等；中间产物缺失回退全量）、`test_r25_quit_during_update_download.py`（登记/注销、托盘钩子取消并等线程、quit_from_tray 顺序、真子进程退出码 0 无 QThread abort）。
+- 写测试中踩到的两个坑（已在测试代码注释里写明）：① 轻量假页必须在 `QApplication` 之后创建控件（否则 Qt abort）；② 同进程先显示过离屏 `UpdateDialog` 后，假页里 `qfluentwidgets.ProgressBar.__init__ → setValue(0) → ani.stop()` 偶发自旋卡死（faulthandler 栈 `progress_bar.py:32 getVal ← _onValueChanged ← __init__`），测试假页改用普通 `QProgressBar` 替身；真实主窗口里 ProgressBar 正常（真机恢复 265 行 OK）。
+- 结果：ruff 全通过；**全量回归 33 模块 655 passed / 0 failed**（`_work\r25_final_regression.txt`，167.7 s）。r22 的 `test_r22_taskbar_toggle.py` 两个托盘切换测试（批量页 pause→resume、自动页 auto_start 开启时托盘点暂停）依赖假线程 1.4 s 的时序：在本轮多次全量回归中分别偶发失败过各一次（日志显示点「暂停」时假任务已自然跑完/即将跑完，`运行中 0`），模块单独运行 25/25 稳定通过；未改其断言，列为已知测试时序敏感项（产品在真机 r22 轮已实测：有任务在跑时托盘菜单显示「暂停」、点击后 `批量处理已暂停：185 个任务受影响（运行中 1）`）。
+
+### 12.4 看门狗真机复核（无产品改动，r24 冻结 exe，隔离 APPDATA）
+- 脚本 `_work\r25_watchdog_real_crash2.py`（APPDATA=`_work\r25_wd_iso2`，不碰真实数据）：启动 `D:\VideoCaptioner\VideoCaptioner.exe`（当时 r24，不带 `VIDEOCAPTIONER_NO_WATCHDOG`/SMOKE）→ 日志 `已启动崩溃看门狗 pid=784`，`看门狗开始监视 pid=2352（resume=True）`。journal 预置一条 running 的批量任务（`wdtest-2`，批量转录，文件为真实存在的 `_internal\base_library.zip`；本机无 ffmpeg/模型 → 任务失败重试中，状态仍 running）。
+- 22:22:19 `psutil.Process(2352).kill()`（TerminateProcess 模拟崩溃）→ 看门狗日志：`父进程已退出，exit code=15` → `任务 wdtest-2 最近 600 秒内第 1 次崩溃重启` → `已自动重启：['D:\\VideoCaptioner\\VideoCaptioner.exe', '--resume-job', 'wdtest-2']` → 新 GUI PID **18876** 在约 2 秒内起来（`--resume-job wdtest-2`），日志 `已自动恢复 1 个未完成任务（上次异常退出）` + `开始任务：…base_library.zip（批量转录）`（重新入队并真的开跑），随后 `已启动崩溃看门狗 pid=26796`（新 GUI 自带新看门狗）；`journal.json` 记入 `restarts: ['2026-12-26T22:22:19']`。截图 `_work\r25_e2e\r25_01_before_crash.png`、`r25_02_after_relaunch.png`。
+- 另一探针（`r25_watchdog_real_crash.py`，journal 里放的是不合法 task_type 的假任务）显示：即使任务随后被判 failed，看门狗在硬杀后仍会先拉起 GUI 一次（因为判定时 pending 仍存在）；GUI 启动恢复阶段发现任务不可恢复 → 标记 failed → 不再崩溃重启（不会死循环）。正常退出（exit 0 + clean_exit=true，托盘退出/更新退出）看门狗自行结束不重启；无 pending 不重启；每任务 10 分钟最多 5 次由 r10/r13 单测覆盖（`test_r9_watchdog_resume.py`、`test_r13_retry_lifecycle_resume.py`）。
+- 局限如实说明：真机崩溃续跑验证用的是「文件存在但不是媒体」的假任务（能证明看门狗→重启→恢复入队→开始执行链路，任务本身因无模型/ffmpeg 很快报「音频转换失败」重试后失败）；**没有用真实长视频/可用 ASR 模型做端到端转录完成**（本机真实环境无可用转录模型）。阶段续跑（转录完成→从字幕续跑）由 `test_r25_crash_resume_scheduler.py` 的真实调度器 + 假 worker 验证。
+
+### 12.5 真机 r24→r25 应用内升级（用户要求「检查更新能在各种情况下正常完成更新」的最终验证）
+- 备份 r24 安装 + 真实数据到 `_work\r25_backup\`。23:37:36 启动真实安装的 r24（PID 10288，看门狗 18120）→ 启动检查 `New version found: 1.4.2-r25 (current: 1.4.2-r24)` → 弹「发现新版本」→ 真鼠标点「立即更新」（绿色按钮像素定位中心 (1015,1156)）→ 打开「发现新版本 1.4.2-r24 → 1.4.2-r25」更新框（`r25_02_found_r25.png`、`r25_03_update_dialog.png`）→ 23:39:52 点框内「立即更新」→ `r25_04_downloading.png`、`r25_05_progress.png`。
+- **真机实测到 r23 断线续传**：`app.log` 记录 `下载连接出错（分片 50331648-58720255，已写入到偏移 50331648，第 1/4 次）：<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol>；0.4 秒后断点续传` → 之后 `多连接下载完成并校验通过：VideoCaptioner-Setup-win64-1.4.2-r25.exe（212399361 字节，26 个分片 / 4 个连接）`。下载文件 `updates\VideoCaptioner-Setup-win64-1.4.2-r25.exe.dlpart` 增长到满 212,399,361 B 后改名；23:39:53 点击 → 23:41:59 退出安装助手接手（约 126 秒，期间 23:40–23:41 出口网络整体很慢且有一次 SSL 中断，靠重连续传完成）。
+- 等待器日志（`_work\r25_e2e\update_install_helper.log`）：`23:41:59 helper started, waiting for old process 10288 to exit` → `23:41:59 old process exited` → `23:42:00 running silent installer: …-r25.exe` → `23:42:16 installer exit code 0 / launched new version`。新 GUI PID **19480**（23:42:17）、新看门狗 **23080**（23:42:20）。
+- 真实 `app.log`（副本 `_work\r25_e2e\real_app_log_after_r25_update.txt`）：… `自动更新：已保存恢复快照（265 个未完成任务）→ 新版本启动后会恢复到列表` → `托盘退出：正在停止任务并退出` → 新版本 `启动检查更新：已是最新版本（1.4.2-r25）` → **`更新后已把 265 个未完成任务恢复到列表（等待手动继续或自动开始）`**。截图 `_work\r25_e2e\r25_06_after_restart_r25.png`：r25 自动批量处理页顶部常驻绿色提示「已恢复更新前的任务 — 更新前有 265 个任务尚未处理完，已恢复到任务列表（尚未自动开始；点「开始处理」或托盘右键「开始」继续）。」，表格 265 条等待中、已处理记录 10 条、自动开始关。
+- 核对：`VideoCaptioner.exe`/`videocaptioner-cli.exe` sha256 与 r25 dist 一致；dist 文件无缺无大小差；注册表 `DisplayVersion=1.4.2-r25`、`OldDayVideoCaptioner.Version=1.4.2-r25`；`settings.json`（3949 B）与 `auto_batch\state.json`（4064 B）与升级前备份逐字节相同；`jobs\update_resume.json` 已消费不存在。
+- 收尾：真鼠标右键托盘（`r25_07_tray_menu.png` / `_tray_menu_crop.png`：显示主窗口 / 开始 / 退出 VideoCaptioner）→ 点「退出 VideoCaptioner」→ 进程全退、日志 `托盘退出：正在停止任务并退出`、`journal.json clean_exit: true jobs 0`；最终再次核对 settings/state 与测试前备份逐字节一致。**真实安装现为 r25，无残留进程。**
+
+### 12.6 仍存在的已知限制 / 未做
+- 任务栏按钮原生 Jump List 版「开始/暂停」仍未实现（仅托盘右键菜单有；原因见 §11.5）。
+- 下载加速未做多镜像源/跨进程断点续传；真实网络很差时仍会慢（本轮真机约 126 秒，含一次 SSL 中断重连续传与整体出口低速）。
+- 「任务运行中点击立即更新 → 暂停 → 退出 → 重启恢复」组合仍只有单测覆盖（真实环境无可用模型），真机走的是空闲状态 + 恢复列表提示（265 条）。
+- r22 两个托盘切换测试对假线程时序敏感（见 §12.3），非产品缺陷但会让全量回归偶发 1 项失败。
+- 并行任务（网盘流水线）的未提交代码不在本轮体检范围；本轮只在干净 worktree 里工作并在主工作树快进 master 时保留它们。
