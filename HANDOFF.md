@@ -1,8 +1,8 @@
 # VideoCaptioner（旧日字幕助手改版）项目交接文档
 
-> 最后更新：2026-12-27 下午（r27：网盘流水线「剪贴板自动处理」+ 设置页「清除缓存」按盘符统计/回收站清理；742 passed）  
+> 最后更新：2026-12-27 15:09（r27 已发布：剪贴板自动处理 + 设置页「清除缓存」；742 passed；真机 r26→r27 升级未做）  
 > 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
-> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `a1b3cef`（r26 合并提交，PR #31；之前 `f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r26`（id `499209359`；r25 为 `498563305`）。  
+> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `70c4672`（r27 合并提交，PR #33；之前 `a1b3cef` r26 PR #31、`f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r27`（id `499277165`；r26 为 `499209359`，r25 为 `498563305`）。  
 > 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
 
 ---
@@ -485,6 +485,17 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
   * 真实 UI/回收站探测 `_work\r27_cache_probe\probe_cache_ui.py`（假 APPDATA 在 D:、假 TEMP 在 C:）：卡片显示 `C: 295.92 KB（可清理 294.92 KB，占用中 1 KB） · D: 21.37 MB（可清理 20 MB，占用中 1.37 MB）`；点「清除缓存」→ `已把 20.29 MB 移入回收站（4 项）…跳过 7 项`，剩下的是最近写入的 `temp_subtitle.ass` 和被占用的 `vc_mp_123_456.wav`；截图 `01_settings_cache_card.png` / `02_cache_dialog.png` / `03_cache_dialog_cleared.png` / `04_settings_after_clear.png`；另用真实回收站验证文件/目录/多路径移动成功；
   * 隔离 APPDATA 的 diskcache 真流程 `probe_cache_hooks2.py`：close → clear（5 个 cache 目录移入回收站）→ reopen → 旧值 None、新 set/get 正常，证明清理后缓存对象仍可用。
 - **已知限制 / 未验证**：回收站需手动清空才真正释放磁盘空间（对话框已写明）；网络盘/可移动介质按规则跳过；工作文件夹/模型/日志不在清理范围；未对真实安装 r26 点过清理（真实 1.19 GB 仍在）。已并入 r27 发布。
+
+### 13.8 r27 发布记录（2026-12-27 15:09 +08）
+
+- 分支 `feat/r27-clipboard-cache`（提交 `5ce7dd7`）→ PR #33 → merge `70c4672`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪的 `artifacts/`。
+- Release `v1.4.2-r27`（id `499277165`，tag 指向 `70c4672`）两个资产，API digest 与本地 SHA-256 一致并已复制到 `artifacts\`：
+  - `VideoCaptioner-Setup-win64-1.4.2-r27.exe` 212,497,521 B `4f28baddb800fa6adec1147cdcb7973309a155b7fe707e1e9dcfbd3d0d1b2254`
+  - `VideoCaptioner-1.4.2-r27-windows-x64.zip` 289,721,699 B `da3a3be24c98a5aa0061dbb727f328cdaebf139d215b27aa168f52541bf1a6f0`
+- 冻结包核对：`videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r27`；两个 exe ProductVersion `1.4.2-r27` / FileVersion `1.4.2.27`；PyInstaller 归档含 `videocaptioner.core.utils.cache_cleanup`、`videocaptioner.ui.components.CacheCleanupDialog`、`videocaptioner.core.media_pipeline.processed_links`；隔离 APPDATA GUI 冒烟 **exit 0**（8.9 s）。
+- 更新器实测（源码）：`fetch_latest_update("1.4.2-r26")` → `UpdateInfo(version='1.4.2-r27', asset_name='VideoCaptioner-Setup-win64-1.4.2-r27.exe', size=212497521, sha256=4f28badd…)`；`fetch_latest_update("1.4.2-r27")` → `已是最新版本（1.4.2-r27）`。
+- 真实安装 `D:\VideoCaptioner` 仍是 **r26**（PID 7052 在跑）；本轮未动真机安装、未做 r26→r27 应用内升级验证。可在软件里点「检查更新」实测。
+- 原始记录：`_work\build_r27_staged*.txt`、`r27_pr*.json`、`r27_merge*.json`、`r27_release*.json`、`r27_upload_*_resp.json`、`r27_release_final.json`、`r27_cache_regression.txt`。
 
 ### 13.7 仍未验证 / 已知限制（r26）
 
