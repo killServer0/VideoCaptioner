@@ -7,8 +7,10 @@ Can be used by translation, ASR, and other modules that need caching.
 import functools
 import hashlib
 import json
+import os
 from dataclasses import asdict, is_dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Dict
 
 from diskcache import Cache
 
@@ -53,9 +55,38 @@ _CACHE_SPECS = (
     ("version_state", _version_state_cache, {}),
 )
 
+# 最近一次 close_all_caches() 时各数据库文件关闭前的 mtime。
+# 原因：SQLite 在 close() 时会把 WAL 合并进 cache.db，windows 上 cache.db 的 mtime 因此被刷新成“现在”；
+# 而「清除缓存」判断“最近还在写的不清理”靠的就是 mtime —— 程序自己刚建的缓存一关句柄就会被当成刚写入而跳过。
+# 所以关闭前记录真实最后写入时间，清理时用「文件的 mtime 与关闭前记录的较大者」来判断是否仍在写入，
+# 这样：a) 刚被程序用过（真实写入在 2 分钟内）的缓存仍受保护；b) 长时间没动、只是被 close() 刷新了 mtime 的缓存可以正常清理。
+_MTIME_BEFORE_CLOSE: Dict[str, float] = {}
+
+
+def _remember_mtimes_before_close() -> None:
+    for name, cache, _kwargs in _CACHE_SPECS:
+        # 用缓存对象自己的 directory（测试/运行时会指向真实配置，CACHE_PATH 只是导入时快照）
+        d = Path(getattr(cache, "directory", CACHE_PATH / name))
+        try:
+            files = list(d.glob("cache.db*")) if d.is_dir() else []
+        except OSError:
+            files = []
+        for f in files:
+            try:
+                key = str(f)
+                _MTIME_BEFORE_CLOSE[key] = max(_MTIME_BEFORE_CLOSE.get(key, 0.0), f.stat().st_mtime)
+            except OSError:
+                pass
+
+
+def mtime_before_close(path: os.PathLike | str) -> float:
+    """返回该路径在本进程最近一次 close_all_caches() 之前的 mtime（没有记录返回 0）。"""
+    return _MTIME_BEFORE_CLOSE.get(str(path), 0.0)
+
 
 def close_all_caches() -> None:
     """关闭当前线程持有的全部磁盘缓存连接（供「清除缓存」在移动目录前调用）。"""
+    _remember_mtimes_before_close()
     for _name, cache, _kwargs in _CACHE_SPECS:
         try:
             cache.close()

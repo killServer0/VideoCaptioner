@@ -80,12 +80,28 @@ def discover_videos(root: Path, recursive: bool = True, ffprobe: Optional[str] =
 
 
 def ffmpeg_filter_escape(path: str) -> str:
-    """ffmpeg 滤镜参数里的路径转义（Windows 盘符、反斜杠、单引号、冒号）。"""
-    s = path.replace("\\", "/")
-    s = s.replace(":", r"\:")
-    s = s.replace("'", r"\'")
-    s = s.replace("[", r"\[").replace("]", r"\]").replace(",", r"\,").replace(";", r"\;")
+    """ffmpeg ``-vf`` 滤镜图里一个选项值的**完整**转义（选项层 + 滤镜图层，两层规则不同）。
+
+    实测（ffmpeg 8.1，Windows）：只做早期那套「反斜杠换斜杠、: → \\:、' → \\'」时，
+    路径里只要带英文撇号（如 ``Bob's 视频``）libass 就找不到文件：filtergraph 解析器先把
+    ``\\'`` 解成 ``'``，随后选项值解析又剥掉一层，libass 收到的是 ``Bobs_dir``。
+    正确做法是两层各转一次：
+    1. 选项层（滤镜自己解析 value）：``\\`` → ``/``、``:`` → ``\\:``、``'`` → ``\\'``；
+    2. 滤镜图层（搞清选项边界）：对第 1 步结果里的 ``\\``、``'``、``[``、``]``、``,``、``;`` 再加一层反斜杠。
+    返回值直接拼成 ``ass=<返回值>``（不需要再包单引号）。
+    """
+    s = str(path).replace("\\", "/")
+    # 1) 选项层
+    s = s.replace(":", r"\:").replace("'", r"\'")
+    # 2) 滤镜图层
+    s = s.replace("\\", r"\\").replace("'", r"\'").replace("[", r"\[").replace("]", r"\]")
+    s = s.replace(",", r"\,").replace(";", r"\;")
     return s
+
+
+def build_ass_filter(subtitle_ass: Path) -> str:
+    """``-vf`` 的烧录字幕参数：``ass=<转义后的路径>``（不加外层引号，见 ffmpeg_filter_escape）。"""
+    return "ass=" + ffmpeg_filter_escape(str(subtitle_ass))
 
 
 def ass_force_style(style_name: str = "default") -> str:
@@ -159,12 +175,12 @@ def build_av1_command(
         cmd += ["-pix_fmt", "p010le" if ten_bit else "yuv420p"]
         if subtitle_ass is not None:
             # 字幕烧录：ass 滤镜直接吃 ASS 文件（自带样式）
-            cmd += ["-vf", f"ass='{ffmpeg_filter_escape(str(subtitle_ass))}'"]
+            cmd += ["-vf", build_ass_filter(subtitle_ass)]
     else:
         cmd += ["-map", "0:v:0", "-map", "0:a?"]
         cmd += ["-c:v", "libsvtav1", "-preset", str(svtav1_preset), "-crf", str(svtav1_crf), "-pix_fmt", "yuv420p"]
         if subtitle_ass is not None:
-            cmd += ["-vf", f"ass='{ffmpeg_filter_escape(str(subtitle_ass))}'"]
+            cmd += ["-vf", build_ass_filter(subtitle_ass)]
     cmd += ["-c:a", "copy", "-c:s", "copy"]
     if dst.suffix.lower() in (".mkv", ".part"):
         cmd += ["-f", "matroska"]

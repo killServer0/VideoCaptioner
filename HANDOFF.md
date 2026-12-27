@@ -486,6 +486,23 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
   * 隔离 APPDATA 的 diskcache 真流程 `probe_cache_hooks2.py`：close → clear（5 个 cache 目录移入回收站）→ reopen → 旧值 None、新 set/get 正常，证明清理后缓存对象仍可用。
 - **已知限制 / 未验证**：回收站需手动清空才真正释放磁盘空间（对话框已写明）；网络盘/可移动介质按规则跳过；工作文件夹/模型/日志不在清理范围；未对真实安装 r26 点过清理（真实 1.19 GB 仍在）。已并入 r27 发布。
 
+
+### 13.9 r28：审计修复（2026-12-27，已并入发布）
+
+对照 r26/r27 已交付功能做了一轮「逐功能跑真路径」审计，发现并修复 6 个真 bug（新增 `tests/test_r28_audit_fixes.py` 19 项守行为）：
+
+1. **多分卷解压失败**（`archive.py`）：`_prepare_target_for_fake_suffix` 把 `a.zip.001`/`a.7z.001` 改名成 `a.zip.zip`，7z 找不到 `.002+` → `Wrong password?` / `Cannot open the file as [7z] archive`。新增 `is_volume_first()`；分卷首卷与后续卷都不改名；嵌套解压产物目录去掉卷号；缺后续卷时报「分卷不完整或已损坏…请确认已下载全部分卷」（实测 7z 对加密 zip 缺卷会报 `CRC Failed … Wrong password?`，故先判 `Unexpected end of archive` 等再判口令错）。
+2. **夸克分享 ID 被截断**（`link_parse.py`）：`_QUARK_RE` 只认 `[A-Za-z0-9]+`，带 `-`/`_` 的 ID（新版夸克链接常见）被截断；改为 `[A-Za-z0-9_\-]+`。
+3. **流水线「LLM 优化/翻译」必崩**（`subtitle_runner.py`）：`split_type` 传了中文枚举值 `句子分段`/`语义分段` → `ValueError: Invalid split_type`。新增 `_split_type_for_llm()` 映射 `sentence`/`semantic`；LLM 翻译改为跟随设置页翻译器（BING/GOOGLE/OPENAI/DEEPLX），并发/批量用 `resolve_llm_settings()` 的值；splitter/optimizer 用后 `stop()`。
+4. **带英文撇号的路径烧录字幕失败**（`media.py`）：`ass='…\'…'` 只转了一层且套了引号，libass 收到 `Bobs_dir`。改为两层转义（选项层 + 滤镜图层），`ffmpeg_filter_escape()` 直接输出最终值、`build_ass_filter()` 不套引号；实测撇号/空格/中文/`,;[]=%` 全通过。
+5. **刚用过的应用缓存清不掉**（`cache.py` + `cache_cleanup.py`）：diskcache 的 SQLite 在 `close()` 合并 WAL 与打开库时都会刷新 `cache.db` 的 mtime；清理阶段「最近 2 分钟内仍在写入」复查因此把刚关闭的应用缓存全部跳过（r27 的「清除缓存」对应用缓存实际从不生效）。现在 `close_all_caches()` 前记录各库文件 mtime，扫描/复查应用缓存用「真实最后写入时间」（记录值与当前值取较旧；`-shm` 与空 `-wal` 不算写入）；刚写入的数据仍受保护。
+6. **工具查找优先级与文档相反**（`tool_finder.py`）：环境变量 `VIDEOCAPTIONER_*_PATH` 现在优先于 PATH；指向不存在文件时退回 PATH。
+
+- 全量回归：**763 passed / 0 failed**（37 模块，`_work\r28_full_regression.txt`，193.85 s，EXIT 0）；`ruff check videocaptioner tests` 全通过。
+- 探针/证据：`_work\r28_audit\probe_*.py`（修复前复现：`probe_vol_extract2.py`、`probe_links2.py`、`probe_llm_flow.py`、`probe_ffmpeg_escape*.py`、`probe_close_mtime*.py`；修复后验证：`probe_vol_after_fix.py`、`probe_vol_partial2.py`、`probe_llm_flow6.py`、`probe_burnin_fixed.py`、`probe_close_mtime3.py`、`probe_cancel_range2.py`）。
+- **未验证 / 仍属边界**：真实账号的网盘下载/夸克 Cookie 接口（无凭据，只用本地 HTTP 服务验证了 Range 多连接与取消）；`av1_nvenc` 成功路径（本机 RTX 3060 无 AV1 硬件编码）；LLM 断句/优化/翻译的真实网络调用（用桩替换 `split_by_llm`/`optimize_subtitle`/翻译器，只验证流水线接线与参数）；10-bit/HDR；真机安装 r27→r28 应用内升级。
+- 另记（未改，属现有设计）：`PipelineRunner` 的进度回调在进入下一阶段时沿用上一阶段数值直到新回调到来；取消多线程 Range 下载会抛「下载不完整（已取消）」并留下 `.part`（`pipeline` 在链接目录内隔离，重跑用新目录）。
+
 ### 13.8 r27 发布记录（2026-12-27 15:09 +08）
 
 - 分支 `feat/r27-clipboard-cache`（提交 `5ce7dd7`）→ PR #33 → merge `70c4672`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪的 `artifacts/`。

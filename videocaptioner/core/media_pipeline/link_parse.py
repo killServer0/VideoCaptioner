@@ -23,7 +23,7 @@ _BAIDU_RE = re.compile(
     r"(?:https?://)?(?:pan|yun)\.baidu\.com/s/([A-Za-z0-9_\-]+)((?:\?[A-Za-z0-9_=&%.-]*)?)", re.IGNORECASE
 )
 _QUARK_RE = re.compile(
-    r"(?:https?://)?pan\.quark\.cn/s/([A-Za-z0-9]+)((?:\?[A-Za-z0-9_=&%.-]*)?)", re.IGNORECASE
+    r"(?:https?://)?pan\.quark\.cn/s/([A-Za-z0-9_\-]+)((?:\?[A-Za-z0-9_=&%.-]*)?)", re.IGNORECASE
 )
 _PWD_QUERY_RE = re.compile(r"[?&](?:pwd|password)=([A-Za-z0-9]{4})", re.IGNORECASE)
 # 文本口令：提取码/密码/提取碼 后的 4 位字母数字

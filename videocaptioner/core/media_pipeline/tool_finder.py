@@ -1,6 +1,7 @@
 """定位外部工具：ffmpeg / ffprobe / 7z / bdpan / BaiduPCS-Go 等。
 
-查找顺序：显式参数 → 环境变量（VIDEOCAPTIONER_<TOOL>_PATH）→ PATH → 常见安装目录。
+查找顺序：环境变量（VIDEOCAPTIONER_<TOOL>_PATH，用户明确指定要用的那一个）→ PATH → 常见安装目录。
+环境变量必须优先于 PATH：否则机器上 PATH 里那份和用户想用的那份不一致时，设置项会被静默忽略。
 """
 
 from __future__ import annotations
@@ -27,13 +28,16 @@ def _windows_candidates(name: str) -> Iterable[Path]:
 
 
 def _find(exe_names: list[str], env_var: str, extra_candidates: Iterable[Path] = (), *, use_7zip_candidates: bool = False) -> Optional[str]:
+    # 1) 环境变量显式指定（存在才用；文件名写错时退回自动查找，避免整个工具“消失”）
+    env = os.environ.get(env_var, "").strip().strip('"')
+    if env and Path(env).is_file():
+        return env
+    # 2) PATH
     for name in exe_names:
         p = shutil.which(name)
         if p:
             return p
-    env = os.environ.get(env_var, "").strip().strip('"')
-    if env and Path(env).is_file():
-        return env
+    # 3) 常见安装目录
     candidates = list(extra_candidates)
     if use_7zip_candidates:
         candidates += list(_windows_candidates(exe_names[0]))

@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r27
-uv run python scripts/build_installer.py --version 1.4.2-r27 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r28
+uv run python scripts/build_installer.py --version 1.4.2-r28 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r27
+uv run python scripts/build_installer.py --version 1.4.2-r28
 ```
 
 Outputs:
@@ -302,6 +302,32 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
+
+### r28: 审计修复（分卷解压 / 夸克分享 ID / LLM 断句翻译 / 撇号路径烧录 / 清除缓存）
+
+- **多分卷压缩包解压失败**：`a.zip.001` / `a.7z.001` 这类首卷被当「假后缀」改名成 `a.zip.zip`，7z 随即找不到 `.002` 后续卷，
+  报 `CRC Failed … Wrong password?` 或 `Cannot open the file as [7z] archive`。现在分卷（`.001`、`.z01`、`.part1`）一律保持原名，
+  非分卷假后缀照旧按魔数改名（`.mp4` 实为 zip 仍会改成 `.zip` 再解压）；嵌套解压产物目录名也去掉卷号修饰（`a.7z.001` → `a`）。
+  只下到一部分卷（缺后续卷）时直接提示「分卷不完整或已损坏…请确认已下载全部分卷」，不再反复弹口令框。
+- **夸克分享链接带 `-` / `_` 被截断**：`pan.quark.cn/s/f2c1e3d4-5b6a-…` 以前只解析出 `f2c1e3d4`，下载必然失败；现与百度一致允许
+  `A-Za-z0-9_-`，`?pwd=` / 「提取码」照旧。
+- **勾选「LLM 优化/翻译」直接失败**：`subtitle_runner` 把设置页的中文枚举值（`句子分段` / `语义分段`）当 `split_type` 传给
+  `SubtitleSplitter` → `ValueError: Invalid split_type`。现在统一映射为 `sentence` / `semantic`；LLM 翻译跟随设置页所选翻译器
+  （必应 / 谷歌 / LLM 大模型 / DeepLX 都可用），并发与批量取 `resolve_llm_settings()` 的结果（公益模型会被钳到上限）；
+  LLM 断句/优化结束后调用 `stop()` 关闭各自线程池。
+- **路径里带英文撇号（`Bob's 视频`）烧录字幕失败**：ffmpeg `ass=` 滤镜的选项值要做「选项层 + 滤镜图层」两次转义；以前只转一层、
+  还给整个值套了单引号，filtergraph 先吃掉一层反斜杠，libass 收到的是被剥掉撇号的文件名（`Bobs_dir`）→ 找不到文件。
+  现在 `ffmpeg_filter_escape()` 输出两层转义后的值、`build_ass_filter()` 不再套引号；撇号/空格/中文/逗号/分号/方括号/`=`/`%` 路径全部实测可烧录。
+- **刚用过的应用缓存永远清不掉（「清除缓存」保护过度）**：diskcache 的 SQLite 在 `close()`（WAL 合并）和打开数据库时会把
+  `cache.db` 的 mtime 刷成“现在”，清理阶段的「最近 2 分钟内仍在写入」复查因此把刚关闭的缓存全部跳过。
+  现在 `close_all_caches()` 前记录各库文件的 mtime，扫描与复查时应用缓存用「真实最后写入时间」（记录值与当前值取较旧者；
+  `-shm`、空 `-wal` 不算数据写入）；真正刚写过数据（2 分钟内）的缓存仍受保护，占用检测不变。
+- **工具查找优先级**：`VIDEOCAPTIONER_7Z_PATH` / `VIDEOCAPTIONER_FFMPEG_PATH` 等环境变量现在优先于 PATH（以前与 docstring 相反，设置被静默忽略）；
+  环境变量指向不存在的文件时仍退回 PATH。
+- 测试：新增 `tests/test_r28_audit_fixes.py`（19 项：真 7z 造分卷/加密分卷/缺卷、夸克 ID 字符、真实 `cfg` 驱动的 LLM 断句/优化/翻译/未配置/纯本地、
+  真 ffmpeg 烧录撇号与元字符路径、真 diskcache 关句柄后清理/刚写入仍保护/清理后重开可用、环境变量优先）；`test_r25_media_pipeline.py` 扩 2 项并更新
+  转义断言；fork 全量回归 **763 passed / 0 failed**（37 模块）；ruff 全通过。
+- 版本 bump 到 1.4.2-r28。
 
 ### r27: 剪贴板自动处理 + 设置页「清除缓存」（按盘符统计 / 安全移入回收站）
 
