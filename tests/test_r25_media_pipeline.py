@@ -142,6 +142,37 @@ class TestTools:
         monkeypatch.setattr("shutil.which", lambda name: None)
         assert find_7z() == str(fake)
 
+    def test_env_override_wins_over_path(self, tmp_path, monkeypatch):
+        """用户用环境变量指定了工具路径时，必须优先于 PATH 里的同名工具（否则设置被静默忽略）。"""
+        from videocaptioner.core.media_pipeline import tool_finder as T
+
+        env_ff = tmp_path / "env_ffmpeg.exe"
+        env_7z = tmp_path / "env_7z.exe"
+        env_bdpan = tmp_path / "env_bdpan.exe"
+        for p in (env_ff, env_7z, env_bdpan):
+            p.write_bytes(b"x")
+        monkeypatch.setattr("shutil.which", lambda name: r"C:\somewhere\on\PATH\tool.exe")
+        monkeypatch.setattr(T, "_windows_candidates", lambda name: [])
+        monkeypatch.setenv("VIDEOCAPTIONER_FFMPEG_PATH", str(env_ff))
+        monkeypatch.setenv("VIDEOCAPTIONER_7Z_PATH", str(env_7z))
+        monkeypatch.setenv("VIDEOCAPTIONER_BDPAN_PATH", str(env_bdpan))
+        assert T.find_ffmpeg() == str(env_ff)
+        assert T.find_7z() == str(env_7z)
+        assert T.find_bdpan() == str(env_bdpan)
+        # 环境变量指向不存在的文件 → 退回 PATH，不会让工具“消失”
+        monkeypatch.setenv("VIDEOCAPTIONER_7Z_PATH", str(tmp_path / "nope.exe"))
+        assert T.find_7z() == r"C:\somewhere\on\PATH\tool.exe"
+
+    def test_find_ffprobe_prefers_sibling_of_ffmpeg(self, tmp_path, monkeypatch):
+        from videocaptioner.core.media_pipeline import tool_finder as T
+
+        d = tmp_path / "ff"
+        d.mkdir()
+        for n in ("ffmpeg.exe", "ffprobe.exe"):
+            (d / n).write_bytes(b"x")
+        monkeypatch.setenv("VIDEOCAPTIONER_FFMPEG_PATH", str(d / "ffmpeg.exe"))
+        assert T.find_ffprobe() == str(d / "ffprobe.exe")
+
     def test_missing_tool_returns_none(self, tmp_path, monkeypatch):
         from videocaptioner.core.media_pipeline import tool_finder as T
 
@@ -677,7 +708,12 @@ class TestMedia:
     def test_ffmpeg_filter_escape(self):
         from videocaptioner.core.media_pipeline.media import ffmpeg_filter_escape
 
-        assert ffmpeg_filter_escape(r"D:\a b\字幕.ass") == "D\\:/a b/字幕.ass"
+        # 两层转义（选项层 + 滤镜图层）：filtergraph 会先吃掉一层反斜杠，只转一层时
+        # 名字里带英文撇号的目录（Bob's 视频）烧录必失败（libass 找不到文件）。
+        assert ffmpeg_filter_escape(r"D:\a b\字幕.ass") == "D\\\\:/a b/字幕.ass"
+        assert ffmpeg_filter_escape("D:/a/Bob's 视频.ass") == r"D\\:/a/Bob\\\'s 视频.ass"
+        # 滤镜图的分隔符/选项边界也要转义
+        assert ffmpeg_filter_escape("C:/x/a,b;c[d].ass") == r"C\\:/x/a\,b\;c\[d\].ass"
 
 
 # ============================================================================ subtitle runner

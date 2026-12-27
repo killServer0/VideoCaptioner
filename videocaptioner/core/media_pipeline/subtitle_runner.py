@@ -108,6 +108,19 @@ def _transcribe_video(video: Path, progress=None, cancel: Optional[threading.Eve
             pass
 
 
+def _split_type_for_llm(value) -> str:
+    """设置页 ``split_type`` 是中文取值的枚举（"句子分段"/"语义分段"），而 SubtitleSplitter 要
+    "sentence"/"semantic"。旧代码直接把枚举的 .value 传进去 → 一勾「LLM 优化/翻译」就抛
+    ValueError: Invalid split_type: '句子分段'，整条流水线必失败。这里统一转成接口要的字符串。"""
+    text = str(getattr(value, "value", value) or "sentence")
+    lowered = text.strip().lower()
+    if lowered in ("semantic", "语义", "语义分段"):
+        return "semantic"
+    if lowered in ("sentence", "句子", "句子分段"):
+        return "sentence"
+    return "sentence"
+
+
 def _wrap_and_style(asr_data: ASRData, options: SubtitleOptions, cancel: Optional[threading.Event] = None) -> ASRData:
     """断句换行（默认本地规则，不调 LLM）；可选 LLM 优化/翻译（跟随设置页）。"""
     from videocaptioner.ui.common.config import cfg
@@ -115,7 +128,10 @@ def _wrap_and_style(asr_data: ASRData, options: SubtitleOptions, cancel: Optiona
     from ..optimize.optimize import SubtitleOptimizer
     from ..split.split import SubtitleSplitter
 
-    if options.use_llm and (options.optimize or options.translate):
+    use_llm = bool(options.use_llm and (options.optimize or options.translate))
+    llm_thread_num = 1
+    llm_batch = 10
+    if use_llm:
         from videocaptioner.ui.task_factory import TaskFactory
 
         llm = TaskFactory.resolve_llm_settings()
@@ -124,11 +140,14 @@ def _wrap_and_style(asr_data: ASRData, options: SubtitleOptions, cancel: Optiona
             raise PipelineError("已启用 LLM 优化/翻译，但设置页未配置可用的 LLM（base_url / api_key / model）")
         os.environ["OPENAI_BASE_URL"] = base_url
         os.environ["OPENAI_API_KEY"] = api_key
+        llm_thread_num = int(llm.get("thread_num") or 1)
+        llm_batch = int(llm.get("batch_size") or 10)
+        # 用 LLM 断句/换行（与设置页「LLM 自动断句」一致）；接口只认 sentence / semantic
         splitter = SubtitleSplitter(
-            thread_num=llm["thread_num"], model=llm_model,
+            thread_num=llm_thread_num, model=llm_model,
             max_word_count_cjk=cfg.max_word_count_cjk.value,
             max_word_count_english=cfg.max_word_count_english.value,
-            split_type=cfg.split_type.value.value if hasattr(cfg.split_type.value, "value") else "sentence",
+            split_type=_split_type_for_llm(cfg.split_type.value),
             use_llm=True,
         )
     else:
@@ -138,30 +157,55 @@ def _wrap_and_style(asr_data: ASRData, options: SubtitleOptions, cancel: Optiona
             max_word_count_english=cfg.max_word_count_english.value,
             split_type="sentence", use_llm=False,
         )
-    asr_data = splitter.split_subtitle(asr_data)
+    try:
+        asr_data = splitter.split_subtitle(asr_data)
+    finally:
+        try:
+            splitter.stop()
+        except Exception:  # noqa: BLE001
+            pass
     if cancel is not None and cancel.is_set():
         raise TaskCancelledError("任务已取消")
-    if options.use_llm and options.optimize:
-        optimizer = SubtitleOptimizer(thread_num=int(cfg.thread_num.value), batch_num=int(cfg.batch_size.value), model=llm_model, custom_prompt="")
-        asr_data = optimizer.optimize_subtitle(asr_data)
-    if options.use_llm and options.translate:
-        from videocaptioner.ui.task_factory import TaskFactory
+    if use_llm and options.optimize:
+        optimizer = SubtitleOptimizer(thread_num=llm_thread_num, batch_num=llm_batch, model=llm_model, custom_prompt="")
+        try:
+            asr_data = optimizer.optimize_subtitle(asr_data)
+        finally:
+            try:
+                optimizer.stop()
+            except Exception:  # noqa: BLE001
+                pass
+    if use_llm and options.translate:
+        from videocaptioner.core.entities import TranslatorServiceEnum
         from videocaptioner.ui.thread.subtitle_thread import create_translator_from_config
 
         service = cfg.translator_service.value
-        llm = TaskFactory.resolve_llm_settings()
+        if isinstance(service, str):
+            try:
+                service = TranslatorServiceEnum(service)
+            except ValueError:
+                pass
         sub_cfg = SubtitleConfig(
-            base_url=llm["base_url"], api_key=llm["api_key"], llm_model=llm["llm_model"],
+            base_url=base_url, api_key=api_key, llm_model=llm_model,
             deeplx_endpoint=cfg.deeplx_endpoint.value, translator_service=service,
-            need_reflect=cfg.need_reflect_translate.value, thread_num=llm["thread_num"], batch_size=llm["batch_size"],
+            need_reflect=bool(cfg.need_reflect_translate.value),
+            # 与优化/断句一致：用 resolve_llm_settings 给出的并发（公益模型会被钳到上限）
+            thread_num=llm_thread_num, batch_size=llm_batch,
             target_language=cfg.target_language.value,
         )
-        # 仅支持非 LLM 的免费翻译器在此路径；LLM 翻译需 TranslatorType.OPENAI 的配置（沿用 create_translator_from_config）
-        if service in (cfg.translator_service.value.__class__.BING, cfg.translator_service.value.__class__.GOOGLE):
+        # 跟随设置页所选的翻译器：必应/谷歌免费；LLM 大模型翻译复用同一套 OpenAI 兼容配置
+        # （base_url / api_key 已按设置页解析并写入环境变量）；DeepLX 用设置页里的 Endpoint。
+        supported = {
+            TranslatorServiceEnum.BING,
+            TranslatorServiceEnum.GOOGLE,
+            TranslatorServiceEnum.OPENAI,
+            TranslatorServiceEnum.DEEPLX,
+        }
+        if service in supported:
             translator = create_translator_from_config(sub_cfg)
             asr_data = translator.translate_subtitle(asr_data)
         else:
-            raise PipelineError("LLM 翻译在流水线里未默认启用（请在 VideoCaptioner 设置里选必应/谷歌，或手动处理）")
+            raise PipelineError(f"流水线暂不支持设置页里的翻译服务：{service!r}；请改选必应/谷歌/LLM/DeepLX，或取消勾选 LLM 优化/翻译")
     return asr_data
 
 

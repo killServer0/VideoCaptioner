@@ -268,6 +268,41 @@ def _reason_recent(grace: float) -> str:
     return f"最近 {int(grace)} 秒内仍在写入"
 
 
+def _effective_mtime(path: Path, *, app_cache: bool = False) -> float:
+    """缓存目录里「真实的最后写入时间」。
+
+    SQLite（diskcache）在关闭连接时会把 WAL 合并进 cache.db，从而把 cache.db 的 mtime 刷新为“现在”；
+    那只是记账动作，不是用户数据被写入。程序自己在 clean 前调用 ``close_all_caches()`` 时记录了
+    关闭前每个文件的 mtime，这里取记录值与当前值里较旧的那个（只有 close 记账会刷新 mtime）。
+    另外两个 SQLite 伴随文件不算数据写入：``-shm`` 是共享内存索引；``-wal`` 只有非空时才代表有
+    尚未合并的写入（空 WAL 是刚打开数据库时建的，mtime 没有意义）。
+    其它文件不受影响。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return 0.0
+    if not app_cache:
+        return st.st_mtime
+    name = path.name.lower()
+    if name.endswith("-shm"):
+        return 0.0
+    if name.endswith("-wal") and st.st_size == 0:
+        return 0.0
+    m = st.st_mtime
+    try:
+        from . import cache as _cache_mod
+
+        # 同一文件的路径写法可能不同（Windows 大小写/分隔符/正斜杠），按规范化路径比对
+        lookup = {os.path.normcase(os.path.abspath(str(k))): v for k, v in _cache_mod._MTIME_BEFORE_CLOSE.items()}
+        before = lookup.get(os.path.normcase(os.path.abspath(str(path))), 0.0)
+    except Exception:  # noqa: BLE001
+        before = 0.0
+    if before:
+        m = min(m, before)
+    return m
+
+
 # --------------------------------------------------------------------------- 占用检测
 _win_kernel32 = None
 
@@ -390,6 +425,8 @@ def _scan_app_cache(root: Path, busy_reasons: List[str], now: float) -> List[Cac
         busy_reason = "任务运行中，应用缓存可能正在使用（" + busy_reasons[0] + "）"
     for entry in entries:
         size, files, mtime, complete = _tree_stats(entry)
+        # 应用缓存一律用「真实最后写入时间」：刚 close() 过 SQLite 时 cache.db 的 mtime 会被记账动作刷新
+        mtime = _tree_effective_mtime(entry, mtime)
         reason = ""
         if _is_reparse(entry):
             reason = "符号链接/目录联接，已跳过"
@@ -413,6 +450,25 @@ def _scan_app_cache(root: Path, busy_reasons: List[str], now: float) -> List[Cac
             )
         )
     return items
+
+
+def _tree_effective_mtime(path: Path, fallback: float = 0.0) -> float:
+    """整棵树的真实最后写入时间（应用缓存：cache.db 之类的文件若被 close() 刷新过 mtime，用关闭前的值）。
+
+    只看文件，不看目录本身：SQLite 关闭时会删掉 -wal/-shm，目录 mtime 也会被刷新成“现在”，
+    那不是数据写入。非 diskcache 子目录里的文件不受 close 记录影响；
+    只要有一个文件确实在最近被写过，结果仍是“现在”。
+    """
+    latest = 0.0
+    try:
+        if path.is_file():
+            return _effective_mtime(path, app_cache=True)
+        for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+            for name in filenames:
+                latest = max(latest, _effective_mtime(Path(dirpath) / name, app_cache=True))
+    except OSError:
+        return fallback
+    return latest if latest > 0 else fallback
 
 
 def _scan_updates(root: Path, updating: bool, now: float, refs: Sequence[str]) -> List[CacheItem]:
@@ -647,7 +703,9 @@ def _recheck_item(
     if item.kind == KIND_APP_CACHE:
         if busy_reasons:
             return "任务运行中，应用缓存可能正在使用（" + busy_reasons[0] + "）"
-        if _mtime_recent(fresh_mtime, now, RECENT_WRITE_GRACE_S):
+        # 用「真实最后写入时间」：本程序刚 close() 过 SQLite 的话 cache.db 的 mtime 会被记账动作刷新，
+        # 但那不代表用户数据刚被写入（见 cache.mtime_before_close 的说明）。
+        if _mtime_recent(_tree_effective_mtime(p, fresh_mtime), now, RECENT_WRITE_GRACE_S):
             return _reason_recent(RECENT_WRITE_GRACE_S) + "，已跳过"
         if path_in_use(p):
             return "文件正在被使用，已跳过"

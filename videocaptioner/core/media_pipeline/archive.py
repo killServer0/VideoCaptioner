@@ -111,6 +111,25 @@ def is_volume_part(path: Path) -> bool:
     return False
 
 
+def is_volume_first(path: Path) -> bool:
+    """多卷压缩包的第一卷（文件名必须保持原样，7z 靠文件名找 .002/.003 后续卷）。
+
+    例：``a.7z.001`` / ``a.zip.001`` / ``a.zip.z01`` / ``a.part1.rar`` / ``a.part01.rar``。
+    这些文件虽然魔数命中 zip/7z，但**不能**按「假后缀」改名（改了扩展名 7z 就找不到后续卷，报 CRC/意外结束/打不开）。
+    """
+    name = path.name.lower()
+    if name.endswith(".001"):
+        return True
+    if len(name) >= 4 and name[-4:-1] == ".z0" and name[-1] == "1":
+        return True
+    if ".part" in name:
+        tail = name.split(".part")[-1]
+        idx = tail.split(".")[0]
+        if idx.isdigit() and idx in ("1", "01"):
+            return True
+    return False
+
+
 class ArchiveError(PipelineError):
     pass
 
@@ -146,6 +165,9 @@ def probe(path: Path, password: str = "") -> ProbeResult:
 
 def _prepare_target_for_fake_suffix(path: Path) -> Path:
     """假后缀：按魔数把扩展名改回真实格式。返回（可能改名后的）路径。"""
+    if path.name.lower().endswith(".001") or is_volume_first(path) or is_volume_part(path):
+        # 分卷（含第一卷）：文件名是 7z 拼装后续卷的索引，绝不改名
+        return path
     fmt = detect_format(path)
     if fmt is None:
         return path
@@ -221,11 +243,19 @@ def extract_recursive(
             if provided is None:
                 raise ArchiveError(f"未提供解压码：{current.name}", ErrorKind.FAILED)
             pwd = provided
-        sub_dest = dest_dir / (current.stem if depth > 1 else "extracted")
+        base_name = current.stem
+        if is_volume_first(current):
+            # a.7z.001 → a ；a.part1.rar → a
+            base_name = current.name[: -len(".001")] if current.name.lower().endswith(".001") else current.stem
+            if base_name.lower().endswith((".7z", ".zip", ".rar", ".tar", ".exe")):
+                base_name = Path(base_name).stem
+            if ".part" in base_name.lower():
+                base_name = base_name.split(".part")[0]
+        sub_dest = dest_dir / (base_name if depth > 1 else "extracted")
         n = 1
         while sub_dest.exists():
             n += 1
-            sub_dest = dest_dir / (current.stem + f"_{n}") if depth > 1 else dest_dir / f"extracted_{n}"
+            sub_dest = dest_dir / (base_name + f"_{n}") if depth > 1 else dest_dir / f"extracted_{n}"
         attempts = 0
         while True:
             proc = _extract_one(current, sub_dest, pwd)
@@ -235,6 +265,24 @@ def extract_recursive(
             )
             if proc.returncode == 0 and not wrong:
                 break
+            # 分卷缺失/不完整：7z 对「加密 zip 少后续卷」也会报 Wrong password?（带问号）——那不是口令错，
+            # 直接给可操作的提示，别让用户反复输口令（实测：7z 26.02，加密 zip 分卷缺后续卷 → Unexpected end of archive）
+            incomplete = any(
+                k in out
+                for k in (
+                    "Unexpected end of archive",
+                    "Cannot find",
+                    "Missing volume",
+                    "Cannot open the file as [",
+                    "is not a Rar",
+                    "Next volume is required",
+                )
+            )
+            if incomplete:
+                raise ArchiveError(
+                    f"解压失败（分卷不完整或已损坏）：{current.name}；请确认已下载全部分卷（.001/.002…）后重试",
+                    ErrorKind.FAILED,
+                )
             # 口令错：还有重试次数就重新弹窗问一次（用户取消 → None → 失败）
             if wrong and attempts < max_password_retries:
                 attempts += 1
@@ -245,8 +293,6 @@ def extract_recursive(
                 continue
             if wrong:
                 raise ArchiveError(f"解压码错误（已尝试 {attempts + 1} 次）：{current.name}", ErrorKind.FAILED)
-            if pwd:
-                raise ArchiveError(f"解压失败：{current.name}\n{(proc.stderr or '')[-500:]}", ErrorKind.FAILED)
             raise ArchiveError(f"解压失败：{current.name}\n{(proc.stderr or '')[-500:]}", ErrorKind.FAILED)
         info.layers = max(info.layers, depth)
         produced = [p for p in sub_dest.rglob("*") if p.is_file()]
