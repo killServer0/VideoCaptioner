@@ -498,7 +498,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 5. **刚用过的应用缓存清不掉**（`cache.py` + `cache_cleanup.py`）：diskcache 的 SQLite 在 `close()` 合并 WAL 与打开库时都会刷新 `cache.db` 的 mtime；清理阶段「最近 2 分钟内仍在写入」复查因此把刚关闭的应用缓存全部跳过（r27 的「清除缓存」对应用缓存实际从不生效）。现在 `close_all_caches()` 前记录各库文件 mtime，扫描/复查应用缓存用「真实最后写入时间」（记录值与当前值取较旧；`-shm` 与空 `-wal` 不算写入）；刚写入的数据仍受保护。
 6. **工具查找优先级与文档相反**（`tool_finder.py`）：环境变量 `VIDEOCAPTIONER_*_PATH` 现在优先于 PATH；指向不存在文件时退回 PATH。
 
-- 全量回归：**763 passed / 0 failed**（37 模块，`_work\r28_full_regression.txt`，193.85 s，EXIT 0）；`ruff check videocaptioner tests` 全通过。
+- 全量回归：**763 passed / 0 failed**（37 模块，`_work\r28_full_regression.txt` 193.85 s；合并后最终版 `_work\r28_full_regression_final.txt` 763 passed / 200.59 s，EXIT 0）；`ruff check videocaptioner tests` 全通过。
 - 探针/证据：`_work\r28_audit\probe_*.py`（修复前复现：`probe_vol_extract2.py`、`probe_links2.py`、`probe_llm_flow.py`、`probe_ffmpeg_escape*.py`、`probe_close_mtime*.py`；修复后验证：`probe_vol_after_fix.py`、`probe_vol_partial2.py`、`probe_llm_flow6.py`、`probe_burnin_fixed.py`、`probe_close_mtime3.py`、`probe_cancel_range2.py`）。
 - **未验证 / 仍属边界**：真实账号的网盘下载/夸克 Cookie 接口（无凭据，只用本地 HTTP 服务验证了 Range 多连接与取消）；`av1_nvenc` 成功路径（本机 RTX 3060 无 AV1 硬件编码）；LLM 断句/优化/翻译的真实网络调用（用桩替换 `split_by_llm`/`optimize_subtitle`/翻译器，只验证流水线接线与参数）；10-bit/HDR；真机安装 r27→r28 应用内升级。
 - 另记（未改，属现有设计）：`PipelineRunner` 的进度回调在进入下一阶段时沿用上一阶段数值直到新回调到来；取消多线程 Range 下载会抛「下载不完整（已取消）」并留下 `.part`（`pipeline` 在链接目录内隔离，重跑用新目录）。
@@ -526,7 +526,8 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 真机安装 `D:\VideoCaptioner` 仍是 **r26**（PID 22548 在跑）；本轮未动真机安装、未做 r26→r28 应用内升级实测。可在软件里点「检查更新」实测。
 - 真机窗口探测（offscreen、隔离 APPDATA、真回收站）：`_work\r28_audit\probe_ui_cache_r28.py` → 截图 `_work\r28_audit\shots\01_settings_cache_card.png` … `04_settings_after_clear.png`；清理前卡片 `D: 1.37 MB（可清理 1.37 MB）` → 点「清除缓存」→ 对话框结果「已把 1.21 MB 移入回收站（5 项）」，清理后卡片 `D: 324 KB（可清理 0 B，占用中 324 KB）`（重开的空库被保护），`get_asr_cache().get('demo') is None`、新 set/get 正常。
 - 端到端探针 `_work\r28_audit\probe_pipeline_e2e_vol.py`：假下载器投喂真 7z **加密多卷**包（`剧集包.7z.001/.002/.003`，内含带中文+空格的 `我的 视频 01.mp4`）→ 真流水线下载→解压（弹一次口令框）→找视频→（字幕用假函数写入固定 ASS）→ 真 ffmpeg AV1 烧录成功 `out\1E2eVolumeTest\AV1\我的 视频 01.av1.mkv`（libsvtav1，av1_nvenc 不可用自动回退）。
-- 原始记录：`_work\r28_full_regression.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
+- 合并后最终全量回归（master `9b4feb1`）：**763 passed / 0 failed**，200.59 s，EXIT 0（`_work\r28_full_regression_final.txt`）；ruff 全通过。
+- 原始记录：`_work\r28_full_regression.txt`、`_work\r28_full_regression_final.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
 ### 13.7 仍未验证 / 已知限制（r26）
 
