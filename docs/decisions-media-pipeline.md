@@ -204,3 +204,10 @@
 - UI：设置页 saveGroup 新增「清除缓存」PushSettingCard（卡片显示各盘符总量/可清理量）+ CacheCleanupDialog（摘要、按盘符三类表、占用项/原因、QThread 清理、结果保留、关闭后刷新；禁用横向滚动条）。
 - 测试：`tests/test_cache_cleanup.py` 17 项；整包 **742 passed / 0 failed**（`_work\r27_cache_regression.txt`）；ruff 全通过。真实只读扫描 `_work\r27_cache_probe\real_scan.json`：C: 1.19 GB / 106 项（更新包 1.19 GB + 应用缓存 883 KB + 临时 1.30 MB），15.67 KB 受保护；未清理真实缓存。UI/回收站探测截图 `_work\r27_cache_probe\01..04*.png`。
 - 未验证：真实安装 r26 上点清理（怕影响用户数据，只做只读扫描）；网络盘/可移动盘回收站路径按规则跳过；清空回收站才算真正释放空间。
+
+
+### r27 发布（2026-12-27 15:09 +08）
+
+- `feat/r27-clipboard-cache` → PR #33 → merge `70c4672`；Release `v1.4.2-r27` id `499277165`，资产 `VideoCaptioner-Setup-win64-1.4.2-r27.exe`（212,497,521 B，sha256 `4f28baddb800fa6adec1147cdcb7973309a155b7fe707e1e9dcfbd3d0d1b2254`）与 `VideoCaptioner-1.4.2-r27-windows-x64.zip`（289,721,699 B，sha256 `da3a3be24c98a5aa0061dbb727f328cdaebf139d215b27aa168f52541bf1a6f0`）；API digest 与本地一致。
+- 回归：`_work\r27_cache_regression.txt` 742 passed / 0 failed（36 模块，190 s）；r27 冻结包 CLI/版本/新模块核对通过，隔离 APPDATA GUI 冒烟 exit 0；更新器 `fetch_latest_update("1.4.2-r26")` 已识别 r27。
+- 未做：真机 r26→r27 应用内升级（真实安装仍是 r26）；真实安装上点「清除缓存」（本轮只做只读扫描，本机真实残留 1.19 GB 未清理）。
