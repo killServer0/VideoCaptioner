@@ -648,6 +648,14 @@ class MainWindow(FluentWindow):
         self.setWindowIcon(_app_window_icon())
         self.setWindowTitle(self.tr("旧日字幕助手 -- VideoCaptioner"))
 
+        # r29：右上角（最小化/最大化/关闭左边）加问号按钮 = 反馈入口（与设置页「提供反馈」同一流程）
+        try:
+            from videocaptioner.ui.components.FeedbackDialog import attach_feedback_button
+
+            self.feedbackButton = attach_feedback_button(self)
+        except Exception:  # noqa: BLE001
+            logger.exception("安装标题栏反馈按钮失败")
+
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))
 
         # 创建启动画面

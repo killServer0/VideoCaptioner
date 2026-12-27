@@ -284,7 +284,21 @@ class SettingInterface(ScrollArea):
             self.tr("提供反馈"),
             FIF.FEEDBACK,
             self.tr("提供反馈"),
-            self.tr("提供反馈帮助我们改进VideoCaptioner"),
+            self.tr("登录 GitHub 后可直接在软件内填写并提交 issue；不登录则打开 GitHub Issues 网页"),
+            self.aboutGroup,
+        )
+        # r29：反馈方式（记住的选择）一览；点「更改」重新弹出两个选项
+        try:
+            from videocaptioner.ui.components.FeedbackDialog import feedback_mode_summary
+
+            _mode_text = feedback_mode_summary()
+        except Exception:  # noqa: BLE001
+            _mode_text = ""
+        self.feedbackModeCard = PushSettingCard(
+            self.tr("更改"),
+            FIF.EDIT,
+            self.tr("反馈方式"),
+            _mode_text,
             self.aboutGroup,
         )
         self.aboutCard = PrimaryPushSettingCard(
@@ -334,6 +348,7 @@ class SettingInterface(ScrollArea):
 
         self.aboutGroup.addSettingCard(self.helpCard)
         self.aboutGroup.addSettingCard(self.feedbackCard)
+        self.aboutGroup.addSettingCard(self.feedbackModeCard)
         self.aboutGroup.addSettingCard(self.aboutCard)
         self.aboutGroup.addSettingCard(self.checkUpdateAtStartUpCard)
 
@@ -891,10 +906,9 @@ class SettingInterface(ScrollArea):
         self.themeCard.optionChanged.connect(lambda ci: setTheme(cfg.get(ci)))
         self.themeColorCard.colorChanged.connect(setThemeColor)
 
-        # 反馈
-        self.feedbackCard.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(FEEDBACK_URL))  # type: ignore
-        )
+        # 反馈（r29：弹出两个选项；已登录 GitHub 时直接在软件内填写并提交 issue）
+        self.feedbackCard.clicked.connect(self._on_feedback_clicked)
+        self.feedbackModeCard.clicked.connect(self._on_change_feedback_mode_clicked)
 
         # 关于
         self.aboutCard.clicked.connect(self.checkUpdate)
@@ -1060,6 +1074,51 @@ class SettingInterface(ScrollArea):
         except Exception:  # noqa: BLE001
             logger.exception("统计缓存失败")
             card.setContent(self.tr("统计缓存失败，点右侧按钮可重试"))
+
+    def _refresh_feedback_mode(self) -> None:
+        """刷新「反馈方式」一行的状态文字（登录/退出后状态会变）。"""
+        card = getattr(self, "feedbackModeCard", None)
+        if card is None:
+            return
+        try:
+            from videocaptioner.ui.components.FeedbackDialog import feedback_mode_summary
+
+            card.setContent(feedback_mode_summary())
+        except Exception:  # noqa: BLE001
+            logger.debug("刷新反馈方式状态失败", exc_info=True)
+
+    def _on_feedback_clicked(self) -> None:
+        """「提供反馈」：按记住的方式执行（软件内填写提交 / 直接打开 Issues 网页 / 首次询问）。"""
+        try:
+            from videocaptioner.ui.components.FeedbackDialog import start_feedback
+
+            start_feedback(self, entry="settings")
+        except Exception:  # noqa: BLE001
+            logger.exception("打开反馈流程失败")
+            try:
+                QDesktopServices.openUrl(QUrl(FEEDBACK_URL))  # type: ignore
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            self._refresh_feedback_mode()
+
+    def _on_change_feedback_mode_clicked(self) -> None:
+        """「反馈方式 → 更改」：清掉记住的选择，重新弹出两个选项让用户选。"""
+        try:
+            from videocaptioner.core import feedback as _fb
+
+            _fb.set_mode(_fb.MODE_ASK)
+        except Exception:  # noqa: BLE001
+            logger.debug("重置反馈方式失败", exc_info=True)
+        self._on_feedback_clicked()
+
+    def showEvent(self, event):  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        # 从其它入口（标题栏问号等）改了登录状态后，回到设置页时刷新显示
+        try:
+            self._refresh_feedback_mode()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_cache_cleanup_clicked(self) -> None:
         """打开「清除缓存」对话框；关闭后刷新卡片上的统计。"""
