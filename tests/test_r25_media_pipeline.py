@@ -980,3 +980,46 @@ def isolated_appdata(tmp_path, monkeypatch):
     appdata.mkdir(exist_ok=True)
     monkeypatch.setattr(vc_config, "APPDATA_PATH", appdata)
     return appdata
+
+
+# ============================================================================ 已成功处理链接记录（剪贴板自动处理去重）
+class TestProcessedLinks:
+    def test_mark_is_processed_and_persist_on_disk(self, isolated_appdata):
+        from videocaptioner.core.media_pipeline import processed_links as P
+        from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+        link = parse_links("https://pan.baidu.com/s/1DoneAAA?pwd=ab12")[0]
+        assert P.is_processed(link) is False
+        P.mark_processed(link)
+        assert P.is_processed(link) is True
+        p = P.store_path()
+        assert p.is_file() and p.parent.name == "media_pipeline"
+        raw = p.read_text(encoding="utf-8")
+        assert "baidu:1DoneAAA" in raw
+        # 同一分享（同 share_id，不管带不带 pwd / 是否换域名写法）都算同一个资源
+        same = parse_links("pan.baidu.com/s/1DoneAAA")[0]
+        assert P.is_processed(same) is True
+        other = parse_links("https://pan.quark.cn/s/1DoneAAA")[0]
+        assert P.is_processed(other) is False  # 平台不同不算同一条
+
+    def test_quark_key_and_clear(self, isolated_appdata):
+        from videocaptioner.core.media_pipeline import processed_links as P
+        from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+        q = parse_links("https://pan.quark.cn/s/abc123?pwd=zz99")[0]
+        P.mark_processed(q)
+        assert P.is_processed(q) and P.processed_count() == 1
+        P.clear_processed()
+        assert P.is_processed(q) is False and P.processed_count() == 0
+
+    def test_corrupt_file_treated_as_empty(self, isolated_appdata):
+        from videocaptioner.core.media_pipeline import processed_links as P
+        from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+        p = P.store_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{not json", encoding="utf-8")
+        link = parse_links("https://pan.baidu.com/s/1BadFile")[0]
+        assert P.is_processed(link) is False
+        P.mark_processed(link)  # 能覆盖写回正常文件
+        assert P.is_processed(link) is True

@@ -1,6 +1,6 @@
 # VideoCaptioner（旧日字幕助手改版）项目交接文档
 
-> 最后更新：2026-12-27 下午（r26 网盘流水线：新页面 + 下载降级链 + 解压 + 字幕 + 单遍 AV1 烧录 + 「说明」对话框；694 passed）  
+> 最后更新：2026-12-27 下午（r27：网盘流水线「剪贴板自动处理」+ 设置页「清除缓存」按盘符统计/回收站清理；742 passed）  
 > 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
 > 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `a1b3cef`（r26 合并提交，PR #31；之前 `f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r26`（id `499209359`；r25 为 `498563305`）。  
 > 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
@@ -448,7 +448,45 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 真实安装 `D:\VideoCaptioner` 仍是 r25（本轮未动真机安装、未做 r25→r26 应用内升级真机验证；可在软件里点「检查更新」实测）。
 - 构建/发布原始记录：`_work\build_r26_staged*.txt`、`r26_pr*.json`、`r26_merge*.json`、`r26_release*.json`、`r26_upload_*_resp.json`、`r26_final_regression.txt`。
 
-### 13.4 仍未验证 / 已知限制
+### 13.5 r27：剪贴板自动处理
+
+- 页面新增可选开关「自动读取剪贴板：新复制了百度/夸克链接就自动开始处理」（默认关；随 `ui_settings.json` 的 `clipboard_auto` 持久化；旁边有状态提示）。**真复制的旧内容不算**：开启时以当前剪贴板为基线，只处理之后的新复制。
+- 行为：开关开启后监听 `QClipboard.dataChanged`（300 ms 防抖；同一段文本 1.5 s 内只认一次，之后重新复制同一条失败链接可重试）。解析到百度/夸克分享链接（整段口令也行，多条一起）→ 过滤已成功/正在跑/已排队 → 把新链接填入输入框并自动开始。窗口隐藏/在后台也生效，不激活窗口、不弹到前台。
+- **去重**：新增 `videocaptioner/core/media_pipeline/processed_links.py`，任务 `task_done ok=True` 时记 `<平台>:<share_id>` 到 `APPDATA_PATH/media_pipeline/processed_links.json`（原子写、坏文件容错；失败/取消不记）。剪贴板自动处理跳过表里的链接并提示「已成功处理过，已跳过」；手动点「开始处理」不受此表限制（明确要重跑就照常跑）。
+- **运行中再来新链接**：排进 `_clipboard_pending` 队列，当前批次结束后 `_after_done` 自动开始下一批；同一批还在跑的链接再次复制不会重复排队。点「停止」或关闭开关会清空未开始的剪贴板队列；队列中已成功的也会跳过。
+- 没选保存目录时：只把链接填进输入框并提示，不自动开始；选好目录后手动开始即可。
+- 「说明」对话框补了「剪贴板自动处理」功能/选项说明。
+- **验证**（2026-12-27 下午）：
+  - `tests/test_r25_media_pipeline.py` 新增 `TestProcessedLinks` 3 项 → 该模块 50 passed；
+  - `tests/test_r25_media_pipeline_ui.py` 新增 `TestClipboardAuto` 8 项（默认关不读、开关持久化/恢复、开启不追溯旧剪贴板、非链接忽略、后台隐藏窗口自动开始、成功不重复（含重启后）、失败重试、运行中排队+活动重复忽略、停止清队列/关开关不再读、无目录只填框、多条一起）→ 该模块 20 passed；
+  - 整包 fork 回归 **725 passed / 0 failed**（`_work\r27_clipboard_regression.txt`，190 s，EXIT 0）；`ruff check videocaptioner tests` 全通过；
+  - 真窗口 offscreen 探测 `_work\r27_clipboard_probe\probe_clipboard.py`：真 MainWindow 点开关 → `QClipboard.setText(分享口令)` → 0.7 s 后任务表「百度网盘 1ClipDemo / 已完成 / 完成」，输入框为 `https://pan.baidu.com/s/1ClipDemo?pwd=ab12`，`processed_links.json` 已写入；再复制同一条 → `started_after_recopy` 仍只有一次、提示「已成功处理过，已跳过」。截图 `01_clipboard_off.png`、`02_clipboard_on.png`、`03_after_clipboard_autostart.png`、`04_recopy_success_skipped.png`。
+  - 顺手修了测试里一个隐患：`PipelineHelpDialog` 关闭有 100 ms 淡出动画，原测试 close 后立即 deleteLater 父页面，整包跑时崩在 `mask_dialog_base <lambda>`（ACCESS_VIOLATION）；现在 close 后先 `_pump(0.3)` 等动画结束再销毁。
+- **未验证/限制**：真实桌面（非 offscreen）下 Windows `WM_CLIPBOARDUPDATE` 的后台通知没有直接实测——探测脚本发现当前真实剪贴板是图片（`application/x-qt-image`），为不覆盖而跳过；offscreen 下 `QClipboard.dataChanged` 已实测（隐藏页面也触发）。仅处理剪贴板里的**文本**（图片/文件列表/纯富文本不带文字时忽略）。软件必须仍在运行（含关闭窗口隐藏到托盘）。已并入 r27 发布。
+
+### 13.6 r27：设置页「清除缓存」—— 按盘符统计 + 安全移入回收站
+
+- 新增 `videocaptioner/core/utils/cache_cleanup.py`：只读 `scan_cache()` 扫描三类残留并按盘符汇总；`clear_cache()` 只处理可清理项。范围：
+  * 应用缓存 `APPDATA_PATH/cache`（diskcache 的 ASR/LLM/TTS/翻译/版本状态、下载缓存、ASS 预览图）；
+  * 更新包缓存 `APPDATA_PATH/updates`（旧 Setup / zip / `.part`；本机实测 r21–r26 六个安装包 1.19 GB）；
+  * `%TEMP%` 本软件临时残留（`VideoCaptioner_update_*.bat/.log/.ps1`、`VideoCaptioner_install_update_*.ps1`、`rounded_subtitle_*`、`VideoCaptioner_subtitle_*`、`vc_mp_*.wav`、`temp_subtitle.ass`）。
+- **不清理**：工作文件夹（可能含成片、下载视频与字幕）、模型、设置、日志、网盘流水线产物与已处理记录。对话框里明确写出。
+- **安全规则**（逐条实现）：清理只用 `SHFileOperationW` + `FOF_ALLOWUNDO` 移入 Windows 回收站，绝不永久删除；移动前逐项复查：
+  文件/目录被任何进程占用（`CreateFileW` 共享冲突）、最近 120–300 秒仍在写入、被运行进程命令行引用、更新下载/安装进行中（整类跳过）、
+  非固定磁盘（回收站不可用）→ 跳过并显示原因；有任务运行时应用缓存整类跳过（批量/自动批量、网盘流水线、单文件、字幕优化/重译、合成、URL 下载、更新窗口都算）。
+  diskcache 的 SQLite 连接是线程本地的：对话框在 GUI 线程先 `close_all_caches()`，后台 worker 清理后 `reopen_all_caches()` 在原 Cache 对象上重新 `__init__`（已捕获 Cache 的 `memoize` 装饰器继续可用）；异常/失败路径也有 `_reopen_caches` 兜底。
+- 设置页 `saveGroup` 新增 `PushSettingCard("清除缓存", FIF.BROOM, …)`：卡片内容动态显示每个盘符的总量与可清理量，点开 `CacheCleanupDialog`：
+  摘要 + 每盘符三类表格（占用/可清理/占用中/项数）+ 正在使用/写入项与原因 + 清理方式；点「清除缓存」在 `_CacheClearWorker(QThread)` 里执行，结果保留在对话框，
+  关闭后刷新卡片。水平滚动条已禁用，避免表格右侧被藏起来。
+- **验证**（2026-12-27 14:5x）：
+  * `tests/test_cache_cleanup.py` 新增 17 项：扫描三类/盘符/大小、busy/recent/locked/referenced/updating 保护、clear 只移可清理项、占用复查、回收失败、hooks 时序、设置卡片摘要、忙碌探测、卡片点击开窗、对话框渲染 + 真实 worker 清理；
+  * fork 全量回归 **742 passed / 0 failed**（36 模块，`_work\r27_cache_regression.txt`，190.0 s，EXIT 0）；`ruff check videocaptioner tests` 全通过；`test_settings_layout` 的卡片重叠检查通过；
+  * 真实环境**只读**扫描 `_work\r27_cache_probe\real_scan.json`（14:52）：C: **1.19 GB / 106 项** = 更新包 1.19 GB（r21–r26 六个 Setup）+ 应用缓存 883 KB + 临时残留 1.30 MB；其中 **15.67 KB 因最近写入被保护**。**没有点清理真实缓存**；
+  * 真实 UI/回收站探测 `_work\r27_cache_probe\probe_cache_ui.py`（假 APPDATA 在 D:、假 TEMP 在 C:）：卡片显示 `C: 295.92 KB（可清理 294.92 KB，占用中 1 KB） · D: 21.37 MB（可清理 20 MB，占用中 1.37 MB）`；点「清除缓存」→ `已把 20.29 MB 移入回收站（4 项）…跳过 7 项`，剩下的是最近写入的 `temp_subtitle.ass` 和被占用的 `vc_mp_123_456.wav`；截图 `01_settings_cache_card.png` / `02_cache_dialog.png` / `03_cache_dialog_cleared.png` / `04_settings_after_clear.png`；另用真实回收站验证文件/目录/多路径移动成功；
+  * 隔离 APPDATA 的 diskcache 真流程 `probe_cache_hooks2.py`：close → clear（5 个 cache 目录移入回收站）→ reopen → 旧值 None、新 set/get 正常，证明清理后缓存对象仍可用。
+- **已知限制 / 未验证**：回收站需手动清空才真正释放磁盘空间（对话框已写明）；网络盘/可移动介质按规则跳过；工作文件夹/模型/日志不在清理范围；未对真实安装 r26 点过清理（真实 1.19 GB 仍在）。已并入 r27 发布。
+
+### 13.7 仍未验证 / 已知限制（r26）
 
 - 真实账号下的网盘下载（没有用户 Cookie / OAuth 授权在本机；授权必须账号主人在自己机器完成）。
 - `av1_nvenc` 成功路径（需 RTX 40 系及以上，本机硬件不支持）。

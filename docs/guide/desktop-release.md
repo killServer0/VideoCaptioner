@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r26
-uv run python scripts/build_installer.py --version 1.4.2-r26 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r27
+uv run python scripts/build_installer.py --version 1.4.2-r27 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r26
+uv run python scripts/build_installer.py --version 1.4.2-r27
 ```
 
 Outputs:
@@ -302,6 +302,22 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
+
+### r27: 剪贴板自动处理 + 设置页「清除缓存」（按盘符统计 / 安全移入回收站）
+
+- **网盘流水线「自动读取剪贴板」**（可选开关，默认关，`ui_settings.json` → `clipboard_auto`）：开启后监听 `QClipboard.dataChanged`，
+  新复制到百度/夸克分享链接（整段口令、多条也行）→ 过滤已成功/运行中/已排队 → 填入输入框并自动开始；窗口隐藏/后台/托盘也生效，不抢前台。
+  开启时当前剪贴板内容不追溯；300 ms 防抖 + 1.5 s 同文本窗口（之后重新复制失败链接可重试）。
+- **已成功链接不重复处理**：新增 `core/media_pipeline/processed_links.py`，任务成功时把 `<平台>:<share_id>` 写入
+  `APPDATA_PATH/media_pipeline/processed_links.json`（原子写、坏文件容错；失败/取消不记）；剪贴板自动处理跳过并提示；手动「开始处理」不受限。
+- **运行中排队**：上一批未结束时新复制的链接进入待处理队列，当前批次结束后自动开始；点「停止」或关闭开关会清空未开始队列。
+- **设置页「清除缓存」**（保存配置组，`PushSettingCard` + `CacheCleanupDialog`）：按盘符统计
+  应用缓存（`APPDATA/cache`）、旧更新包（`APPDATA/updates`）、`%TEMP%` 本软件临时残留；卡片直接显示各盘符总量/可清理量，对话框展示分类明细与占用原因。
+- **安全清理**：只用 `SHFileOperationW + FOF_ALLOWUNDO` 移入 Windows 回收站，不永久删除；移动前复查进程占用、最近 120–300 秒写入、
+  进程命令行引用、更新下载/安装中、非固定盘；有任务运行（批量/自动批量、网盘流水线、单文件、字幕优化/重译、合成、URL 下载、更新窗口）时应用缓存整类跳过。
+  diskcache 的 SQLite 连接先在 GUI 线程关闭、清理后原地重开；清空回收站后才真正释放磁盘空间。工作文件夹/模型/设置/日志/网盘流水线产物不在清理范围。
+- 测试：新增 `tests/test_cache_cleanup.py`（17 项）；网盘流水线测试扩到 70 项（含剪贴板 8 项）；fork 全量回归 **742 passed / 0 failed**（36 模块）；ruff 全通过。
+- 版本 bump 到 1.4.2-r27。
 
 ### r26: 网盘流水线（分享链接 → 下载/解压 → 字幕 → 烧录 + AV1）
 
