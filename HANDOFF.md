@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-27 下午（r26 网盘流水线：新页面 + 下载降级链 + 解压 + 字幕 + 单遍 AV1 烧录 + 「说明」对话框；694 passed）  
 > 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
-> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = 本文档所在 r26 合并提交（r26 网盘流水线 PR；之前 `f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r26`（r25 为 `498563305`）。  
+> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `a1b3cef`（r26 合并提交，PR #31；之前 `f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r26`（id `499209359`；r25 为 `498563305`）。  
 > 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
 
 ---
@@ -436,6 +436,17 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 真窗口（`run_gui_probe.py` / `probe_help.py`）：真 MainWindow 切页、真点「开始处理」「说明」，状态逐阶段变化，截图见 `_work\r25_prove\shots\`、`_work\r25_help_probe\`。
 - 真工具（隔离目录、未登录）：`bdpan 3.9.0`（官方 CDN 安装器，sha256 对官方表）、`BaiduPCS-Go v4.0.2`（官方 Release digest）实跑未授权路径，归类均为 AUTH；夸克 token 接口 404/41006 归类 UNAVAILABLE。
 - 回归：`_work\r26_final_regression.txt` 694 passed；`ruff check videocaptioner tests` 全通过；隔离 APPDATA GUI 冒烟 exit 0。
+
+### 13.4 r26 发布记录（2026-12-27 13:24 +08）
+
+- 分支 `feat/r26-media-pipeline`（提交 `f67388c`）→ PR #31 → merge `a1b3cef`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪的 `artifacts/`。
+- Release `v1.4.2-r26`（id `499209359`，tag 指向 `a1b3cef`）两个资产，API digest 与本地 SHA-256 一致并已复制到 `artifacts\`：
+  - `VideoCaptioner-Setup-win64-1.4.2-r26.exe` 212,412,345 B `af42783d212fbf7cfd70de4af220d0991e6c919a2167a878ea0103a2d2dcd7a1`
+  - `VideoCaptioner-1.4.2-r26-windows-x64.zip` 289,641,196 B `a26da93a86de9d86fd3a97343b97f4795152c29cf3ea50f3a40ff7d52b5a0f11`
+- 冻结包核对：`videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r26`；两个 exe ProductVersion `1.4.2-r26` / FileVersion `1.4.2.26`；PyInstaller 归档含 `videocaptioner.core.media_pipeline.*` 与 `PipelineHelpDialog`；隔离 APPDATA GUI 冒烟 exit 0（7.9 s）。
+- 更新器实测：`fetch_latest_update("1.4.2-r25")` → `UpdateInfo(version='1.4.2-r26', asset_name='VideoCaptioner-Setup-win64-1.4.2-r26.exe', size=212412345, sha256=af42783d…)`；`fetch_latest_update("1.4.2-r26")` → `已是最新版本（1.4.2-r26）`。
+- 真实安装 `D:\VideoCaptioner` 仍是 r25（本轮未动真机安装、未做 r25→r26 应用内升级真机验证；可在软件里点「检查更新」实测）。
+- 构建/发布原始记录：`_work\build_r26_staged*.txt`、`r26_pr*.json`、`r26_merge*.json`、`r26_release*.json`、`r26_upload_*_resp.json`、`r26_final_regression.txt`。
 
 ### 13.4 仍未验证 / 已知限制
 

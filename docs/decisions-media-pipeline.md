@@ -180,3 +180,9 @@
 
 - Q1→已答 A；Q2→已答 C（会员已确认）；Q3→已答 D；Q3a→已答 B；Q4→已答 B；Q4a→目标机已明确（Blackwell），②③ 按推荐，① 的默认参数待 Q10；Q5→按推荐；Q6→已答 A；Q6a→按推荐。
 - 未单独作答、并入第三轮：凭证是否接受 DPAPI 本地存储（原 Q2a 子问）；「打开文件」的准确含义（原 Q6 子问 B）。
+
+### r26 发布（2026-12-27 13:24 +08）
+
+- `feat/r26-media-pipeline` → PR #31 → merge `a1b3cef`；Release `v1.4.2-r26` id `499209359`，资产 `VideoCaptioner-Setup-win64-1.4.2-r26.exe`（212,412,345 B，sha256 `af42783d212fbf7cfd70de4af220d0991e6c919a2167a878ea0103a2d2dcd7a1`）与 `VideoCaptioner-1.4.2-r26-windows-x64.zip`（289,641,196 B，sha256 `a26da93a86de9d86fd3a97343b97f4795152c29cf3ea50f3a40ff7d52b5a0f11`）；API digest 与本地一致。
+- 回归：`_work\r26_final_regression.txt` 714 passed / 0 failed（35 模块）；首次整跑 713 passed + 1 failed 是 r22 自动页托盘测试的已知时序偶发（该模块单独重跑 25 passed）。
+- 未做：真机 r25→r26 应用内升级（真实安装仍是 r25）；真实账号网盘下载与 av1_nvenc 成功路径。
