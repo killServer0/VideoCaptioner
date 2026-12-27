@@ -1,8 +1,8 @@
 # VideoCaptioner（旧日字幕助手改版）项目交接文档
 
-> 最后更新：2026-12-27 凌晨四轮（r25 全面体检：设置页检查更新统一入口、退出时取消未完成下载；看门狗真机复核通过；真机 r24→r25 应用内升级通过）  
+> 最后更新：2026-12-27 下午（r26 网盘流水线：新页面 + 下载降级链 + 解压 + 字幕 + 单遍 AV1 烧录 + 「说明」对话框；694 passed）  
 > 文档位置：仓库根目录 `HANDOFF.md`（本文件是给后续任何对话/agent 接手用的唯一入口；先读完它，再动手。）  
-> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = `f38e0c4`（r25 合并提交，PR #30；之前 `ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r25`（id `498563305`）。  
+> 当前基线：fork `killServer0/VideoCaptioner` 的 `master` = 本文档所在 r26 合并提交（r26 网盘流水线 PR；之前 `f38e0c4` r25 PR #30、`ebc9305` r24 PR #28、`94a6122` r23 PR #27、`2fb1161` r22 PR #25），已发布 Release `v1.4.2-r26`（r25 为 `498563305`）。  
 > 版本号不是 git tag 自动产生的：每次迭代由人工 bump `DEFAULT_BUILD_VERSION`（`.github/workflows/build-desktop.yml`）+ 构建脚本里的 `VERSION`。
 
 ---
@@ -143,7 +143,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 
 `_work\r20_run_pytest.py <timeout秒> <pytest参数…>` 是一个带硬超时的包装（输出最后 45 行 + `EXIT n`），**建议用它跑大套件**：直接 `python -m pytest` 遇到挂死的用例会无限等；某些旧用例（见 4.4）会触发无法退出的情况。
 
-### 4.2 fork 自己的回归（**r25 最新：33 个模块 655 passed / 0 failed，_work\r25_final_regression.txt**；r24 时代共 30 个模块 / 636 项：最近一次整包运行在 r23 代码 + 旧续传断言下为 634 passed / 1 failed（`_work\r23_final_regression.txt`、`_work\r24_final_regression.txt`）；该失败是 r23 新增测试的并发断言不稳，已在 r24 修正为服务器记录 `cut_range` 后单独重跑 12/12 通过（网络探测一项在无网络时 skip）；r24 改动后针对性回归 **150 passed**（`_work\r24_targeted.txt`）。更早 r22 时点为 622 passed（`_work\r22_final_regression.txt`）。）
+### 4.2 fork 自己的回归（**r26 最新：35 个模块 694 passed / 0 failed，_work\r26_final_regression.txt（含新增 test_r25_media_pipeline / test_r25_media_pipeline_ui 59 项）**；r25 时代 33 个模块 655 passed，`_work\r25_final_regression.txt`；r24 时代共 30 个模块 / 636 项：最近一次整包运行在 r23 代码 + 旧续传断言下为 634 passed / 1 failed（`_work\r23_final_regression.txt`、`_work\r24_final_regression.txt`）；该失败是 r23 新增测试的并发断言不稳，已在 r24 修正为服务器记录 `cut_range` 后单独重跑 12/12 通过（网络探测一项在无网络时 skip）；r24 改动后针对性回归 **150 passed**（`_work\r24_targeted.txt`）。更早 r22 时点为 622 passed（`_work\r22_final_regression.txt`）。）
 
 ```powershell
 & .\.venv\Scripts\python.exe -X utf8 _work\r20_run_pytest.py 600 tests/test_cli tests/test_r4_fixes.py tests/test_r5_fixes.py `
@@ -407,3 +407,38 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 「任务运行中点击立即更新 → 暂停 → 退出 → 重启恢复」组合仍只有单测覆盖（真实环境无可用模型），真机走的是空闲状态 + 恢复列表提示（265 条）。
 - r22 两个托盘切换测试对假线程时序敏感（见 §12.3），非产品缺陷但会让全量回归偶发 1 项失败。
 - 并行任务（网盘流水线）的未提交代码不在本轮体检范围；本轮只在干净 worktree 里工作并在主工作树快进 master 时保留它们。
+
+## 13. r26 网盘流水线（网盘分享链接 → 下载/解压 → 字幕 → 烧录 + AV1）— 2026-12-27
+
+> 设计与取舍全文见 `docs/decisions-media-pipeline.md`（Q1–Q10 结论 + 实现记录 + prove-it 轮证据 + 已知限制）。本节只给接手要点。
+
+### 13.1 新增/改动文件
+
+| 路径 | 作用 |
+|---|---|
+| `videocaptioner/core/media_pipeline/` | 纯逻辑包：`models` / `link_parse` / `tool_finder` / `secrets`(DPAPI) / `archive`(7z) / `netdisk`(百度降级链 + 夸克 Cookie 接口) / `media`(ffprobe + 单遍 AV1 烧录编码) / `subtitle_runner`(ASR + 断句 + ASS/SRT) / `pipeline`(单链串行) / `task_runner`(下载并发≤2、编码并发 1、口令往返、协作停止) |
+| `videocaptioner/ui/thread/media_pipeline_thread.py` | QObject 桥：`event` 信号 + `passwordRequest` 阻塞等 UI 回口令 |
+| `videocaptioner/ui/view/media_pipeline_interface.py` | 「网盘流水线」页面（导航在「请求日志」之后，`FIF.CLOUD_DOWNLOAD`）；顶部「说明」+「夸克账号登录」；页面自身设置在 `APPDATA/media_pipeline/ui_settings.json` |
+| `videocaptioner/ui/components/PipelineHelpDialog.py` | 「说明」对话框（可滚动长文，五节：功能 / 百度登录 / 夸克登录 / 用法 / 安全与隐私） |
+| `tests/test_r25_media_pipeline.py`、`tests/test_r25_media_pipeline_ui.py` | 59 项（核心 47 + UI 12）；文件名的 r25 是历史命名，实际随 r26 发布 |
+
+`main_window.py` 只加 4 处：import、`self.mediaPipelineInterface = MediaPipelineInterface(self)`、导航项、`quit_from_tray` 里的 `shutdown()`。
+
+### 13.2 三条必须知道的行为边界
+
+1. **百度 GUI 回退不自动续跑**：`BaiduGUIFallback` 只打开链接并让该条失败；「下完自动接着跑」没有实现（没有 MANUAL_WAIT / 继续按钮），失败文案里已如实写「请自己在官方客户端下到保存目录，再点开始处理重跑」。
+2. **解压码最多 3 次**：`archive.extract_recursive` 输错重新弹窗，取消或用尽 → 该条失败，其余任务继续。
+3. **AV1 硬件只在有 AV1 编码器的机器上走**：本机 RTX 3060 只能回退 `libsvtav1`；`av1_nvenc` 是否可用按错误信息判断，只有「No capable devices / 未编译 / 驱动不支持」才回退，参数类错误直接抛。
+
+### 13.3 验证（2026-12-27）
+
+- 整链路真跑（`_work\r25_prove\run_e2e.py`）：假后缀加密 zip → 口令 → 解压 → 真 Bcut ASR（2.2 s 识别出「今天深圳天气怎么样」）→ 烧录 + AV1（回退 libsvtav1），3.8 s 完成。
+- 真窗口（`run_gui_probe.py` / `probe_help.py`）：真 MainWindow 切页、真点「开始处理」「说明」，状态逐阶段变化，截图见 `_work\r25_prove\shots\`、`_work\r25_help_probe\`。
+- 真工具（隔离目录、未登录）：`bdpan 3.9.0`（官方 CDN 安装器，sha256 对官方表）、`BaiduPCS-Go v4.0.2`（官方 Release digest）实跑未授权路径，归类均为 AUTH；夸克 token 接口 404/41006 归类 UNAVAILABLE。
+- 回归：`_work\r26_final_regression.txt` 694 passed；`ruff check videocaptioner tests` 全通过；隔离 APPDATA GUI 冒烟 exit 0。
+
+### 13.4 仍未验证 / 已知限制
+
+- 真实账号下的网盘下载（没有用户 Cookie / OAuth 授权在本机；授权必须账号主人在自己机器完成）。
+- `av1_nvenc` 成功路径（需 RTX 40 系及以上，本机硬件不支持）。
+- 夸克纯文件夹分享、`-c:a copy` 不兼容自动转 AAC、LLM 翻译（仅必应/谷歌）、10-bit/HDR、真机桌面（仅 offscreen 抓图）。

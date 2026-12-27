@@ -1,4 +1,4 @@
-# Desktop release build
+﻿# Desktop release build
 
 This fork (`killServer0/VideoCaptioner`) ships a Windows desktop build with
 **one Setup EXE**: download it, run it, and the GUI starts without installing
@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r25
-uv run python scripts/build_installer.py --version 1.4.2-r25 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r26
+uv run python scripts/build_installer.py --version 1.4.2-r26 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r25
+uv run python scripts/build_installer.py --version 1.4.2-r26
 ```
 
 Outputs:
@@ -303,6 +303,26 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
 
+### r26: 网盘流水线（分享链接 → 下载/解压 → 字幕 → 烧录 + AV1）
+
+- **新页面「网盘流水线」**（导航在「请求日志」之后）：粘贴百度 / 夸克分享链接（可多条，支持 `?pwd=` 与「提取码:」口令），
+  一条链接串起 下载 → 解压 → 找视频 → 字幕 → 烧录 + AV1；多条链接里下载并发 ≤2、编码并发 1 排队，可停止/清空。
+- **下载（自动降级）**：百度 `bdpan download <url> <dir> --json --no-check-update`（官方 OAuth 命令行）→
+  `BaiduPCS-Go`（`config set -savedir` + `transfer <url> <code> --download`）→ 浏览器打开链接让用户手动下；
+  下载前先查 `BaiduPCS-Go who`（uid 0 即未登录），`bdpan` 的 JSON 失败结构（`confirmation_required` / `authorization_required`）归类为「需要授权」。
+  夸克走 Cookie 接口（token → 详情 → 转存临时目录 → 直链 Range 多连接下载），Cookie 用 Windows DPAPI 加密存本机；
+  真实接口的 `404 / 41006 分享不存在` 归类为「分享不可用」。
+- **解压**：按文件头魔数识别真实格式（zip/7z/rar/rar5/tar/gz/bz2/xz），伪装后缀自动改名再解；分卷（.002/.z02/.r00/.part2）跳过后续卷；
+  压缩包套压缩包递归最多 3 层；加密包弹窗输解压码，输错重新问，最多 3 次（取消/用尽则该条失败、其余任务继续）。
+- **字幕**：复用现有 ASR（跟随设置页，默认 B 接口免费）+ 本地规则断句换行，生成同名 `.srt` / `.ass`；
+  「LLM 优化/翻译」勾选后按设置页的「需要优化 / 需要翻译」执行（必应/谷歌免费翻译）——**边界**：夸克只支持含文件的分享（纯文件夹分享报失败）、
+  百度 GUI 回退只打开链接不自动续跑、音频固定 `-c:a copy`、输出固定 8-bit。
+- **AV1**：单遍 ffmpeg 同时烧录字幕 + 编码（不再先 H.264 烧录再转码）；有 RTX 40 系及以上（含 Blackwell）走 `av1_nvenc -preset p7 -tune hq -rc vbr -cq 36 -b:v 0`，
+  `av1_nvenc` 不可用（`No capable devices found` 等）自动回退 `libsvtav1 -preset 6 -crf 32`；源已是 AV1 跳过；成片 `AV1/<名>.av1.mkv`。
+- **「说明」按钮**：页面顶部标题行，点开可滚动使用说明（功能 / 百度登录（bdpan 授权 + BaiduPCS-Go 备选）/ 夸克 Cookie 登录 / 页面用法 / 安全与隐私），
+  深色浅色都适配、文字可选中复制。
+- 测试：新增 `tests/test_r25_media_pipeline.py`（47 项）、`tests/test_r25_media_pipeline_ui.py`（12 项）；fork 全量回归 694 passed；ruff 全通过。
+- 版本 bump 到 1.4.2-r26（r25 已被「全面体检修复」占用，本页为独立一轮）。
 ## CI and releases
 
 `.github/workflows/build-desktop.yml` builds on:
