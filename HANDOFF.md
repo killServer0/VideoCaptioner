@@ -487,7 +487,7 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - **已知限制 / 未验证**：回收站需手动清空才真正释放磁盘空间（对话框已写明）；网络盘/可移动介质按规则跳过；工作文件夹/模型/日志不在清理范围；未对真实安装 r26 点过清理（真实 1.19 GB 仍在）。已并入 r27 发布。
 
 
-### 13.9 r28：审计修复（2026-12-27，已并入发布）
+### 13.9 r28：审计修复（2026-12-27 发布完成）
 
 对照 r26/r27 已交付功能做了一轮「逐功能跑真路径」审计，发现并修复 6 个真 bug（新增 `tests/test_r28_audit_fixes.py` 19 项守行为）：
 
@@ -513,6 +513,20 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 更新器实测（源码）：`fetch_latest_update("1.4.2-r26")` → `UpdateInfo(version='1.4.2-r27', asset_name='VideoCaptioner-Setup-win64-1.4.2-r27.exe', size=212497521, sha256=4f28badd…)`；`fetch_latest_update("1.4.2-r27")` → `已是最新版本（1.4.2-r27）`。
 - 真实安装 `D:\VideoCaptioner` 仍是 **r26**（PID 7052 在跑）；本轮未动真机安装、未做 r26→r27 应用内升级验证。可在软件里点「检查更新」实测。
 - 原始记录：`_work\build_r27_staged*.txt`、`r27_pr*.json`、`r27_merge*.json`、`r27_release*.json`、`r27_upload_*_resp.json`、`r27_release_final.json`、`r27_cache_regression.txt`。
+
+
+### 13.10 r28 发布记录（2026-12-27 20:16 +08）
+
+- 分支 `fix/r28-audit`（提交 `53c4928`）→ PR #35 → merge `a0314e7`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪的 `artifacts/`。
+- Release `v1.4.2-r28`（id `499516185`，tag 指向 `a0314e7`）两个资产已上传，API digest 与本地 SHA-256 一致并已复制到 `artifacts\`：
+  - `VideoCaptioner-Setup-win64-1.4.2-r28.exe` 212,519,516 B `6630dbfd4553af596b5924e26dcf372cd037653a00917046fbde557fdcbb4ee1`
+  - `VideoCaptioner-1.4.2-r28-windows-x64.zip` 289,731,532 B `764d044a43e3c028631c3a04715a945cbb663a8f11ac2ebde895fe8eb524afac`
+- 冻结包核对：`videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r28`；两个 exe ProductVersion `1.4.2-r28` / FileVersion `1.4.2.28`；PyInstaller PYZ 归档含 `archive` / `subtitle_runner` / `media` / `tool_finder` / `cache_cleanup` / `cache`；隔离 APPDATA GUI 冒烟 **exit 0**；r28 构建日志 `_work\build_r28_staged_log.txt`（zip 386 文件，7z l 通过）。
+- 更新器实测（源码 `fetch_latest_update`）：`"1.4.2-r27"` → `UpdateInfo(version='1.4.2-r28', asset_name='VideoCaptioner-Setup-win64-1.4.2-r28.exe', size=212519516, sha256=6630dbfd…)`；`"1.4.2-r28"` → `已是最新版本（1.4.2-r28）`。
+- 真机安装 `D:\VideoCaptioner` 仍是 **r26**（PID 22548 在跑）；本轮未动真机安装、未做 r26→r28 应用内升级实测。可在软件里点「检查更新」实测。
+- 真机窗口探测（offscreen、隔离 APPDATA、真回收站）：`_work\r28_audit\probe_ui_cache_r28.py` → 截图 `_work\r28_audit\shots\01_settings_cache_card.png` … `04_settings_after_clear.png`；清理前卡片 `D: 1.37 MB（可清理 1.37 MB）` → 点「清除缓存」→ 对话框结果「已把 1.21 MB 移入回收站（5 项）」，清理后卡片 `D: 324 KB（可清理 0 B，占用中 324 KB）`（重开的空库被保护），`get_asr_cache().get('demo') is None`、新 set/get 正常。
+- 端到端探针 `_work\r28_audit\probe_pipeline_e2e_vol.py`：假下载器投喂真 7z **加密多卷**包（`剧集包.7z.001/.002/.003`，内含带中文+空格的 `我的 视频 01.mp4`）→ 真流水线下载→解压（弹一次口令框）→找视频→（字幕用假函数写入固定 ASS）→ 真 ffmpeg AV1 烧录成功 `out\1E2eVolumeTest\AV1\我的 视频 01.av1.mkv`（libsvtav1，av1_nvenc 不可用自动回退）。
+- 原始记录：`_work\r28_full_regression.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
 ### 13.7 仍未验证 / 已知限制（r26）
 
