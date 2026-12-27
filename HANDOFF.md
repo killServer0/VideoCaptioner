@@ -529,6 +529,21 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 合并后最终全量回归（master `9b4feb1`）：**763 passed / 0 failed**，200.59 s，EXIT 0（`_work\r28_full_regression_final.txt`）；ruff 全通过。
 - 原始记录：`_work\r28_full_regression.txt`、`_work\r28_full_regression_final.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
+### 13.9d r30 同版本补丁：标题栏问号图标改小（2026-12-28 02:08 +08）
+
+用户反馈 r29/r30 的右上角 `?` 太大不美观，要求改小并「合并进 r30 的更新」。只改字形大小，版号仍为 1.4.2-r30，同名 Release 资产已替换。
+
+- **改动**（`ui/components/FeedbackDialog.py::FeedbackTitleButton`）：`_icon_px` 15 → **12**（逻辑像素）；`_pixmap(color, size, dpr)` 按 devicePixelRatio 渲染（2x 时 24×24 物理像素）；`paintEvent` 以整数逻辑像素居中（46×32 按钮里图标在 (17,10)），避免半像素发虚。按钮占位 46×32、位置（min 左侧紧邻）、tooltip、点击流程、悬停/按下背景、深浅主题取色均未改。
+- **尺寸实测**（真 MainWindow 1x grab 墨迹包围盒，深色）：旧问号 9×14px 密度 50（比关闭按钮 11×12 还高）；新问号 **8×12px**、中心 (23.0,16.0)、密度 41；原生最小化 11×1 中心 y=16.5、最大化 11×11 中心 (23.5,16.5)、关闭 11×12 中心 (22.5,16.0)。新问号与三者等高同中线。对照图：`_work\r29_feedback_probe\shots_e2e_final\02_titlebar_right_zoom.png`（旧）vs `_work\r30_icon_size\final\03_titlebar_right_dark_x4.png`、`09_titlebar_right_light_x4.png`（新）；1x 整栏 `02_titlebar_dark_1x.png`、`07_titlebar_light_1x.png`；悬停/按下整窗区截图 `_tmp_dark_hover.png`、`_tmp_dark_pressed.png`、`_tmp_light_hover.png`（单独 grab 半透明按钮会显示成白块，必须抓整窗区域）。候选尺寸对比脚本 `_work\r30_icon_size\compare_sizes.py`、`probe_render_big.py`。
+- **测试**：`tests/test_r30_feedback_r29_fixes.py::TestTitleIconSize::test_question_icon_is_small_and_centered_like_native_controls`：`_icon_px==12`、按钮 46×32、pixmap 12×12、墨迹高 10~12 且宽 ≤8、中心对齐 (23,16)、2x DPI 24×24 且 dpr=2.0、深色取白/浅色取黑。反馈两模块合计 **45 passed / 0 failed**；fork 全量回归 **808 passed / 0 failed**（41 模块，229.44 s，EXIT 0，`_work\r30_icon_size\full_regression.txt`）；`ruff check videocaptioner tests` 全通过。
+- **构建/发布**：分支 `ui/r30-smaller-feedback-icon`（提交 `768b8ab`）→ PR **#43** → merge `0d5adedb859c9ad21ac0b6766063afd3a550ab10`（`0d5aded`）；本地 master 已 ff 同步。重建 `_work\r30_build`（旧 dist/artifacts/old pyinstaller 改名留档）：`videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r30`；两个 exe ProductVersion `1.4.2-r30` / FileVersion `1.4.2.30`；PYZ 里 `FeedbackTitleButton.__init__` 的整数常量 **12**（旧包 PYZ 同位置为 15，已对比确认）；隔离 APPDATA 启动冻结 GUI 12 s 存活、日志仅托盘提示/「启动检查更新：已是最新版本（1.4.2-r30）」无异常。新资产已复制到 `artifacts\` 并通过 API 删除旧资产、上传新资产；Release `v1.4.2-r30`（id `499765444`）的 `target_commitish` 与 tag 均改为指向 `0d5aded`，release body 增加「同版本补丁」说明（`_work\r30_release_notes.md`）：
+  - `VideoCaptioner-Setup-win64-1.4.2-r30.exe` 212,626,422 B `acdf03b2f8132da7fdbac31bf0fe29401df05d5f5bd035bac3781794c6d09917`
+  - `VideoCaptioner-1.4.2-r30-windows-x64.zip` 289,828,385 B `77f7537c9d7b2ca42396ec5c1c167977d7247f467a65cd61b0340dd71a64399f`
+  （旧 r30 首次构建：exe 212,606,241 B `1f4c4c9d…`、zip 289,829,287 B `1d606650…`，已被覆盖。）
+  - 更新器复测：`'1.4.2-r29'` → version 1.4.2-r30 / asset_size 212626422 / sha256 `acdf03b2…`；`_work\r30_release_final_patched.json` 为最终 release 快照。
+- **注意（同名版本替换的后果）**：客户端更新器按 version 比较，已装旧 r30 包（sha 1f4c…）的机器不会再被提示升级到 r30；需要手动装新包（`artifacts\VideoCaptioner-Setup-win64-1.4.2-r30.exe` 或 Release 页）一次。用户机器当时仍在跑 r29（PID 25968，23:57 启动的安装版），本轮未触碰其进程与安装目录。未验证：冻结版新图标在真机桌面的实际观感（真窗口描边/位置来自源码 + 默认 cp936 的 offscreen 探针；冻结包只核对了版本/常量/启动）。
+- 原始记录：`_work\r30_icon_size\`（final\*.png、compare_sizes.py、final_shots.py、hover_shot2.py、inspect_new_pyz2.py、build_log.txt、full_regression.txt、tests_after_icon.txt、pr_body.md、update_notes.py）。
+
 ### 13.9c r30：修 r29 反馈的两个实测缺陷——点击卡顿 / GitHub 登录没被记住（2026-12-28 发布完成）
 
 用户升级 r29 后实测（运行的是真机 `D:\VideoCaptioner` r29 安装版，appdata 在 `C:\Users\Server0\AppData\Local\VideoCaptioner\videocaptioner`）：① 点右上角 `?` 或设置页「提供反馈」要卡好一会儿才弹；② 登录一次 GitHub 后第二次点击又回到「请选择提交方式」。实查用户机器：`feedback\state.json` 内容为 `{"mode":"ask"}`（23:59:43 写入），gh 登录仍在（`gh auth status` 显示 Server10109）。本机复现并修复：
