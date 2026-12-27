@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from typing import Optional
 
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QAbstractAnimation, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPixmap
-from PyQt5.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -65,6 +66,27 @@ def _open_url(url: str) -> bool:
 def open_feedback_page() -> bool:
     """选项 2：不登录，直接用浏览器打开 issues 页面。"""
     return _open_url(FEEDBACK_URL)
+
+
+_GOOD_DARK, _GOOD_LIGHT = "#6ccb5f", "#0f7b0f"
+_BAD_DARK, _BAD_LIGHT = "#ff99a4", "#c42b1c"
+
+
+def _good_color() -> str:
+    from qfluentwidgets.common.style_sheet import isDarkTheme
+
+    return _GOOD_DARK if isDarkTheme() else _GOOD_LIGHT
+
+
+def _bad_color() -> str:
+    from qfluentwidgets.common.style_sheet import isDarkTheme
+
+    return _BAD_DARK if isDarkTheme() else _BAD_LIGHT
+
+
+def _cache_fresh(progress: Optional[fb.AuthState], ttl: float = 90.0) -> bool:
+    """本进程里刚探测过的登录态，TTL 内可直接复用（避免每次点反馈都起子进程）。"""
+    return progress is not None and progress.installed and (time.monotonic() - getattr(progress, "_checked_at", 0.0)) < ttl
 
 
 def _infobar(kind: str, title: str, content: str, parent, duration: int = 3000) -> None:
@@ -184,17 +206,38 @@ class _LoginWorker(QThread):
             if self._cancel:
                 self.done.emit(False, "已取消登录")
                 return
+            fb.invalidate_auth_cache()
             state = fb.check_auth(gh)
+            from_output = fb.parse_login_from_output(joined) or state.login
             if state.logged_in or fb.login_succeeded(joined) or fb.login_already_done(joined):
-                self.done.emit(True, state.login)
+                self.done.emit(True, from_output)
             elif rc == 0:
-                self.done.emit(True, "")
+                self.done.emit(True, from_output)
             else:
                 msg = joined.strip()[-300:] or f"gh 退出码 {rc}"
                 self.done.emit(False, f"GitHub 登录没有完成：{msg}")
         except Exception as exc:  # noqa: BLE001
             logger.exception("GitHub 登录流程异常")
             self.done.emit(False, f"GitHub 登录失败：{type(exc).__name__}: {exc}")
+
+
+class _RepoCheckWorker(QThread):
+    """后台预检仓库 Issues 是否开启（联网子进程，不占界面线程）。"""
+
+    done = pyqtSignal(str)
+
+    def __init__(self, gh_path: str, repo: str, parent=None):
+        super().__init__(parent)
+        self._gh_path = gh_path
+        self._repo = repo
+
+    def run(self) -> None:
+        note = ""
+        try:
+            note = fb.repo_issues_note(self._gh_path, self._repo)
+        except Exception:  # noqa: BLE001
+            logger.debug("预检仓库 Issues 状态失败", exc_info=True)
+        self.done.emit(note)
 
 
 class _SendWorker(QThread):
@@ -213,6 +256,56 @@ class _SendWorker(QThread):
             logger.exception("提交反馈失败")
             result = fb.IssueResult(ok=False, message=f"{type(exc).__name__}: {exc}")
         self.done.emit(result)
+
+
+# ============================================================================ 对话框基类（抗动画竞态）
+class _SafeDialog(MessageBoxBase):
+    """MessageBoxBase + 稳健的关闭流程。
+
+    qfluentwidgets 的 MaskDialogBase 用 QPropertyAnimation 做 200ms 淡入 / 100ms 淡出；淡入结束时
+    的 lambda 会 ``setGraphicsEffect(None)``。如果刚弹出就立刻 accept/reject（淡入还没结束），旧的淡入
+    动画会在淡出开始后才触发这个 lambda，把淡出用的 opacity effect 删掉 → 淡出动画被中止、``_onDone``
+    永远不执行 → 对话框关不掉、``exec_()`` 不返回。这里在关闭前先停掉并断开所有在途动画，并留一个
+    350ms 的兜底定时器直接原生关闭，保证任何时机点击都一定能关。
+    """
+
+    def __init__(self, parent=None):
+        self._done_code = 0
+        self._native_closed = False
+        super().__init__(parent)
+
+    def done(self, code):  # noqa: D401 - Qt 覆写
+        self._done_code = int(code)
+        for anim in self.findChildren(QAbstractAnimation):
+            try:
+                if anim.state() != QAbstractAnimation.Stopped:
+                    anim.stop()
+                anim.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        try:
+            super().done(code)
+        except RuntimeError:
+            return
+        QTimer.singleShot(350, self._ensure_closed)
+
+    def _ensure_closed(self) -> None:
+        if self._native_closed:
+            return
+        try:
+            if self.isVisible() or self.graphicsEffect() is not None:
+                QDialog.done(self, self._done_code)
+                self._native_closed = True
+        except RuntimeError:
+            pass
+
+    def _onDone(self, code):  # noqa: N802 - 覆写 MaskDialogBase._onDone
+        self._native_closed = True
+        self._done_code = int(code)
+        try:
+            QDialog.done(self, code)
+        except RuntimeError:
+            pass
 
 
 # ============================================================================ 卡片小工具
@@ -236,7 +329,7 @@ def _option_card(parent: QWidget, title: str, desc: str, button: QWidget, *, nam
 
 
 # ============================================================================ ① 两个选项
-class FeedbackChoiceDialog(MessageBoxBase):
+class FeedbackChoiceDialog(_SafeDialog):
     """两个选项，每个都写清楚「登录后会怎样 / 不登录会怎样」。"""
 
     LOGIN = "login"
@@ -308,7 +401,7 @@ class FeedbackChoiceDialog(MessageBoxBase):
 
 
 # ============================================================================ ② GitHub 登录（设备码）
-class GhLoginDialog(MessageBoxBase):
+class GhLoginDialog(_SafeDialog):
     """引导用户完成 GitHub 设备码登录：开始 → 浏览器授权 → 成功。"""
 
     def __init__(self, parent=None, *, gh_path: Optional[str] = None):
@@ -380,9 +473,9 @@ class GhLoginDialog(MessageBoxBase):
         from qfluentwidgets.common.style_sheet import isDarkTheme
 
         dark = isDarkTheme()
-        self.errorLabel.setStyleSheet("color: #ff99a4;" if dark else "color: #c42b1c;")
+        self.errorLabel.setStyleSheet(f"color: {_BAD_DARK if dark else _BAD_LIGHT};")
         if self._phase == "done":
-            self.statusLabel.setStyleSheet("color: #6ccb5f; font-weight: 600;" if dark else "color: #0f7b0f; font-weight: 600;")
+            self.statusLabel.setStyleSheet(f"color: {_GOOD_DARK if dark else _GOOD_LIGHT}; font-weight: 600;")
         else:
             self.statusLabel.setStyleSheet("")
 
@@ -444,6 +537,15 @@ class GhLoginDialog(MessageBoxBase):
             self.yesButton.setText(self.tr("完成"))
             self.cancelButton.hide()
         else:
+            if message == "已取消登录":
+                # 用户点了取消：不走「登录失败」界面，直接关掉
+                self._closing = True
+                self._native_closed = True
+                try:
+                    QDialog.reject(self)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             self._phase = "failed"
             self._last_error = message or self.tr("登录失败")
             self._set_status(self.tr("登录没有完成。"))
@@ -500,7 +602,7 @@ class GhLoginDialog(MessageBoxBase):
 
 
 # ============================================================================ ③ 填写标题/正文
-class FeedbackComposeDialog(MessageBoxBase):
+class FeedbackComposeDialog(_SafeDialog):
     """登录后真正填内容的地方：标题 + 正文 → 提交 → 显示 issue 编号与链接。"""
 
     def __init__(self, parent=None, *, state: fb.AuthState, gh_path: Optional[str] = None):
@@ -515,7 +617,12 @@ class FeedbackComposeDialog(MessageBoxBase):
         from videocaptioner.core.update.updater import OWNER_REPO
 
         self.repo = OWNER_REPO
-        self.repo_note = fb.repo_issues_note(self._gh_path, self.repo) if self._gh_path else ""
+        # repo_note 改为后台线程预检（gh repo view 联网约 1~3 秒，不能卡在弹框前）；先按「未发现问题」展示
+        self.repo_note = ""
+        self._checking_repo = bool(self._gh_path)
+        self._repo_checked = False
+        self._check_worker: Optional[_RepoCheckWorker] = None
+        self._closed = False
 
         self.titleLabel = SubtitleLabel(self.tr("填写反馈"), self)
         self.viewLayout.addWidget(self.titleLabel)
@@ -546,10 +653,13 @@ class FeedbackComposeDialog(MessageBoxBase):
         self.warnLabel.setWordWrap(True)
         self.warnLabel.setStyleSheet("color: #c42b1c; font-weight: 600;")
         self.warnLabel.hide()
-        if self.repo_note:
-            self.warnLabel.setText(self.repo_note)
-            self.warnLabel.show()
         self.viewLayout.addWidget(self.warnLabel)
+        self.checkLabel = CaptionLabel("", self)
+        self.checkLabel.setWordWrap(True)
+        self.checkLabel.hide()
+        self.viewLayout.addWidget(self.checkLabel)
+        if self._checking_repo:
+            self._start_repo_check()
 
         self.tipLabel = CaptionLabel(
             self.tr("提示：请勿在反馈里填写密码、API Key、Cookie 等隐私信息；提交后 issue 是公开可见的。"), self
@@ -594,16 +704,45 @@ class FeedbackComposeDialog(MessageBoxBase):
         qconfig.themeChanged.connect(self._apply_theme)
         self._apply_theme()
 
+    def _start_repo_check(self) -> None:
+        """后台预检仓库是否开着 Issues（完成后由 _on_repo_checked 在界面线程显示）。"""
+        self._checking_repo = True
+        self.checkLabel.setText(self.tr("正在检查仓库的 Issues 状态…"))
+        self.checkLabel.setStyleSheet("")
+        self.checkLabel.show()
+        worker = _RepoCheckWorker(self._gh_path, self.repo, self)
+        worker.done.connect(self._on_repo_checked)
+        self._check_worker = worker
+        worker.start()
+
+    def _on_repo_checked(self, note: str) -> None:
+        self._checking_repo = False
+        self._repo_checked = True
+        self.repo_note = note or ""
+        if self._closed:
+            return
+        self.checkLabel.hide()
+        if self.result is not None and self.result.ok:
+            return  # 已经提交成功，不再显示警告
+        if self.repo_note:
+            self.warnLabel.setText(self.repo_note)
+            self.warnLabel.show()
+            QTimer.singleShot(0, self.adjustSize)
+
     def _apply_theme(self, *_):
         from qfluentwidgets.common.style_sheet import isDarkTheme
 
         dark = isDarkTheme()
-        self.warnLabel.setStyleSheet("color: #ff99a4; font-weight: 600;" if dark else "color: #c42b1c; font-weight: 600;")
+        self.warnLabel.setStyleSheet(
+            f"color: {_BAD_DARK if dark else _BAD_LIGHT}; font-weight: 600;"
+        )
         if self.result is not None:
             if self.result.ok:
-                self.resultLabel.setStyleSheet("color: #6ccb5f; font-weight: 600;" if dark else "color: #0f7b0f; font-weight: 600;")
+                self.resultLabel.setStyleSheet(
+                    f"color: {_GOOD_DARK if dark else _GOOD_LIGHT}; font-weight: 600;"
+                )
             else:
-                self.resultLabel.setStyleSheet("color: #ff99a4;" if dark else "color: #c42b1c;")
+                self.resultLabel.setStyleSheet(f"color: {_BAD_DARK if dark else _BAD_LIGHT};")
 
     # ---- 提交
     def validate(self) -> bool:
@@ -619,12 +758,19 @@ class FeedbackComposeDialog(MessageBoxBase):
         if self.repo_note:
             _infobar("error", self.tr("无法提交"), self.repo_note, self, INFOBAR_DURATION_FOREVER)
             return False
+        # 预检若还没跑完不拦用户：直接提交，让 GitHub 的最终结果说话（仓库关闭时错误提示同样明确）
         body = self.bodyEdit.toPlainText().strip()
         if not body:
             _infobar("warning", self.tr("还没写正文"), self.tr("请描述发生了什么、怎么复现、期望的结果"), self, 2600)
             self.bodyEdit.setFocus()
             return False
-        final_body = fb.build_issue_body(body, fb.environment_line())
+        try:
+            from videocaptioner.config import VERSION as _app_version
+
+            env_text = fb.environment_line(_app_version)
+        except Exception:  # noqa: BLE001
+            env_text = fb.environment_line()
+        final_body = fb.build_issue_body(body, env_text)
         self._sending = True
         self.yesButton.setEnabled(False)
         self.yesButton.setText(self.tr("正在提交…"))
@@ -660,6 +806,7 @@ class FeedbackComposeDialog(MessageBoxBase):
             self.yesButton.setEnabled(True)
             self.yesButton.setText(self.tr("完成"))
             self.cancelButton.hide()
+            self._save_remembered_login()
             _infobar("success", self.tr("反馈已提交"), f"issue{num}", self, 3000)
         else:
             self.resultLabel.setText(self.tr("提交失败：") + (result.message or self.tr("未知错误")))
@@ -669,6 +816,13 @@ class FeedbackComposeDialog(MessageBoxBase):
             self.yesButton.setText(self.tr("重新提交"))
             _infobar("error", self.tr("提交失败"), result.message or "", self, INFOBAR_DURATION_ERROR)
         QTimer.singleShot(0, self.adjustSize)
+
+    def _save_remembered_login(self) -> None:
+        """提交成功说明登录有效：记住「github 模式 + 账号名」并更新内存缓存（零子进程）。"""
+        try:
+            fb.remember_logged_in(self._login or "", self._gh_path)
+        except Exception:  # noqa: BLE001
+            logger.debug("保存反馈登录状态失败", exc_info=True)
 
     def _on_logout_clicked(self) -> None:
         if self._sending:
@@ -687,20 +841,31 @@ class FeedbackComposeDialog(MessageBoxBase):
         else:
             self.logoutBtn.setEnabled(True)
             self.resultLabel.setText(self.tr("退出登录失败：") + (msg or self.tr("未知错误")))
-            from qfluentwidgets.common.style_sheet import isDarkTheme
-
-            self.resultLabel.setStyleSheet("color: #ff99a4;" if isDarkTheme() else "color: #c42b1c;")
+            self.resultLabel.setStyleSheet(f"color: {_bad_color()};")
             self.resultLabel.show()
+
+    def _stop_check_worker(self) -> None:
+        worker = self._check_worker
+        if worker is not None and worker.isRunning():
+            try:
+                worker.wait(6000)
+            except Exception:  # noqa: BLE001
+                pass
+        self._check_worker = None
 
     def reject(self) -> None:
         if self._sending:
             return
+        self._closed = True
+        self._stop_check_worker()
         super().reject()
 
     def closeEvent(self, event):  # noqa: N802 - Qt 命名
         if self._sending:
             event.ignore()
             return
+        self._closed = True
+        self._stop_check_worker()
         super().closeEvent(event)
 
 
@@ -794,7 +959,13 @@ def start_feedback(parent=None, *, entry: str = "settings") -> str:
         open_feedback_page()
         return "web"
     state = fb.check_auth()
-    if mode == fb.MODE_GITHUB and state.logged_in:
+    if mode == fb.MODE_ASK and state.logged_in:
+        # 已经登录过 GitHub（gh 里有令牌）但选择没被记住（例如旧版缺陷留下的状态）：直接进填写框并补记
+        try:
+            fb.remember_logged_in(state.login, state.gh_path)
+        except Exception:  # noqa: BLE001
+            logger.debug("补记反馈方式失败", exc_info=True)
+    if state.logged_in and mode in (fb.MODE_GITHUB, fb.MODE_ASK):
         comp = FeedbackComposeDialog(parent, state=state)
         comp.exec_()
         if comp.logged_out:
@@ -834,14 +1005,14 @@ def start_feedback(parent=None, *, entry: str = "settings") -> str:
 
 
 def feedback_mode_summary() -> str:
-    """设置页「反馈方式」一行显示的状态文字。"""
+    """设置页「反馈方式」一行显示的状态文字（走本地快路径，不联网、不卡界面）。"""
     mode = fb.get_mode()
     if mode == fb.MODE_BROWSER:
         return "不登录 GitHub（点反馈直接打开 Issues 网页）"
+    state = fb.check_auth()
+    if state.logged_in:
+        return f"已登录 GitHub：{state.login or '当前账号'}（点反馈直接填写并提交 issue）"
     if mode == fb.MODE_GITHUB:
-        state = fb.check_auth()
-        if state.logged_in:
-            return f"已登录 GitHub：{state.login or '当前账号'}（点反馈直接填写并提交 issue）"
         return "登录 GitHub 在软件内提交（登录已失效，点反馈会重新引导登录）"
     return "未选择（点反馈可选登录 GitHub 在软件内提交，或不登录打开网页）"
 

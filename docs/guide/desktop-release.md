@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r29
-uv run python scripts/build_installer.py --version 1.4.2-r29 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r30
+uv run python scripts/build_installer.py --version 1.4.2-r30 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r29
+uv run python scripts/build_installer.py --version 1.4.2-r30
 ```
 
 Outputs:
@@ -303,7 +303,19 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
 
-### r29: 反馈升级 — 登录 GitHub 后在软件内直接发 Issue + 标题栏问号按钮（2026-12-27）
+### r30: 修复 r29 反馈功能的两个实测缺陷（点击卡顿 / GitHub 登录没被记住）（2026-12-28）
+
+用户升级 r29 后实测：① 点右上角 `?` 或设置页「提供反馈」要卡好几秒才弹框；② 登录一次 GitHub 后，第二次点反馈又回到「请选择提交方式」，登录状态没被记住。
+
+- **② 根因（真正的 bug）**：`check_auth()` 原先调用 `gh auth status` 并 `subprocess.run(..., text=True)` 不指定编码。冻结后的 Windows 程序（PyInstaller）Python 不是 UTF-8 模式，中文系统按 GBK(cp936) 解码子进程输出，而 gh 输出账号那行带 UTF-8 的 `✓` → `UnicodeDecodeError` 被 `except Exception` 吞掉 → 永远返回「未登录」。于是 `start_feedback` 每次都走「弹出两选项」分支，从不保存 mode=github；用户填完提交成功后也没有写回状态。实测复现：`-X utf8` 下 `gh auth status` 解析为 `(True,'Server10109')`，去掉 `-X utf8` 后同一命令抛 `'gbk' codec can't decode byte 0x93`，`check_auth()` 返回 `logged_in=False` 且 response 的 `error=''`。
+  - 修复：新增 `_run_capture()`（`encoding="utf-8", errors="replace"`）替换 feedback.py 里所有 gh/git 子进程调用；`check_auth()` 默认只用 `gh auth token`（纯 ASCII、只读本机凭据存储，实测 0.09~0.19 s）判断已登录，账号名读 gh 自己的 `hosts.yml`（只取 `user:` 一行，绝不返回令牌字段）；`verify=True` 时才跑 `gh auth status` 核对且网络错误时保留本地判断；`_LoginWorker` 增加从 `✓ Logged in as <name>` 解析账号名；提交成功、补进填写框、登录对话框成功都会写回 `{"mode":"github","login":...}`（`remember_logged_in()`，纯本地文件+内存缓存，零子进程）。
+  - 兼容已被旧版弄坏的状态：`start_feedback` 里 mode=ask 但 `check_auth().logged_in` 为真时（例如用户当前机器上 `APPDATA\feedback\state.json` 写的是 `{"mode":"ask"}`），直接进入填写框并自动把状态补记成 github。
+- **① 卡顿根因**：`start_feedback` 在界面线程同步 `check_auth()`（`gh auth status` 实测 0.7~7.8 s，要联网核验令牌），每次点都跑；进入填写框时又同步 `gh repo view`（1~3 s）。修复：默认不再联网调 `gh auth status`；`gh --version` 结果按 gh 文件 mtime/size 缓存；`check_auth()` 结果按 (gh 路径, hosts.yml mtime/size) 做 20 秒内存缓存；填写框的仓库 Issues 预检改为后台 `_RepoCheckWorker`（弹框时显示「正在检查仓库的 Issues 状态…」，完成后再显示红字警告；预检未完成时用户点提交不拦、直接提交，由 GitHub 结果说话；关框时等待该后台线程结束）。实测（真 gh 2.100、cp936 模式、真 MainWindow offscreen）：冷点击到填写框出现 0.025 s（原为数秒），热点击 0.023 s，后台仓库预检 2.5 s 不阻塞界面；纯 `check_auth()` 冷 0.19 s / 热 0.003 s。
+- **顺带修的竞态**：qfluentwidgets `MaskDialogBase` 淡入 200ms、淡出 100ms，两者用同一个 `QGraphicsOpacityEffect`；刚弹出就立刻 accept/reject（淡入未结束）时，旧淡入动画的 finished 回调把 effect 置 None → 淡出终止 → `_onDone` 不执行 → 对话框关不掉、`exec_` 不返回（本轮写「等待中取消登录」测试时暴露）。新增 `_SafeDialog(MessageBoxBase)` 作为三个反馈对话框的基类：关闭前停掉并断开所有在途动画、覆写 `_onDone`，并加 350ms 兜底定时器原生关窗。另：登录等待中用户取消时不再显示「登录失败/重试」而是直接关闭。
+- **测试**：新增 `tests/test_r30_feedback_r29_fixes.py`（17 项）：AST 检查 feedback 两个模块不存在未指定 UTF-8 的 `text=True`；含 `✓`/重音字符字节在 GBK 下必炸而 `_run_capture` 正确解码；`gh auth status` 故意 sleep 30 s 时 `check_auth()` 仍 <5 s 且事件日志里没有 `auth status`；登录一次后第二次点反馈（同一进程）不再弹选项框；提交成功/退出再登录都能记住状态；缓存命中/`hosts.yml` 变化失效；仓库预检 sleep 4 s 时填写框构造 <2.5 s；预检未完成时快提交不被拦；关框等后台线程结束；热路径点击 0 个子进程且 <1 s；等待中取消能真正关掉对话框；`hosts.yml`/登录名解析、版本缓存失效、`verify` 失败回退。原 `tests/test_r29_feedback.py` 更新：假 gh 输出强制 UTF-8 以模拟真 gh、fixture 用 `GH_CONFIG_DIR` 隔离、autouse fixture 把 `APPDATA_PATH`/`gh_candidates`/`VIDEOCAPTIONER_GH_PATH` 指到临时目录（r30 的 `check_auth` 直接读 gh，测试绝不能读到开发机真实 keyring）。两模块合计 **44 passed / 0 failed**（35.71 s）。
+- **真机验证**：`_work\r30_feedback_probe\probe_real_frozen_perf.py`（默认 cp936 模式、本机真实 gh 2.100.0 已登录 Server10109）：`check_auth()` 首次 0.186 s → logged_in=True/login=Server10109；再次 0.005 s；`verify=True` 1.458 s。`_work\r30_feedback_probe\probe_ui_realgh.py`（真 MainWindow + 真 gh、offscreen、cp936）：起始 `state.json={"mode":"ask"}` → 点 `?` 后 0.025 s 出现「填写反馈」框（标题「将以 GitHub 账号 Server10109 的身份，提交到 killServer0/VideoCaptioner」），state 自动变为 `{"mode":"github","login":"Server10109"}`；后台预检 2.53 s 返回「仓库开着 Issues」（无红字）；第二次点击 0.023 s 直达填写框；截图 `_work\r30_feedback_probe\shots_real\01_real_gh_compose_direct.png`、`02_real_gh_compose_after_check.png`。假 gh 驱动的完整端到端 `probe_ui_e2e_v5.py` 仍全流程通过（热点击开→关 0.52 s），截图 `_work\r30_feedback_probe\shots_r30\`。**未触碰真机 `D:\VideoCaptioner` 进程（仍是运行中的 r29，新版本需安装 r30 后生效），未提交测试 issue。**
+- 版本 bump 到 1.4.2-r30。
+
 
 - **「提供反馈」改为先弹两个写清说明的选项**（新增 `ui/components/FeedbackDialog.py`；`ui/view/setting_interface.py` 的 `feedbackCard` 改为走统一入口 `start_feedback`）：
   1. **登录我的 GitHub 账号，在软件里直接填写并提交（推荐）**：首次自动准备官方 GitHub CLI（本机没有时从 `cli/cli` 官方 release 下载到 `APPDATA/bin/gh_cli`，
