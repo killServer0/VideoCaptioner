@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r28
-uv run python scripts/build_installer.py --version 1.4.2-r28 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r29
+uv run python scripts/build_installer.py --version 1.4.2-r29 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r28
+uv run python scripts/build_installer.py --version 1.4.2-r29
 ```
 
 Outputs:
@@ -303,7 +303,42 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
 
-### r28: 审计修复（分卷解压 / 夸克分享 ID / LLM 断句翻译 / 撇号路径烧录 / 清除缓存）
+### r29: 反馈升级 — 登录 GitHub 后在软件内直接发 Issue + 标题栏问号按钮（2026-12-27）
+
+- **「提供反馈」改为先弹两个写清说明的选项**（新增 `ui/components/FeedbackDialog.py`；`ui/view/setting_interface.py` 的 `feedbackCard` 改为走统一入口 `start_feedback`）：
+  1. **登录我的 GitHub 账号，在软件里直接填写并提交（推荐）**：首次自动准备官方 GitHub CLI（本机没有时从 `cli/cli` 官方 release 下载到 `APPDATA/bin/gh_cli`，
+     核对 GitHub 提供的 SHA-256 后解压出 `gh.exe`，约 15 MB，可取消）。用 `gh auth login --web` 设备码登录——界面显示一次性验证码、
+     自动复制到剪贴板并自动打开 `https://github.com/login/device`；授权成功后令牌由 gh 存在 Windows 凭据管理器，本软件不保存密码或令牌。
+     之后点反馈直接弹「填写反馈」框：标题（必填，≤256 字）+ 正文（必填，自动在末尾附版本/系统信息，可删）→ 点「提交 issue」由
+     `gh issue create -F <临时文件>` 用该账号在 `killServer0/VideoCaptioner` 创建 issue，成功后显示 issue 编号与可点的链接；
+     失败（网络 / 登录失效 / 仓库关闭 Issues 等）有中文原因，已填内容保留可重试。
+  2. **不登录 GitHub 账号，去浏览器网页提交**：不下载工具、不存凭证，只用默认浏览器打开 `https://github.com/killServer0/VideoCaptioner/issues`，
+     由用户在网页自行登录并手动提交。
+- **记住选择**：`APPDATA/feedback/state.json` 只存 `{"mode": "github"|"browser", "login": ...}`（不存任何令牌）。选过 1 并登录 → 以后点反馈直接出填写框；
+  选过 2 → 以后点反馈直接开网页（不再询问）。填写框底部「退出 GitHub 登录」会 `gh auth logout` 并清除选择，下次重新询问。
+  设置页「关于」新增「反馈方式」一行显示当前状态，点「更改」可重新选择。
+- **标题栏问号按钮**：`ui/view/main_window.py` 的 `initWindow` 调 `attach_feedback_button(self)`，在最小化/最大化/关闭三个按钮左边插入 46×32 的「?」按钮
+  （顺序 `? − □ ×`，与其它按钮同一水平线），深浅主题自动适配颜色、悬停/按下高亮，提示「提供反馈」；点击走与设置页卡片完全相同的 `start_feedback` 流程。
+- **仓库关闭 Issues 时提前拦住并说清楚**：`repo_issues_note()` 用 `gh repo view --json hasIssuesEnabled` 预检；关闭时在填写框显示红字
+  「当前仓库 … Issues 功能处于关闭状态，提交会失败；需要仓库维护者在 GitHub 仓库 Settings → Features 里勾选 Issues 后才能收到反馈。」并阻止提交。
+  **注意：探测时（2026-12-27）实测 `killServer0/VideoCaptioner` 的 `has_issues=false`（REST `POST /repos/.../issues` 返回 410 `Issues has been disabled in this repository.`，
+  `gh issue create` 报 `the 'killServer0/VideoCaptioner' repository has disabled issues`）；当前 gh 账号 Server10109 对该仓库只有 WRITE/TRIAGE、无 admin，无权开启。
+  软件内真实提交要等仓库管理员在 GitHub 仓库 Settings → General → Features 勾选 Issues 后才能成功。** 探测时还曾误向真实上游 `WEIFENG2333/VideoCaptioner` 创建测试 issue #1229（标题 x），随即已关闭为 not_planned；未再向任何真实仓库写数据。
+- **测试**：新增 `tests/test_r29_feedback.py`（27 项）：按真实 gh 命令行协议回应的独立进程假 gh（`auth status/login/token/logout`、`repo view`、`issue create -t/-F/-R`），
+  验证登录态/令牌/中文+引号+换行标题正文原样提交；本地 HTTP 服务验证下载、SHA-256 不匹配 / HTTP 503 / 取消时绝不落盘；真实 Qt 对话框验证两个选项文案、
+  验证码显示 + 剪贴板 + 自动打开授权页、取消能及时结束 gh 进程、空标题/空正文不发请求、成功显示编号与链接、网络失败显示原因并可重试成功、仓库关闭提示并拦截、
+  退出登录清除状态、记住的 browser/github 模式直达、设置页「反馈方式」状态与「更改」、真 `MainWindow` 标题栏问号按钮位置/绘制/点击入口。
+  fork 全量回归 **790 passed / 0 failed**（213.70 s，`_work\r29_full_regression.txt`），ruff 全通过。
+- **真机/真网络验证**：用实现的下载器从 GitHub 官方 release 真实下载 `gh_2.108.0_windows_amd64.zip`（15,420,133 B，SHA-256 核对通过）→ 解出 42,445,624 B `gh.exe` →
+  `gh --version` 报 `2.108.0`；本机真实安装的 gh 2.100.0 `check_auth()` 返回已登录 `Server10109`。真窗口 offscreen 端到端探针
+  `_work\r29_feedback_probe\probe_ui_e2e_v4.py`（真 MainWindow + 真按钮 + 真对话框 + 真线程，仅用假 gh 代替真实账号/仓库）：点问号 → 选登录 → 显示验证码/打开授权页 →
+  登录成功 → 填标题正文 → 提交成功显示 `issue #321` → 再点直接出填写框 → 退出登录 → 再点重新出选项 → 选网页 → 打开 issues 网址 → 再点直接打开网址不再弹框；
+  截图为 `_work\r29_feedback_probe\shots_e2e_final\*.png`。
+- **未验证 / 边界**：真实浏览器里完成 GitHub 设备码授权（需账号主人确认；本机验证了真实 gh 输出的验证码格式 `! One-time code (D732-A69C) copied to clipboard` 与解析）；
+  真机仓库因 Issues 关闭无法实际创建 issue（成功路径用假 gh + 本地端到端验证）；真实 r28→r29 应用内升级未实测。
+- 版本 bump 到 1.4.2-r29。
+
+
 
 - **多分卷压缩包解压失败**：`a.zip.001` / `a.7z.001` 这类首卷被当「假后缀」改名成 `a.zip.zip`，7z 随即找不到 `.002` 后续卷，
   报 `CRC Failed … Wrong password?` 或 `Cannot open the file as [7z] archive`。现在分卷（`.001`、`.z01`、`.part1`）一律保持原名，

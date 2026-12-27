@@ -93,6 +93,8 @@ hiddenimports = [
     "videocaptioner.ui.thread.summary_thread",
     "videocaptioner.core.analysis.summarizer",
     "videocaptioner.core.llm.public_service",
+    "videocaptioner.core.feedback",
+    "videocaptioner.ui.components.FeedbackDialog",
 ]
 hiddenimports += collect_submodules("qfluentwidgets")
 
