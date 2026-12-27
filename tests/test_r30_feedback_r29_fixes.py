@@ -438,3 +438,66 @@ class TestPureParsers:
         monkeypatch.setattr(fb, "_run_capture", fake)
         st = fb.check_auth(verify=True)
         assert st.logged_in and st.login == "TestOcto"  # 本地有令牌 → 保留已登录判断，由提交时 401 兜底
+
+
+# ============================================================================ ⑤ 标题栏问号图标的观感尺寸
+class TestTitleIconSize:
+    def test_question_icon_is_small_and_centered_like_native_controls(self, fake_gh):
+        """问号要和旁边原生 −/□/× 一样小巧：图标 12px、墨迹高约 11~12px、宽 ≤8px、居中放在 46×32 按钮里。
+
+        旧版 15px：墨迹 9×14px，比关闭按钮的 11×12 还高，视觉上大一圈（用户反馈"太大了"）。
+        """
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtWidgets import QWidget
+
+        from videocaptioner.ui.components.FeedbackDialog import FeedbackTitleButton
+
+        _qapp()
+        host = QWidget()
+        host.resize(400, 300)
+        host.show()
+        btn = FeedbackTitleButton(host)
+        btn.resize(46, 32)
+        btn.show()
+        try:
+            _pump(0.2)
+            assert btn._icon_px == 12
+            assert (btn.width(), btn.height()) == (46, 32)  # 按钮占位不变，只是字形变小
+            pm = btn._pixmap(QColor(255, 255, 255), btn._icon_px, 1.0)
+            assert isinstance(pm, QPixmap) and (pm.width(), pm.height()) == (12, 12)
+            img = pm.toImage()
+            xs, ys = [], []
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    if img.pixelColor(x, y).alpha() > 30:
+                        xs.append(x)
+                        ys.append(y)
+            assert xs, "question mark pixmap is empty"
+            w, h = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+            # 旧版 15px 的墨迹为 9×14；现在 12px 时约 7×11~12，与原生最大化(11×11)/关闭(11×12)同高
+            assert 10 <= h <= 12, f"glyph ink height {h}px should match native controls (~12px)"
+            assert w <= 8, f"glyph ink width {w}px too wide"
+            # 居中：按钮 46×32，图标放在整数逻辑位置 (17, 10)
+            cx_btn, cy_btn = btn.width() / 2.0, btn.height() / 2.0
+            assert abs(((min(xs) + max(xs) + 1) / 2.0 + 17) - cx_btn) <= 0.75
+            assert abs(((min(ys) + max(ys) + 1) / 2.0 + 10) - cy_btn) <= 1.0
+            # 高 DPI（2x）时物理像素翻倍、逻辑尺寸不变，描边依旧清晰
+            pm2 = btn._pixmap(QColor(255, 255, 255), btn._icon_px, 2.0)
+            assert (pm2.width(), pm2.height()) == (24, 24) and pm2.devicePixelRatio() == 2.0
+            # 颜色随主题：深色主题白字、浅色主题黑字
+            from qfluentwidgets.common import style_sheet as ss
+
+            original = ss.isDarkTheme
+            try:
+                ss.isDarkTheme = lambda: True
+                btn._apply_theme()
+                assert btn.getNormalColor() == QColor(255, 255, 255)
+                ss.isDarkTheme = lambda: False
+                btn._apply_theme()
+                assert btn.getNormalColor() == QColor(0, 0, 0)
+            finally:
+                ss.isDarkTheme = original
+                btn._apply_theme()
+        finally:
+            btn.setParent(None)
+            _dispose(btn, host)

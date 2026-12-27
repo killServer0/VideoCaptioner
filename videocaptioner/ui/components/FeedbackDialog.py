@@ -880,7 +880,10 @@ class FeedbackTitleButton(TitleBarButton):
         self.setFocusPolicy(Qt.NoFocus)
         self.setToolTip(self.tr("提供反馈"))
         self.setAccessibleName(self.tr("提供反馈"))
-        self._icon_px = 15
+        # 图标边长（逻辑像素）。12px 时问号的墨迹约 7×11px、中心 (23.5, 16.5)，与旁边原生
+        # 最小化（11×1 横线）/ 最大化（11×11 方框）/ 关闭（11×12 叉）的字形等高、同轴，观感一致；
+        # 以前用 15px 时墨迹 9×14px，明显比另外三个大一圈。
+        self._icon_px = 12
         self._apply_theme()
         qconfig.themeChanged.connect(self._apply_theme)
 
@@ -901,26 +904,27 @@ class FeedbackTitleButton(TitleBarButton):
             self.setPressedBackgroundColor(QColor(0, 0, 0, 51))
         self.update()
 
-    def _pixmap(self, color: QColor, size: int) -> QPixmap:
-        dpr = float(self.devicePixelRatioF() or 1.0)
-        qsize = QSize(int(round(size * dpr)), int(round(size * dpr)))
+    def _pixmap(self, color: QColor, size: int, dpr: float) -> QPixmap:
+        """按设备像素比渲染矢量问号（高 DPI 下用更多物理像素，再以 dpr 缩放回逻辑尺寸）。"""
+        qsize = QSize(max(1, int(round(size * dpr))), max(1, int(round(size * dpr))))
         pm = FIF.QUESTION.icon(color=color).pixmap(qsize)
         pm.setDevicePixelRatio(dpr)
         return pm
 
     def paintEvent(self, e):  # noqa: N802 - Qt 命名
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         color, bg = self._getColors()
         painter.setPen(Qt.NoPen)
         painter.setBrush(bg)
         painter.drawRect(self.rect())
-        pm = self._pixmap(color, self._icon_px)
-        w, h = pm.width() / pm.devicePixelRatio(), pm.height() / pm.devicePixelRatio()
-        x = (self.width() - w) / 2
-        y = (self.height() - h) / 2
-        painter.drawPixmap(QRectF(x, y, w, h), pm, QRectF(0, 0, pm.width(), pm.height()))
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        pm = self._pixmap(color, self._icon_px, dpr)
+        size = float(self._icon_px)
+        # 放在逻辑像素整数位置并居中（46×32 → 12px 图标位于 (17, 10)），与原生按钮的字形同轴
+        x = int(round((self.width() - size) / 2.0))
+        y = int(round((self.height() - size) / 2.0))
+        painter.drawPixmap(QRectF(x, y, size, size), pm, QRectF(0, 0, pm.width(), pm.height()))
         painter.end()
 
 
