@@ -35,6 +35,7 @@ from videocaptioner.ui.view.auto_batch_interface import AutoBatchInterface
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
 from videocaptioner.ui.view.llm_logs_interface import LLMLogsInterface
+from videocaptioner.ui.view.media_pipeline_interface import MediaPipelineInterface
 from videocaptioner.ui.view.setting_interface import SettingInterface
 from videocaptioner.ui.view.subtitle_style_interface import SubtitleStyleInterface
 
@@ -83,6 +84,8 @@ class MainWindow(FluentWindow):
         except Exception:  # noqa: BLE001
             logger.exception("开启批量处理处理记录失败")
         self.llmLogsInterface = LLMLogsInterface(self)
+        # r25：网盘流水线（网盘链接 → 下载/解压 → 字幕 → AV1），独立页面
+        self.mediaPipelineInterface = MediaPipelineInterface(self)
 
         # 初始化版本检查器
         self.versionChecker = VersionChecker()
@@ -286,6 +289,10 @@ class MainWindow(FluentWindow):
             self.autoBatchInterface.shutdown()
         except Exception:  # noqa: BLE001
             logger.exception("退出时停止自动批量任务失败")
+        try:
+            self.mediaPipelineInterface.shutdown()
+        except Exception:  # noqa: BLE001
+            logger.exception("退出时停止网盘流水线任务失败")
         try:
             self.homeInterface.close()
         except Exception:  # noqa: BLE001
@@ -603,6 +610,8 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.autoBatchInterface, FIF.SYNC, self.tr("自动批量处理"))
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
         self.addSubInterface(self.llmLogsInterface, FIF.HISTORY, self.tr("请求日志"))
+        # r25：网盘流水线（放在「请求日志」之后，保持 r15 断言「自动批量处理紧跟批量处理、其后 400 字符内出现字幕样式」不变）
+        self.addSubInterface(self.mediaPipelineInterface, FIF.CLOUD_DOWNLOAD, self.tr("网盘流水线"))
 
         self.navigationInterface.addSeparator()
 
