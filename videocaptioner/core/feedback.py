@@ -4,7 +4,12 @@
 --------
 * **登录**：软件调用 ``gh auth login --web``（OAuth 设备码）。用户只在自己的浏览器里确认授权，
   软件看不到、也不保存 GitHub 密码；成功后令牌由 gh 自己存进本机凭据存储（Windows 为凭据管理器），
-  之后 ``gh auth status`` 可确认已登录账号、``gh auth logout`` 可退出。
+  之后 ``gh auth logout`` 可退出。
+* **gh 输出一律按 UTF-8 解码**：gh 输出里有 ``✓`` 这类 UTF-8 字符，而冻结后的 Windows 程序默认按
+  GBK(cp936) 解码子进程文本，``text=True`` 会解码失败把「已登录」误判成「未登录」——所有子进程
+  输出统一走 :func:`_run_capture`（UTF-8 + errors="replace"）。
+* **登录态用本地快路径**：``gh auth token`` 只读本机凭据存储（约 0.1 秒）；``gh auth status`` 会联网
+  校验令牌，实测要 0.7~5 秒，以前在点击回调里同步调用导致界面卡顿，现在默认不再调用它。
 * **准备 gh**：优先用本机已有的（PATH / 默认安装目录）；没有就下载 GitHub 官方 release 压缩包到
   ``BIN_PATH/gh_cli``，先核对 GitHub 提供的 SHA-256 再解压出 ``gh``，校验不过不落盘、不执行。
 * **发 issue**：正文写进临时文件再用 ``gh issue create -F <文件>`` 提交（标题/正文里的中文、引号、
@@ -28,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,16 +145,116 @@ def _no_window() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
-def gh_version(gh_path: str) -> str:
-    """``gh version 2.100.0 (2026-….)`` → ``2.100.0``；取不到返回空。"""
+def _run_capture(args, *, timeout: float = 30.0, input_text: Optional[str] = None, env: Optional[dict] = None):
+    """跑一个外部命令并按 UTF-8 取回文本输出（与系统区域设置无关）。
+
+    ``text=True`` 不指定编码时 Windows 会按 ANSI 代码页（中文系统是 GBK）解码；gh 输出含 ``✓``
+    等 UTF-8 字符会抛 UnicodeDecodeError，导致把已登录误判为未登录。这里统一 UTF-8 + 替换坏字节。
+    """
+    kwargs = {
+        "capture_output": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env if env is not None else _env_without_gh_token(),
+        "creationflags": _no_window(),
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    return subprocess.run(list(args), **kwargs)
+
+
+_GH_VERSION_CACHE: dict = {}
+# check_auth 的内存缓存：key=(gh 路径, hosts.yml mtime/size)，20 秒内同一状态直接返回，避免每次点反馈都起子进程
+_AUTH_CACHE: dict = {"key": None, "state": None, "at": 0.0}
+_AUTH_CACHE_TTL = 20.0
+
+
+def invalidate_auth_cache() -> None:
+    """清掉登录态内存缓存（登录/退出后调用）。"""
+    _AUTH_CACHE.update({"key": None, "state": None, "at": 0.0})
+
+
+def _auth_cache_key(path: str):
     try:
-        proc = subprocess.run(
-            [gh_path, "--version"], capture_output=True, text=True, timeout=20, creationflags=_no_window()
-        )
+        st = os.stat(gh_config_dir() / "hosts.yml")
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (path, None, None)
+
+
+def remember_logged_in(login: str = "", gh_path: str = "") -> None:
+    """提交成功后调用：记住「github 模式 + 账号名」，并立刻更新内存里的登录态缓存（零子进程、零等待）。"""
+    path = gh_path or find_gh() or ""
+    try:
+        set_mode(MODE_GITHUB, login=login or "")
+    except Exception:  # noqa: BLE001
+        logger.debug("保存反馈方式失败", exc_info=True)
+    prev = _AUTH_CACHE.get("state")
+    version = prev.version if prev is not None and prev.version else (gh_version(path) if path else "")
+    if path:
+        state = AuthState(installed=True, logged_in=True, login=login or "", version=version, gh_path=path)
+        _AUTH_CACHE.update({"key": _auth_cache_key(path), "state": state, "at": time.monotonic()})
+
+
+def gh_version(gh_path: str) -> str:
+    """``gh version 2.100.0 (2026-….)`` → ``2.100.0``；取不到返回空。按文件 mtime/size 缓存。"""
+    sig = None
+    try:
+        st = os.stat(gh_path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
+    hit = _GH_VERSION_CACHE.get(gh_path)
+    if hit is not None and sig is not None and hit[0] == sig:
+        return hit[1]
+    try:
+        proc = _run_capture([gh_path, "--version"], timeout=20)
     except Exception:  # noqa: BLE001
         return ""
     m = re.search(r"gh version\s+v?([0-9][0-9.]*)", (proc.stdout or "") + (proc.stderr or ""))
-    return m.group(1) if m else ""
+    version = m.group(1) if m else ""
+    if sig is not None and version:
+        _GH_VERSION_CACHE[gh_path] = (sig, version)
+    return version
+
+
+def gh_config_dir() -> Path:
+    """gh 自己的配置目录（hosts.yml 所在处）。支持 GH_CONFIG_DIR 覆盖（测试隔离也用这个）。"""
+    env = os.environ.get("GH_CONFIG_DIR", "").strip().strip('"')
+    if env:
+        return Path(env)
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "GitHub CLI"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".config") / "gh"
+
+
+def parse_hosts_active_login(text: str, host: str = "github.com") -> str:
+    """从 gh 的 hosts.yml 文本里取该主机的活动账号名（只读 ``user:`` 一行，不碰令牌字段）。"""
+    in_block = False
+    login = ""
+    for raw in (text or "").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace():
+            in_block = raw.strip().rstrip(":").strip("'\"") == host
+            continue
+        if in_block:
+            m = re.match(r"^\s+user:\s*(\S+)\s*$", raw)
+            if m:
+                login = m.group(1).strip("'\"")
+    return login
+
+
+def active_login(gh_path: Optional[str] = None) -> str:
+    """本机当前登录的 GitHub 账号名（读 gh 的 hosts.yml；拿不到返回空）。"""
+    try:
+        text = (gh_config_dir() / "hosts.yml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return parse_hosts_active_login(text)
 
 
 # --------------------------------------------------------------------------- 登录状态
@@ -190,22 +296,55 @@ def parse_gh_auth_output(text: str) -> Tuple[bool, str]:
     return False, ""
 
 
-def check_auth(gh_path: Optional[str] = None) -> AuthState:
+def check_auth(gh_path: Optional[str] = None, *, verify: bool = False) -> AuthState:
+    """检查本机 gh 是否已登录 GitHub。
+
+    默认走本地快路径：``gh auth token`` 只读本机凭据（约 0.1 秒）→ 有令牌即视为已登录，账号名读
+    gh 的 hosts.yml（拿不到时退回上次记住的登录名）。不再默认调用会联网的 ``gh auth status``（0.7~5 秒，
+    以前在点击回调里同步执行导致界面卡顿）。``verify=True`` 时才额外用 ``gh auth status`` 核对账号名；
+    若它明确说「未登录」则以它为准，网络错误则保留本地令牌的判断。令牌是否仍有效由提交时 GitHub 的
+    401 响应最终判定（会给出重新登录指引）。
+    """
     path = gh_path or find_gh()
     if not path:
         return AuthState(installed=False)
-    version = gh_version(path)
-    try:
-        proc = subprocess.run(
-            [path, "auth", "status"], capture_output=True, text=True, timeout=30,
-            env=_env_without_gh_token(), creationflags=_no_window(),
+    key = _auth_cache_key(path)
+    if not verify and _AUTH_CACHE["state"] is not None and _AUTH_CACHE["key"] == key and (
+        time.monotonic() - _AUTH_CACHE["at"] < _AUTH_CACHE_TTL
+    ):
+        cached = _AUTH_CACHE["state"]
+        return AuthState(
+            installed=cached.installed, logged_in=cached.logged_in, login=cached.login,
+            version=cached.version, gh_path=cached.gh_path, error=cached.error,
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("gh auth status 失败：%s", exc)
-        return AuthState(installed=True, version=version, gh_path=path, error=str(exc))
-    text = (proc.stdout or "") + (proc.stderr or "")
-    logged, login = parse_gh_auth_output(text)
-    return AuthState(installed=True, logged_in=logged, login=login, version=version, gh_path=path)
+    version = gh_version(path)
+    token = get_token(path)
+    if not token:
+        state = AuthState(installed=True, logged_in=False, version=version, gh_path=path)
+        if not verify:
+            _AUTH_CACHE.update({"key": key, "state": state, "at": time.monotonic()})
+        return state
+    login = active_login(path)
+    if not login:
+        try:
+            remembered = str(load_state().get("login") or "")
+        except Exception:  # noqa: BLE001
+            remembered = ""
+        login = remembered
+    if verify:
+        try:
+            proc = _run_capture([path, "auth", "status"], timeout=30, env=_env_without_gh_token())
+            text = (proc.stdout or "") + (proc.stderr or "")
+            logged, parsed = parse_gh_auth_output(text)
+            if logged:
+                login = parsed or login
+            elif "not logged" in text.lower():
+                return AuthState(installed=True, logged_in=False, version=version, gh_path=path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("gh auth status 核对失败（保留本地判断）：%s", exc)
+    state = AuthState(installed=True, logged_in=True, login=login, version=version, gh_path=path)
+    _AUTH_CACHE.update({"key": key, "state": state, "at": time.monotonic()})
+    return state
 
 
 def get_token(gh_path: Optional[str] = None) -> str:
@@ -214,10 +353,7 @@ def get_token(gh_path: Optional[str] = None) -> str:
     if not path:
         return ""
     try:
-        proc = subprocess.run(
-            [path, "auth", "token"], capture_output=True, text=True, timeout=30,
-            env=_env_without_gh_token(), creationflags=_no_window(),
-        )
+        proc = _run_capture([path, "auth", "token"], timeout=30)
     except Exception:  # noqa: BLE001
         return ""
     token = (proc.stdout or "").strip()
@@ -233,13 +369,12 @@ def logout(gh_path: Optional[str] = None, user: str = "") -> Tuple[bool, str]:
     if user:
         cmd += ["--user", user]
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, input="\n", timeout=30,
-            env=_env_without_gh_token(), creationflags=_no_window(),
-        )
+        proc = _run_capture(cmd, input_text="\n", timeout=30)
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
     ok = proc.returncode == 0
+    if ok:
+        invalidate_auth_cache()
     return ok, "" if ok else ((proc.stderr or proc.stdout or "").strip()[:300])
 
 
@@ -264,6 +399,12 @@ def login_already_done(output: str) -> bool:
     """gh 在「该账号已登录」时也会失败退出，这种要当成成功。"""
     text = (output or "").lower()
     return "already logged" in text or "already authenticated" in text or "logged in to github.com account" in text
+
+
+def parse_login_from_output(text: str) -> str:
+    """从登录/状态输出里取账号名：``✓ Logged in as TestOcto`` → ``TestOcto``。"""
+    m = re.search(r"logged in as\s+([A-Za-z0-9][A-Za-z0-9-]*)", text or "", re.IGNORECASE)
+    return m.group(1) if m else ""
 
 
 def login_succeeded(proc_output: str) -> bool:
@@ -293,11 +434,7 @@ def create_issue_via_gh(
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body or "")
         try:
-            proc = subprocess.run(
-                [gh_path, "issue", "create", "-R", repo, "-t", title, "-F", path],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, env=_env_without_gh_token(), creationflags=_no_window(),
-            )
+            proc = _run_capture([gh_path, "issue", "create", "-R", repo, "-t", title, "-F", path], timeout=timeout)
         except Exception as exc:  # noqa: BLE001
             return IssueResult(ok=False, message=f"无法启动 GitHub CLI：{type(exc).__name__}: {exc}")
     finally:
@@ -348,10 +485,7 @@ def parse_device_code(text: str) -> str:
 def default_git_protocol() -> str:
     """让 gh 不碰用户的全局 git 设置：本机已配 ssh 时仍用 https，避免登录流程顺手改全局配置。"""
     try:
-        proc = subprocess.run(
-            ["git", "config", "--global", "--get", "url.https://github.com/.insteadof"],
-            capture_output=True, text=True, timeout=10, creationflags=_no_window(),
-        )
+        proc = _run_capture(["git", "config", "--global", "--get", "url.https://github.com/.insteadof"], timeout=10)
         if "git@github.com" in (proc.stdout or "") and os.name == "nt":
             return "ssh"
     except Exception:  # noqa: BLE001
@@ -513,9 +647,8 @@ def repo_issues_note(gh_path: Optional[str] = None, owner_repo: str = "") -> str
     if not path:
         return ""
     try:
-        proc = subprocess.run(
-            [path, "repo", "view", repo, "--json", "hasIssuesEnabled", "-q", ".hasIssuesEnabled"],
-            capture_output=True, text=True, timeout=25, env=_env_without_gh_token(), creationflags=_no_window(),
+        proc = _run_capture(
+            [path, "repo", "view", repo, "--json", "hasIssuesEnabled", "-q", ".hasIssuesEnabled"], timeout=20
         )
     except Exception:  # noqa: BLE001
         return ""
@@ -572,6 +705,8 @@ __all__ = [
     "MODE_ASK",
     "MODE_BROWSER",
     "MODE_GITHUB",
+    "_run_capture",
+    "active_login",
     "build_issue_body",
     "check_auth",
     "create_issue_via_gh",
@@ -584,7 +719,9 @@ __all__ = [
     "get_mode",
     "get_token",
     "gh_candidates",
+    "gh_config_dir",
     "gh_version",
+    "invalidate_auth_cache",
     "load_state",
     "login_already_done",
     "login_succeeded",
@@ -592,7 +729,10 @@ __all__ = [
     "our_gh_path",
     "parse_device_code",
     "parse_gh_auth_output",
+    "parse_hosts_active_login",
+    "parse_login_from_output",
     "pick_gh_asset",
+    "remember_logged_in",
     "repo_issues_note",
     "set_mode",
     "start_login_web",

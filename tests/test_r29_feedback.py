@@ -74,6 +74,12 @@ import json, os, sys, time
 from pathlib import Path
 d = Path(os.environ["FAKE_GH_DIR"])
 args = sys.argv[1:]
+# 像真实 gh 一样始终输出 UTF-8（不受本机代码页影响）
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 def ev(name):
     with open(d / "events.log", "a", encoding="utf-8") as f:
         f.write(name + "\n")
@@ -81,10 +87,24 @@ def state():
     if (d / "logged_in").exists():
         return (d / "logged_in").read_text(encoding="utf-8").strip() or "TestOcto"
     return ""
+def write_hosts(who):
+    cfg = Path(os.environ["GH_CONFIG_DIR"]); cfg.mkdir(parents=True, exist_ok=True)
+    if who:
+        (cfg / "hosts.yml").write_text("github.com:\n    git_protocol: https\n    users:\n        %s:\n    user: %s\n" % (who, who), encoding="utf-8")
+    else:
+        try:
+            (cfg / "hosts.yml").unlink()
+        except FileNotFoundError:
+            pass
 if args[:1] == ["--version"]:
+    ev("version")
     print("gh version 2.108.0 (2026-12-27)")
     sys.exit(0)
 if args[:2] == ["auth", "status"]:
+    ev("auth status")
+    slow = float(os.environ.get("FAKE_GH_STATUS_SLEEP", "0") or 0)
+    if slow:
+        time.sleep(slow)
     who = state()
     if who:
         print("github.com\n  \u2713 Logged in to github.com account %s (keyring)\n  - Active account: true" % who)
@@ -92,6 +112,7 @@ if args[:2] == ["auth", "status"]:
     print("You are not logged into any GitHub hosts. Run gh auth login to authenticate.", file=sys.stderr)
     sys.exit(1)
 if args[:2] == ["auth", "token"]:
+    ev("auth token")
     if state():
         print("gho_faketoken123")
         sys.exit(0)
@@ -105,6 +126,7 @@ if args[:2] == ["auth", "login"]:
     print("Open this URL to continue in your web browser: https://github.com/login/device", flush=True)
     time.sleep(float(os.environ.get("FAKE_GH_LOGIN_SLEEP", "0.3")))
     (d / "logged_in").write_text("TestOcto", encoding="utf-8")
+    write_hosts("TestOcto")
     print("\u2713 Logged in as TestOcto", flush=True)
     sys.exit(0)
 if args[:2] == ["auth", "logout"]:
@@ -120,9 +142,13 @@ if args[:2] == ["auth", "logout"]:
         (d / "logged_in").unlink()
     except FileNotFoundError:
         pass
+    write_hosts("")
     print("\u2713 Logged out of github.com account %s" % (who or "TestOcto"))
     sys.exit(0)
 if args[:1] == ["repo"]:
+    rs = float(os.environ.get("FAKE_GH_REPO_SLEEP", "0") or 0)
+    if rs:
+        time.sleep(rs)
     print("false" if os.environ.get("FAKE_GH_ISSUES", "true") == "false" else "true")
     sys.exit(0)
 if args[:2] == ["issue", "create"]:
@@ -174,9 +200,30 @@ def fake_gh(tmp_path, monkeypatch):
         exe.chmod(0o755)
     monkeypatch.setenv("FAKE_GH_DIR", str(d))
     monkeypatch.setenv("VIDEOCAPTIONER_GH_PATH", str(exe))
-    for k in ("FAKE_GH_ISSUE_FAIL", "FAKE_GH_LOGIN_FAIL", "FAKE_GH_ISSUES"):
+    cfg = tmp_path / "gh_config"
+    cfg.mkdir(exist_ok=True)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(cfg))
+    for k in ("FAKE_GH_ISSUE_FAIL", "FAKE_GH_LOGIN_FAIL", "FAKE_GH_ISSUES", "FAKE_GH_STATUS_SLEEP", "FAKE_GH_REPO_SLEEP"):
         monkeypatch.delenv(k, raising=False)
     return d, exe
+
+
+def _hosts(fake_gh, login: str = "TestOcto") -> None:
+    """直接写/删假 gh 的 hosts.yml（模拟原先已登录、但没有走本软件 login 的状态）。"""
+    cfg = Path(os.environ["GH_CONFIG_DIR"])
+    hosts = cfg / "hosts.yml"
+    if login:
+        hosts.write_text("github.com:\n    git_protocol: https:\n    users:\n        %s:\n    user: %s\n" % (login, login), encoding="utf-8")
+    elif hosts.exists():
+        hosts.unlink()
+
+
+def _login(fake_gh, login: str = "TestOcto") -> None:
+    if login:
+        (fake_gh[0] / "logged_in").write_text(login, encoding="utf-8")
+    elif (fake_gh[0] / "logged_in").exists():
+        (fake_gh[0] / "logged_in").unlink()
+    _hosts(fake_gh, login)
 
 
 @pytest.fixture
@@ -192,10 +239,26 @@ def isolated_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def opened_urls(monkeypatch):
-    """记录 QDesktopServices 要打开的地址（绝不真的拉起浏览器）。"""
-    import videocaptioner.ui.components.FeedbackDialog as FD
+def opened_urls(monkeypatch, tmp_path_factory):
+    """记录 QDesktopServices 要打开的地址（绝不真的拉起浏览器）；并隔离应用数据与 gh 配置目录。
 
+    r30 起 check_auth() 读本机 gh 的 hosts.yml / 凭据（很快），所以即使是不需要假 gh 的用例也必须把
+    APPDATA_PATH 和 GH_CONFIG_DIR 指到临时目录，绝不能读到开发机上真实登录的账号。
+    """
+    import videocaptioner.config as vc
+    import videocaptioner.ui.components.FeedbackDialog as FD
+    from videocaptioner.core import feedback as fb
+
+    fb.invalidate_auth_cache()
+    fb._GH_VERSION_CACHE.clear()
+    iso = tmp_path_factory.mktemp("vc_iso")
+    monkeypatch.setattr(vc, "APPDATA_PATH", iso)
+    monkeypatch.setattr(vc, "BIN_PATH", iso / "bin")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(iso / "gh_config"))
+    # 默认「本机没有 gh」：否则会找到开发机真实安装的 gh，并从 Windows 凭据管理器读到真实登录
+    # （gh auth token 不受 GH_CONFIG_DIR 隔离）。需要假 gh 的用例由 fake_gh fixture 设置 VIDEOCAPTIONER_GH_PATH。
+    monkeypatch.setattr(fb, "gh_candidates", lambda: [])
+    monkeypatch.setenv("VIDEOCAPTIONER_GH_PATH", str(iso / "no-such-gh.exe"))
     urls: list[str] = []
     monkeypatch.setattr(FD, "_open_url", lambda url: (urls.append(url), True)[1])
     return urls
@@ -302,10 +365,10 @@ class TestGhCliCore:
         assert "未选择" in feedback_mode_summary()
         fb.set_mode(fb.MODE_BROWSER)
         assert "不登录" in feedback_mode_summary()
-        (fake_gh[0] / "logged_in").write_text("TestOcto", encoding="utf-8")
+        _login(fake_gh, "TestOcto")
         fb.set_mode(fb.MODE_GITHUB, "TestOcto")
         assert "TestOcto" in feedback_mode_summary()
-        (fake_gh[0] / "logged_in").unlink()
+        _login(fake_gh, "")
         assert "重新引导登录" in feedback_mode_summary()
 
 
@@ -705,6 +768,7 @@ class TestFeedbackUi:
         try:
             _pump(0.15)
             assert "TestOcto" in dlg.accountLabel.text()
+            assert _pump(8.0, until=lambda: dlg._repo_checked), "repo pre-check did not finish"
             assert dlg.repo_note == ""
             # 空标题不发请求
             dlg.yesButton.click()
@@ -726,6 +790,12 @@ class TestFeedbackUi:
             assert sent["title"] == "字幕烧录失败" and sent["repo"] == "killServer0/VideoCaptioner"
             assert sent["body"].startswith("在路径带撇号的目录里烧录失败\n复现：把视频放在 Bob's 目录")
             assert "---" in sent["body"] and "系统：" in sent["body"]
+            # r30：提交成功 ⇒ 记住「github 模式 + 账号名」，下次点反馈直达填写框（不存令牌）
+            assert fb.get_mode() == fb.MODE_GITHUB
+            raw_state = (isolated_config / "feedback" / "state.json").read_text(encoding="utf-8")
+            assert json.loads(raw_state) == {"mode": "github", "login": "TestOcto"}
+            assert "gho_" not in raw_state and "token" not in raw_state.lower()
+            assert fb.check_auth().logged_in and fb.check_auth().login == "TestOcto"
         finally:
             _dispose(dlg, host)
 
@@ -772,6 +842,7 @@ class TestFeedbackUi:
         dlg = FeedbackComposeDialog(host, state=state)
         dlg.show()
         try:
+            assert _pump(8.0, until=lambda: dlg._repo_checked), "repo pre-check did not finish"
             assert dlg.warnLabel.isVisible() and "关闭" in dlg.warnLabel.text()
             dlg.titleEdit.setText("t")
             dlg.bodyEdit.setPlainText("b")
