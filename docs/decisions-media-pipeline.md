@@ -186,3 +186,21 @@
 - `feat/r26-media-pipeline` → PR #31 → merge `a1b3cef`；Release `v1.4.2-r26` id `499209359`，资产 `VideoCaptioner-Setup-win64-1.4.2-r26.exe`（212,412,345 B，sha256 `af42783d212fbf7cfd70de4af220d0991e6c919a2167a878ea0103a2d2dcd7a1`）与 `VideoCaptioner-1.4.2-r26-windows-x64.zip`（289,641,196 B，sha256 `a26da93a86de9d86fd3a97343b97f4795152c29cf3ea50f3a40ff7d52b5a0f11`）；API digest 与本地一致。
 - 回归：`_work\r26_final_regression.txt` 714 passed / 0 failed（35 模块）；首次整跑 713 passed + 1 failed 是 r22 自动页托盘测试的已知时序偶发（该模块单独重跑 25 passed）。
 - 未做：真机 r25→r26 应用内升级（真实安装仍是 r25）；真实账号网盘下载与 av1_nvenc 成功路径。
+
+
+### r27（2026-12-27）：剪贴板自动处理
+
+- 可选开关（默认关，`ui_settings.json` → `clipboard_auto`）：开启后监听 `QClipboard.dataChanged`，新复制到百度/夸克链接（整段口令可、多条可）→ 过滤已成功/运行中/已排队 → 填入输入框并自动开始；窗口隐藏/后台也生效、不抢前台；开启时已有剪贴板内容不追溯；300 ms 防抖 + 1.5 s 同文本窗口（允许之后重新复制失败链接重试）。
+- 去重记录：`core/media_pipeline/processed_links.py` → `APPDATA_PATH/media_pipeline/processed_links.json`（键 `<平台>:<share_id>`；仅 `task_done ok=True` 才写；失败/取消不写）。自动处理跳过成功过的并提示；手动「开始处理」不查表。
+- 运行中再来新链接 → `_clipboard_pending` 排队，当前批结束后自动开下一批；同批在跑的链接重复复制忽略；停止/关开关清空未开始队列。
+- 测试：核心 +3（`TestProcessedLinks`）、UI +8（`TestClipboardAuto`）；整包 **725 passed / 0 failed**（`_work\r27_clipboard_regression.txt`）；ruff 全通过。真窗口 offscreen 探测见 `_work\r27_clipboard_probe\`。
+- 未验证：真实桌面 Windows 剪贴板后台通知（探测时真实剪贴板是图片，为避免覆盖未改；offscreen `dataChanged` 已验证）。仅处理文本；软件须在运行。
+
+
+### r27（2026-12-27）：设置页「清除缓存」
+
+- 核心 `core/utils/cache_cleanup.py`：扫描应用缓存（APPDATA/cache，diskcache + 下载缓存/预览图）、旧更新包（APPDATA/updates）、%TEMP% 里本软件临时残留（更新脚本/日志、rounded_subtitle_*、VideoCaptioner_subtitle_*、vc_mp_*.wav、temp_subtitle.ass）；按盘符汇总。不清理工作文件夹、模型、设置、日志、网盘流水线产物/记录。
+- `clear_cache` 只用 `SHFileOperationW(FOF_ALLOWUNDO)` 移入回收站；移动前复查占用（CreateFileW 共享冲突）、最近写入（120–300s）、进程命令行引用、更新中（整类）、非固定盘（跳过）；有任务运行时应用缓存整类跳过。diskcache 连接线程本地：GUI 线程 close_all_caches → worker 清理 → reopen_all_caches 原地 __init__（已有 memoize 引用继续有效）。
+- UI：设置页 saveGroup 新增「清除缓存」PushSettingCard（卡片显示各盘符总量/可清理量）+ CacheCleanupDialog（摘要、按盘符三类表、占用项/原因、QThread 清理、结果保留、关闭后刷新；禁用横向滚动条）。
+- 测试：`tests/test_cache_cleanup.py` 17 项；整包 **742 passed / 0 failed**（`_work\r27_cache_regression.txt`）；ruff 全通过。真实只读扫描 `_work\r27_cache_probe\real_scan.json`：C: 1.19 GB / 106 项（更新包 1.19 GB + 应用缓存 883 KB + 临时 1.30 MB），15.67 KB 受保护；未清理真实缓存。UI/回收站探测截图 `_work\r27_cache_probe\01..04*.png`。
+- 未验证：真实安装 r26 上点清理（怕影响用户数据，只做只读扫描）；网络盘/可移动盘回收站路径按规则跳过；清空回收站才算真正释放空间。

@@ -245,6 +245,7 @@ class TestHelpDialog:
         assert "VIDEOCAPTIONER_BDPAN_PATH" in text(baidu)
         assert "F12" in text(quark) and "cookie" in text(quark).lower() and "夸克账号登录" in text(quark)
         assert "开始处理" in text(usage) and "保存到" in text(usage)
+        assert "剪贴板" in text(features) and "自动读取剪贴板" in text(usage)
         assert len(features) >= 4 and len(baidu) >= 4 and len(quark) >= 3 and len(usage) >= 5
 
     def test_help_dialog_renders_with_sections_and_scrolls(self, isolated_appdata):
@@ -268,8 +269,11 @@ class TestHelpDialog:
         # 滚动区背景透明（曾经是白底压住深色主题文字）
         assert "transparent" in dlg.scroll.styleSheet()
         dlg.close()
+        _pump(0.3)  # MaskDialogBase 关闭有 100ms 淡出动画；等它结束再销毁父页面，避免动画回调打到已删除对象
+        dlg.deleteLater()
         page.hide()
         page.deleteLater()
+        _pump(0.1)
 
     def test_help_dialog_close_button_text(self, isolated_appdata):
         _qapp()
@@ -281,6 +285,7 @@ class TestHelpDialog:
         assert not dlg.cancelButton.isVisibleTo(dlg)
         dlg.deleteLater()
         page.deleteLater()
+        _pump(0.05)
 
 
 class TestMainWindowWiring:
@@ -307,3 +312,364 @@ class TestMainWindowWiring:
 
         assert MediaPipelineThread is not None and MediaPipelineInterface is not None
         assert ArchivePasswordDialog is not None and QuarkCookieDialog is not None
+
+
+class TestClipboardAuto:
+    """剪贴板自动处理：可选开关、后台生效、已成功链接不重复、失败重试、运行中排队、停止/关闭清队列。"""
+
+    @staticmethod
+    def _fast(monkeypatch):
+        import videocaptioner.ui.view.media_pipeline_interface as MPI
+
+        monkeypatch.setattr(MPI, "CLIPBOARD_DEBOUNCE_MS", 30)
+        monkeypatch.setattr(MPI, "CLIPBOARD_SAME_TEXT_WINDOW_S", 0.15)
+
+    @staticmethod
+    def _patch_chain(monkeypatch, dl):
+        import videocaptioner.core.media_pipeline.task_runner as TR
+        from videocaptioner.core.media_pipeline import netdisk
+        from videocaptioner.core.media_pipeline.netdisk import DownloadChain
+
+        chain = DownloadChain([dl])
+        monkeypatch.setattr(netdisk, "default_chain", lambda nd, method="auto", **kw: chain)
+        monkeypatch.setattr(TR, "default_chain", lambda nd, method="auto", **kw: chain)
+
+    @staticmethod
+    def _dl_cls():
+        from videocaptioner.core.media_pipeline.models import ErrorKind, PipelineError
+        from videocaptioner.core.media_pipeline.netdisk import Downloader
+
+        class _ClipDL(Downloader):
+            name = "clip-fake"
+
+            def __init__(self, fail_once=(), gates=None):
+                self.started = []
+                self.fail_once = set(fail_once)
+                self._failed = set()
+                self.gates = dict(gates or {})
+
+            def download(self, link, dest_dir, password=None, progress=None, cancel=lambda: False):
+                sid = link.share_id
+                self.started.append(sid)
+                if sid in self.fail_once and sid not in self._failed:
+                    self._failed.add(sid)
+                    raise PipelineError("模拟下载失败", ErrorKind.FAILED)
+                gate = self.gates.get(sid)
+                if gate is not None:
+                    gate.wait(timeout=8)
+                t = dest_dir / f"{sid}.txt"
+                t.write_text("x", encoding="utf-8")
+                return [t]
+
+        return _ClipDL
+
+    @staticmethod
+    def _new_page(tmp_path, with_dir=True):
+        _qapp()
+        from videocaptioner.ui.view.media_pipeline_interface import MediaPipelineInterface
+
+        page = MediaPipelineInterface()
+        page.resize(1180, 840)
+        if with_dir:
+            page.dir_edit.setText(str(tmp_path / "out"))
+        return page
+
+    @staticmethod
+    def _dispose(page):
+        try:
+            page.shutdown()
+            page.hide()
+            page.deleteLater()
+            _pump(0.15)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def test_switch_default_off_and_persists_restored(self, tmp_path, isolated_appdata, monkeypatch):
+        import json
+
+        self._fast(monkeypatch)
+        dl = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        try:
+            assert page.clipboard_check.text().startswith("自动读取剪贴板")
+            assert page.clipboard_check.isChecked() is False
+            assert "未开启" in page.clipboard_state_label.text()
+            # 关闭状态：复制链接不会开始任何任务，也不会往输入框填
+            cb.setText("https://pan.baidu.com/s/1OffState")
+            _pump(0.4)
+            assert dl.started == [] and page.table.rowCount() == 0
+            assert page.links_edit.toPlainText() == ""
+            # 打开开关 → 立即持久化到 ui_settings.json
+            page.clipboard_check.setChecked(True)
+            _pump(0.1)
+            assert "已开启" in page.clipboard_state_label.text()
+            cfg_path = isolated_appdata / "media_pipeline" / "ui_settings.json"
+            assert json.loads(cfg_path.read_text(encoding="utf-8"))["clipboard_auto"] is True
+        finally:
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+        # 重新打开页面：开关恢复为开（基线 = 当前剪贴板，不追溯旧内容）
+        page2 = self._new_page(tmp_path)
+        try:
+            assert page2.clipboard_check.isChecked() is True
+            assert "已开启" in page2.clipboard_state_label.text()
+            _pump(0.4)
+            assert dl.started == [] and page2.table.rowCount() == 0
+            page2.clipboard_check.setChecked(False)
+            _pump(0.05)
+            assert json.loads(cfg_path.read_text(encoding="utf-8"))["clipboard_auto"] is False
+        finally:
+            self._dispose(page2)
+
+    def test_enabling_does_not_process_old_clipboard_and_ignores_non_links(self, tmp_path, isolated_appdata, monkeypatch):
+        self._fast(monkeypatch)
+        dl = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("https://pan.baidu.com/s/1OldBeforeOn")
+        _pump(0.1)
+        page = self._new_page(tmp_path)
+        try:
+            page.clipboard_check.setChecked(True)
+            _pump(0.5)
+            assert dl.started == [] and page.table.rowCount() == 0  # 开启前的旧剪贴板不处理
+            # 普通文本 / 非网盘网址：忽略
+            cb.setText("随便一段文字 https://example.com/video/1")
+            _pump(0.4)
+            assert dl.started == [] and page.table.rowCount() == 0
+            assert page.links_edit.toPlainText() == ""
+            # 新的夸克链接（带提取码）→ 自动填入并开始
+            cb.setText("夸克资源 https://pan.quark.cn/s/newafteron 提取码：ab12")
+            ok = _pump(6, until=lambda: page.table.rowCount() == 1 and page.table.item(0, 1).text() == "已完成" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount())
+            assert dl.started == ["newafteron"]
+            assert "https://pan.quark.cn/s/newafteron?pwd=ab12" in page.links_edit.toPlainText()
+            assert page.table.item(0, 0).text() == "夸克网盘 newafteron"
+        finally:
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_background_clipboard_autostarts_and_success_not_repeated_across_restart(self, tmp_path, isolated_appdata, monkeypatch):
+        self._fast(monkeypatch)
+        dl = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        link = "https://pan.baidu.com/s/1BgDone001?pwd=ab12"
+        try:
+            page.show()
+            _pump(0.1)
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            page.hide()  # 窗口隐藏 = 软件在后台，不抢前台
+            _pump(0.05)
+            cb.setText(link)
+            ok = _pump(6, until=lambda: page.table.rowCount() == 1 and page.table.item(0, 1).text() == "已完成" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount())
+            assert dl.started == ["1BgDone001"]
+            from videocaptioner.core.media_pipeline import processed_links as P
+            from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+            assert P.is_processed(parse_links(link)[0]) is True
+            assert (isolated_appdata / "media_pipeline" / "processed_links.json").is_file()
+            # 再次复制同一条（已成功）→ 跳过，不重新开始
+            _pump(0.3)
+            cb.setText("")
+            _pump(0.06)
+            cb.setText(link)
+            _pump(0.5)
+            assert dl.started == ["1BgDone001"]
+            assert page.table.item(0, 1).text() == "已完成"  # 仍是上一批的结果
+        finally:
+            self._dispose(page)
+        # 重启（新页面实例，同一 APPDATA）：成功记录还在 → 再复制仍跳过
+        dl2 = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl2)
+        page2 = self._new_page(tmp_path)
+        try:
+            page2.clipboard_check.setChecked(True)
+            _pump(0.25)
+            cb.setText("")
+            _pump(0.06)
+            cb.setText(link)
+            _pump(0.5)
+            assert dl2.started == [] and page2.table.rowCount() == 0
+        finally:
+            self._dispose(page2)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_failed_link_is_not_marked_and_recopy_retries(self, tmp_path, isolated_appdata, monkeypatch):
+        self._fast(monkeypatch)
+        dl = self._dl_cls()(fail_once={"1FailThenOk"})
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        link = "https://pan.baidu.com/s/1FailThenOk"
+        try:
+            from videocaptioner.core.media_pipeline import processed_links as P
+            from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            cb.setText(link)
+            ok = _pump(6, until=lambda: page.table.rowCount() == 1 and page.table.item(0, 1).text() == "失败" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount())
+            assert P.is_processed(parse_links(link)[0]) is False  # 失败不记成功
+            assert dl.started == ["1FailThenOk"]
+            # 重新复制同一条（过了同文本窗口）→ 因为上次失败，允许重试
+            _pump(0.3)
+            cb.setText("")
+            _pump(0.06)
+            cb.setText(link)
+            ok = _pump(6, until=lambda: len(dl.started) == 2 and page.table.item(0, 1).text() == "已完成" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.item(0, 1).text())
+            assert P.is_processed(parse_links(link)[0]) is True
+        finally:
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_link_copied_while_running_queues_and_active_duplicate_ignored(self, tmp_path, isolated_appdata, monkeypatch):
+        import threading
+
+        self._fast(monkeypatch)
+        gate = threading.Event()
+        dl = self._dl_cls()(gates={"1GateRun": gate})
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        a = "https://pan.baidu.com/s/1GateRun"
+        b = "https://pan.quark.cn/s/quarkQueued1"
+        try:
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            cb.setText(a)
+            assert _pump(5, until=lambda: dl.started == ["1GateRun"]), dl.started
+            # 正在跑时再复制同一条 → 不重复排队
+            _pump(0.3)
+            cb.setText("")
+            _pump(0.06)
+            cb.setText(a)
+            _pump(0.3)
+            assert page._clipboard_pending == [] and dl.started == ["1GateRun"]
+            # 复制另一条新链接 → 排队，不立刻并行开始
+            cb.setText(b)
+            assert _pump(5, until=lambda: len(page._clipboard_pending) == 1), page._clipboard_pending
+            assert dl.started == ["1GateRun"]
+            assert "quarkQueued1" in page.links_edit.toPlainText()
+            assert "排队中 1 条" in page.clipboard_state_label.text()
+            gate.set()
+            ok = _pump(8, until=lambda: dl.started == ["1GateRun", "quarkQueued1"] and page.table.rowCount() == 1 and page.table.item(0, 1).text() == "已完成" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount(), page.table.item(0, 1).text() if page.table.rowCount() else None)
+            from videocaptioner.core.media_pipeline import processed_links as P
+            from videocaptioner.core.media_pipeline.link_parse import parse_links
+
+            assert P.is_processed(parse_links(a)[0]) and P.is_processed(parse_links(b)[0])
+            assert page._clipboard_pending == []
+            assert "quarkQueued1" in page.table.item(0, 0).text()
+        finally:
+            gate.set()
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_stop_clears_pending_queue_and_toggle_off_stops_monitoring(self, tmp_path, isolated_appdata, monkeypatch):
+        import threading
+
+        self._fast(monkeypatch)
+        gate = threading.Event()
+        dl = self._dl_cls()(gates={"1StopMe": gate})
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        try:
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            cb.setText("https://pan.baidu.com/s/1StopMe")
+            assert _pump(5, until=lambda: dl.started == ["1StopMe"]), dl.started
+            cb.setText("https://pan.baidu.com/s/1QueuedThenStop")
+            assert _pump(5, until=lambda: len(page._clipboard_pending) == 1)
+            page.on_stop()  # 用户点停止：清空尚未开始的剪贴板队列
+            assert page._clipboard_pending == []
+            gate.set()
+            ok = _pump(8, until=lambda: page.table.rowCount() == 1 and page.table.item(0, 1).text() in ("已取消", "失败") and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.item(0, 1).text())
+            _pump(0.3)
+            assert dl.started == ["1StopMe"]  # 被清掉的那条没有启动
+            # 关掉开关：之后复制新链接不再理会
+            page.clipboard_check.setChecked(False)
+            _pump(0.05)
+            cb.setText("https://pan.baidu.com/s/1AfterOff")
+            _pump(0.5)
+            assert dl.started == ["1StopMe"]
+            assert page.links_edit.toPlainText() == "" or "1AfterOff" not in page.links_edit.toPlainText()
+        finally:
+            gate.set()
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_no_dir_fills_editor_only_then_manual_start_works(self, tmp_path, isolated_appdata, monkeypatch):
+        self._fast(monkeypatch)
+        dl = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path, with_dir=False)
+        try:
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            cb.setText("https://pan.baidu.com/s/1NoDirYet")
+            assert _pump(3, until=lambda: "1NoDirYet" in page.links_edit.toPlainText()), page.links_edit.toPlainText()
+            _pump(0.2)
+            assert dl.started == [] and page.table.rowCount() == 0  # 没目录不自动开始
+            page.dir_edit.setText(str(tmp_path / "out"))
+            page.start_btn.click()  # 选好目录后手动开始，照常处理输入框里的链接
+            ok = _pump(6, until=lambda: page.table.rowCount() == 1 and page.table.item(0, 1).text() == "已完成" and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount())
+            assert dl.started == ["1NoDirYet"]
+        finally:
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)
+
+    def test_multiple_links_in_one_clipboard_start_together(self, tmp_path, isolated_appdata, monkeypatch):
+        self._fast(monkeypatch)
+        dl = self._dl_cls()()
+        self._patch_chain(monkeypatch, dl)
+        cb = _qapp().clipboard()
+        cb.setText("")
+        _pump(0.05)
+        page = self._new_page(tmp_path)
+        try:
+            page.clipboard_check.setChecked(True)
+            _pump(0.05)
+            cb.setText(
+                "链接: https://pan.baidu.com/s/1MultiAaa 提取码: ab12\n"
+                "https://pan.quark.cn/s/multiQuarkB"
+            )
+            ok = _pump(8, until=lambda: page.table.rowCount() == 2 and all(page.table.item(r, 1).text() == "已完成" for r in range(2)) and page.start_btn.isEnabled())
+            assert ok, (dl.started, page.table.rowCount())
+            assert sorted(dl.started) == ["1MultiAaa", "multiQuarkB"]
+            assert "1MultiAaa?pwd=ab12" in page.links_edit.toPlainText()
+            assert "multiQuarkB" in page.links_edit.toPlainText()
+        finally:
+            self._dispose(page)
+            cb.setText("")
+            _pump(0.05)

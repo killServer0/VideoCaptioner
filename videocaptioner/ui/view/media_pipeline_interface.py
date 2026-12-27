@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, Optional
+import time
+from typing import Dict, List, Optional
 
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -46,23 +48,35 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 
-from videocaptioner.core.media_pipeline.link_parse import parse_links
+from videocaptioner.core.media_pipeline.link_parse import ParsedLink, parse_links
 from videocaptioner.core.media_pipeline.models import (
     PipelineSettings,
     PipelineStatus,
 )
+from videocaptioner.core.media_pipeline.processed_links import (
+    is_processed,
+    link_key,
+    mark_processed,
+)
 from videocaptioner.core.media_pipeline.secrets import QUARK_COOKIE, protection_scheme, set_secret
 from videocaptioner.core.media_pipeline.tool_finder import tool_report
+from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.thread.media_pipeline_thread import MediaPipelineThread
+
+logger = setup_logger("media_pipeline.ui")
 
 DOWNLOAD_METHODS = [
     ("自动（推荐：官方CLI → 第三方 → 官方GUI）", "auto"),
     ("百度官方 CLI bdpan（OAuth）", "official"),
     ("第三方（百度 BaiduPCS-Go / 夸克 Cookie 接口）", "third_party"),
-    ("官方 GUI 回退（打开链接，手动下完点继续）", "official_gui"),
+    ("官方 GUI 回退（用浏览器打开链接，由你手动下载）", "official_gui"),
 ]
 
 COL_LINK, COL_STATUS, COL_PROGRESS, COL_MESSAGE = range(4)
+
+# 剪贴板自动处理：dataChanged 常连续触发多次 → 等一小段安静期再读；同一段文本在短窗口内只处理一次（允许之后重新复制同一条失败链接重试）
+CLIPBOARD_DEBOUNCE_MS = 300
+CLIPBOARD_SAME_TEXT_WINDOW_S = 1.5
 
 
 class QuarkCookieDialog(MessageBoxBase):
@@ -128,9 +142,18 @@ class MediaPipelineInterface(QWidget):
         self._thread: Optional[MediaPipelineThread] = None
         self._rows: Dict[str, int] = {}
         self._progress_bars: Dict[str, ProgressBar] = {}
+        # 本批次任务 id → 链接（任务结束时用它记「已成功处理」；结束时从表里移除 = 当前还在跑的键）
+        self._task_links: Dict[str, ParsedLink] = {}
+        # 当前批次还在跑时，剪贴板又来了新链接 → 排到这里，等本批结束后自动开始
+        self._clipboard_pending: List[ParsedLink] = []
+        self._clip_debounce: Optional[QTimer] = None
+        self._clipboard = None
+        self._last_clipboard_text = ""
+        self._last_clipboard_at = 0.0
         self._settings_saved = self._load_cfg()
         self._setup_ui()
         self._refresh_environment_hint()
+        self._init_clipboard_monitor()
 
     # ------------------------------------------------------------------ 页面自身小配置（独立 JSON，不动 settings.json 的全局 Config）
     @staticmethod
@@ -161,6 +184,7 @@ class MediaPipelineInterface(QWidget):
             "av1_cq": int(self.cq_spin.value()),
             "open_extract_dir": self.open_extract_check.isChecked(),
             "open_result_file": self.open_result_check.isChecked(),
+            "clipboard_auto": self.clipboard_check.isChecked(),
         }
         try:
             p = self._ui_settings_path()
@@ -250,6 +274,24 @@ class MediaPipelineInterface(QWidget):
         opt2.addWidget(self.cq_spin)
         root.addLayout(opt2)
 
+        # 剪贴板自动处理（可选开关，默认关）：开启后复制到新的百度/夸克链接会自动填入并开始
+        clip_row = QHBoxLayout()
+        clip_row.setSpacing(8)
+        self.clipboard_check = CheckBox("自动读取剪贴板：新复制了百度/夸克链接就自动开始处理", self)
+        self.clipboard_check.setChecked(bool(self._settings_saved.get("clipboard_auto", False)))
+        self.clipboard_check.setToolTip(
+            "开启后：在浏览器或其它程序里复制百度 / 夸克分享链接，本页会自动把新链接填进输入框并开始处理"
+            "（窗口在后台或最小化到托盘也生效，不会把窗口弹到前面）。\n"
+            "已经成功处理过的链接不会重复处理；失败或被取消的链接重新复制会再试。\n"
+            "上一批还没结束时新复制的链接会排队，等当前批次结束后自动开始。"
+        )
+        clip_row.addWidget(self.clipboard_check)
+        self.clipboard_state_label = CaptionLabel("", self)
+        self.clipboard_state_label.setWordWrap(False)
+        clip_row.addWidget(self.clipboard_state_label)
+        clip_row.addStretch()
+        root.addLayout(clip_row)
+
         # 按钮行
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -332,6 +374,131 @@ class MediaPipelineInterface(QWidget):
         self.help_dialog = PipelineHelpDialog(self)
         self.help_dialog.exec()
 
+    # ------------------------------------------------------------------ 剪贴板自动处理（可选开关，默认关）
+    def _init_clipboard_monitor(self) -> None:
+        self._clip_debounce = QTimer(self)
+        self._clip_debounce.setSingleShot(True)
+        self._clip_debounce.setInterval(CLIPBOARD_DEBOUNCE_MS)
+        self._clip_debounce.timeout.connect(self._poll_clipboard)
+        try:
+            self._clipboard = QApplication.clipboard()
+        except Exception:  # noqa: BLE001
+            self._clipboard = None
+        if self._clipboard is not None:
+            self._clipboard.dataChanged.connect(self._on_clipboard_changed)
+        self.clipboard_check.stateChanged.connect(self._on_clipboard_toggled)
+        # 启动时若上次开着监听：把「当前剪贴板」当基线，只处理之后新复制的，不追溯旧内容
+        self._last_clipboard_text = self._read_clipboard_text()
+        self._last_clipboard_at = time.monotonic()
+        self._update_clipboard_label()
+
+    def _read_clipboard_text(self) -> str:
+        cb = self._clipboard
+        if cb is None:
+            return ""
+        try:
+            return cb.text() or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _update_clipboard_label(self) -> None:
+        label = getattr(self, "clipboard_state_label", None)
+        if label is None:
+            return
+        if self.clipboard_check.isChecked():
+            text = "已开启：新复制的百度/夸克链接会自动填入并开始（后台也生效）；成功过的链接会跳过"
+            n = len(self._clipboard_pending)
+            if n:
+                text += f" · 排队中 {n} 条"
+        else:
+            text = "未开启（不会读取剪贴板）"
+        label.setText(text)
+
+    def _on_clipboard_toggled(self, *_args) -> None:
+        """用户切换「自动读取剪贴板」开关。"""
+        if not self.clipboard_check.isChecked():
+            if self._clip_debounce is not None:
+                self._clip_debounce.stop()
+            self._clipboard_pending.clear()
+            self._save_cfg()
+            self._update_clipboard_label()
+            return
+        # 开启：以当前剪贴板为基线，避免把开启前就在剪贴板里的旧链接当成新复制
+        self._last_clipboard_text = self._read_clipboard_text()
+        self._last_clipboard_at = time.monotonic()
+        self._save_cfg()
+        self._update_clipboard_label()
+
+    def _on_clipboard_changed(self) -> None:
+        """QClipboard.dataChanged：只有开关打开时才理会；延迟一点再读（防一次复制多次信号）。"""
+        if not self.clipboard_check.isChecked():
+            return
+        if self._clip_debounce is not None:
+            self._clip_debounce.start()
+
+    def _poll_clipboard(self) -> None:
+        if not self.clipboard_check.isChecked():
+            return
+        text = self._read_clipboard_text()
+        if not text or not text.strip():
+            return
+        now = time.monotonic()
+        if text == self._last_clipboard_text and (now - self._last_clipboard_at) < CLIPBOARD_SAME_TEXT_WINDOW_S:
+            return  # 同一次复制引发的重复事件
+        self._last_clipboard_text = text
+        self._last_clipboard_at = now
+        links = parse_links(text)
+        if not links:
+            return  # 复制的不是百度/夸克网盘链接：什么都不做
+        self._intake_clipboard_links(links)
+
+    def _active_link_keys(self) -> set:
+        """当前批次还在跑（未结束）的链接键。"""
+        return {link_key(ln) for ln in self._task_links.values()}
+
+    def _intake_clipboard_links(self, links: List[ParsedLink]) -> None:
+        """剪贴板里发现的新链接：过滤已成功/正在跑/已排队 → 立即开始或排队。"""
+        active = self._active_link_keys()
+        queued = {link_key(x) for x in self._clipboard_pending}
+        seen = set()
+        accepted: List[ParsedLink] = []
+        skipped_done: List[ParsedLink] = []
+        for ln in links:
+            key = link_key(ln)
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in active or key in queued:
+                continue
+            if is_processed(ln):
+                skipped_done.append(ln)
+                continue
+            accepted.append(ln)
+        if not accepted:
+            if skipped_done:
+                ids = "、".join(f"{x.netdisk.label} {x.share_id}" for x in skipped_done[:3])
+                logger.info("剪贴板链接已成功处理过，跳过：%s", ids)
+                InfoBar.info(title="", content=f"剪贴板里的链接之前已成功处理过，已跳过（{ids}）", parent=self, position=InfoBarPosition.TOP, duration=2600)
+            return
+        urls = "\n".join(x.canonical_url() for x in accepted)
+        if not self.dir_edit.text().strip():
+            # 没选保存目录：先填进输入框并提醒，不自动开始
+            self.links_edit.setPlainText(urls)
+            InfoBar.warning(title="", content="剪贴板发现网盘链接，但还没选择保存目录；请选好目录后点「开始处理」", parent=self, position=InfoBarPosition.TOP, duration=3500)
+            return
+        if self._is_running():
+            # 上一批还没结束：排队，等当前批次结束后自动开始
+            self._clipboard_pending.extend(accepted)
+            self.links_edit.setPlainText("\n".join(x.canonical_url() for x in self._clipboard_pending))
+            self._update_clipboard_label()
+            logger.info("剪贴板链接已排队（当前任务结束后自动开始）：%s", [x.share_id for x in accepted])
+            InfoBar.info(title="", content=f"剪贴板发现 {len(accepted)} 条新链接，已加入队列；当前任务结束后自动开始", parent=self, position=InfoBarPosition.TOP, duration=2800)
+            return
+        self.links_edit.setPlainText(urls)
+        logger.info("剪贴板发现网盘链接，自动开始处理：%s", [x.share_id for x in accepted])
+        InfoBar.info(title="", content=f"已从剪贴板读取 {len(accepted)} 条链接，自动开始处理", parent=self, position=InfoBarPosition.TOP, duration=2200)
+        self._begin_links(accepted)
+
 
     def _is_running(self) -> bool:
         return self._thread is not None and self._thread.is_running()
@@ -348,16 +515,23 @@ class MediaPipelineInterface(QWidget):
         if not self.dir_edit.text().strip():
             InfoBar.warning(title="", content="请先选择保存目录", parent=self, position=InfoBarPosition.TOP, duration=2500)
             return
+        self._begin_links(links)
+
+    def _begin_links(self, links: List[ParsedLink]) -> None:
+        """用给定链接开始一批任务（手动「开始处理」与剪贴板自动处理共用）。"""
         # 清掉上一轮已完成/失败的行，避免重复；保留仍在跑的（这里已确认没在跑）
         self.table.setRowCount(0)
         self._rows.clear()
         self._progress_bars.clear()
+        self._task_links.clear()
         settings = self._build_settings()
         self._save_cfg()
         self._thread = MediaPipelineThread(self)
         self._thread.event.connect(self._on_event)
         self._thread.passwordRequest.connect(self._on_password_request)
         tasks = self._thread.start_tasks(links, settings)
+        for t in tasks:
+            self._task_links[t.id] = t.link
         # 最多保留前 40 行在表格里，避免一次粘贴几百条把界面拖慢
         for t in tasks[:40]:
             row = self.table.rowCount()
@@ -397,9 +571,14 @@ class MediaPipelineInterface(QWidget):
         return s
 
     def on_stop(self) -> None:
+        had_pending = bool(self._clipboard_pending)
+        if had_pending:
+            self._clipboard_pending.clear()
+            self._update_clipboard_label()
         if self._thread is not None:
             self._thread.stop()
-            InfoBar.info(title="", content="正在停止（等待当前步骤结束）…", parent=self, position=InfoBarPosition.TOP, duration=1800)
+            content = "正在停止（等待当前步骤结束）…" + ("；尚未开始的剪贴板队列已清空" if had_pending else "")
+            InfoBar.info(title="", content=content, parent=self, position=InfoBarPosition.TOP, duration=1800)
 
     def on_clear(self) -> None:
         if self._is_running():
@@ -414,6 +593,27 @@ class MediaPipelineInterface(QWidget):
         etype = ev.get("type")
         tid = ev.get("id")
         row = self._rows.get(tid)
+        if etype == "task_done":
+            ok = ev.get("ok")
+            # 先结算链接：成功 → 写入「已成功处理」记录（剪贴板自动处理据此去重）；同时把它移出「还在跑」集合
+            link = self._task_links.pop(tid, None)
+            if ok and link is not None:
+                try:
+                    mark_processed(link)
+                except Exception:  # noqa: BLE001
+                    logger.exception("记录已成功处理的链接失败")
+            if row is not None:
+                if ok:
+                    msg = "完成"
+                elif ev.get("cancelled"):
+                    msg = "已取消"
+                else:
+                    msg = "失败：" + str(ev.get("error", ""))[:200]
+                self.table.setItem(row, COL_MESSAGE, QTableWidgetItem(msg))
+            # 全部结束恢复按钮 / 或开始剪贴板排队的下一批
+            QTimer.singleShot(50, self._after_done)
+            self.tasksChanged.emit()
+            return
         if row is None:
             return
         if etype == "task_update":
@@ -425,23 +625,34 @@ class MediaPipelineInterface(QWidget):
             self.table.setItem(row, COL_MESSAGE, QTableWidgetItem(str(ev.get("message", ""))))
         elif etype == "task_log":
             pass
-        elif etype == "task_done":
-            ok = ev.get("ok")
-            if ok:
-                msg = "完成"
-            elif ev.get("cancelled"):
-                msg = "已取消"
-            else:
-                msg = "失败：" + str(ev.get("error", ""))[:200]
-            self.table.setItem(row, COL_MESSAGE, QTableWidgetItem(msg))
-            # 全部结束恢复按钮
-            QTimer.singleShot(50, self._after_done)
         self.tasksChanged.emit()
 
     def _after_done(self) -> None:
-        if not self._is_running():
-            self.start_btn.setEnabled(True)
-            self.stop_btn.setEnabled(False)
+        if self._is_running():
+            return
+        # 剪贴板排队：去掉其间已成功处理过的 + 去重，然后自动开始下一批
+        pending = [ln for ln in self._clipboard_pending if not is_processed(ln)]
+        self._clipboard_pending.clear()
+        uniq: List[ParsedLink] = []
+        seen = set()
+        for ln in pending:
+            key = link_key(ln)
+            if key not in seen:
+                seen.add(key)
+                uniq.append(ln)
+        if uniq and self.clipboard_check.isChecked() and self.dir_edit.text().strip():
+            self.links_edit.setPlainText("\n".join(x.canonical_url() for x in uniq))
+            self._update_clipboard_label()
+            logger.info("剪贴板队列开始处理：%s", [x.share_id for x in uniq])
+            InfoBar.info(title="", content=f"继续处理剪贴板队列中的 {len(uniq)} 条链接", parent=self, position=InfoBarPosition.TOP, duration=2000)
+            self._begin_links(uniq)
+            return
+        if uniq:
+            # 队列里还有东西但现在不能自动开始（例如监听被关了 / 没有保存目录）：放回输入框留给用户手动点开始
+            self.links_edit.setPlainText("\n".join(x.canonical_url() for x in uniq))
+        self._update_clipboard_label()
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
 
     def _on_password_request(self, task_id: str, path: str, header_enc: bool, box: object) -> None:
         dlg = ArchivePasswordDialog(os.path.basename(path), self)
@@ -456,6 +667,9 @@ class MediaPipelineInterface(QWidget):
     def shutdown(self) -> None:
         """应用退出时停掉流水线（由主窗口托盘退出调用）。"""
         try:
+            if self._clip_debounce is not None:
+                self._clip_debounce.stop()
+            self._clipboard_pending.clear()
             if self._thread is not None:
                 self._thread.stop()
         except Exception:  # noqa: BLE001

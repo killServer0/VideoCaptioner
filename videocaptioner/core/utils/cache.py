@@ -42,6 +42,39 @@ _tts_cache = Cache(str(CACHE_PATH / "tts_audio"))
 _translate_cache = Cache(str(CACHE_PATH / "translate_results"))
 _version_state_cache = Cache(str(CACHE_PATH / "version_state"))
 
+# diskcache 的 SQLite 连接按线程持有；清理缓存目录前要先把连接关掉（否则 Windows 上目录被占用，
+# 无法移入回收站）。清理完成后用 `reopen_all_caches()` 在原对象上重新 __init__，
+# 这样已经捕获了 Cache 实例的 memoize 装饰器（如 core/llm/client.py）不会拿到失效对象。
+_CACHE_SPECS = (
+    ("llm_translation", _llm_cache, {}),
+    ("asr_results", _asr_cache, {"tag_index": True}),
+    ("tts_audio", _tts_cache, {}),
+    ("translate_results", _translate_cache, {}),
+    ("version_state", _version_state_cache, {}),
+)
+
+
+def close_all_caches() -> None:
+    """关闭当前线程持有的全部磁盘缓存连接（供「清除缓存」在移动目录前调用）。"""
+    for _name, cache, _kwargs in _CACHE_SPECS:
+        try:
+            cache.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def reopen_all_caches() -> None:
+    """在清理掉缓存目录后重建数据库（对象原地重置，保持所有已捕获引用可用）。"""
+    for name, cache, kwargs in _CACHE_SPECS:
+        try:
+            cache.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cache.__init__(str(CACHE_PATH / name), **kwargs)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def get_llm_cache() -> Cache:
     """Get LLM translation cache instance."""

@@ -1,5 +1,5 @@
 
-from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QFileDialog, QLabel, QWidget
 from qfluentwidgets import (
@@ -49,13 +49,23 @@ from videocaptioner.core.llm.public_service import (
     default_usage_store,
     is_default_public_endpoint,
 )
-from videocaptioner.core.utils.cache import disable_cache, enable_cache
+from videocaptioner.core.utils.cache import (
+    close_all_caches,
+    disable_cache,
+    enable_cache,
+    reopen_all_caches,
+)
+from videocaptioner.core.utils.cache_cleanup import format_size, scan_cache
+from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.components.CacheCleanupDialog import CacheCleanupDialog
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
 from videocaptioner.ui.components.OldDayChannelInfoCard import OldDayChannelInfoCard
 from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
+
+logger = setup_logger("setting_interface")
 
 
 class SettingInterface(ScrollArea):
@@ -78,6 +88,11 @@ class SettingInterface(ScrollArea):
         self.__initLayout()
         # 连接信号和槽
         self.__connectSignalToSlot()
+        # 缓存统计涉及扫描临时目录，延后到事件循环里做，避免拖慢设置页打开
+        self._cache_refresh_timer = QTimer(self)
+        self._cache_refresh_timer.setSingleShot(True)
+        self._cache_refresh_timer.timeout.connect(self._refresh_cache_summary)
+        self._cache_refresh_timer.start(120)
 
     def __initGroups(self):
         """初始化所有设置组"""
@@ -211,6 +226,19 @@ class SettingInterface(ScrollArea):
             cfg.use_asr_cache,
             self.saveGroup,
         )
+        self.cacheCleanupCard = PushSettingCard(
+            self.tr("清除缓存"),
+            FIF.BROOM,
+            self.tr("清除缓存"),
+            self.tr("正在统计各盘符残留缓存…"),
+            self.saveGroup,
+        )
+        self.cacheCleanupCard.setToolTip(
+            self.tr(
+                "统计应用缓存、旧更新包、系统临时目录里的本软件残留，按盘符汇总；"
+                "可安全清理的部分会移入回收站；正在使用/写入的会自动跳过。"
+            )
+        )
         self.themeCard = OptionsSettingCard(
             cfg.themeMode,
             FIF.BRUSH,
@@ -297,6 +325,7 @@ class SettingInterface(ScrollArea):
         self.saveGroup.addSettingCard(self.savePathCard)
         self.saveGroup.addSettingCard(self.cacheEnabledCard)
         self.saveGroup.addSettingCard(self.useAsrCacheCard)
+        self.saveGroup.addSettingCard(self.cacheCleanupCard)
 
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.themeColorCard)
@@ -847,6 +876,7 @@ class SettingInterface(ScrollArea):
 
         # 保存路径
         self.savePathCard.clicked.connect(self.__onsavePathCardClicked)
+        self.cacheCleanupCard.clicked.connect(self._on_cache_cleanup_clicked)
 
         # 字幕样式修改跳转
         self.subtitleStyleCard.linkButton.clicked.connect(
@@ -926,6 +956,130 @@ class SettingInterface(ScrollArea):
                 duration=INFOBAR_DURATION_WARNING,
                 parent=self,
             )
+
+    # ------------------------------------------------------------------ 缓存统计与清理
+    def _cache_busy_state(self) -> tuple:
+        """(会占用缓存的运行中任务说明, 是否正在更新)。更新不占用应用缓存，单独标记。"""
+        reasons = []
+        try:
+            host = self.window()
+        except Exception:  # noqa: BLE001
+            host = None
+        if host is not None and host is not self:
+            try:
+                probe = getattr(host, "_any_processing_running", None)
+                if callable(probe) and probe():
+                    reasons.append("批量处理/自动批量任务运行中")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                page = getattr(host, "mediaPipelineInterface", None)
+                if page is not None and getattr(page, "_is_running", lambda: False)():
+                    reasons.append("网盘流水线任务运行中")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                home = getattr(host, "homeInterface", None)
+                if getattr(home, "_single_job_id", None):
+                    reasons.append("单文件处理任务运行中")
+                # 单文件流程之外的字幕优化/重译、合成、URL 下载线程也可能在用缓存
+                aux_running = False
+                for iface_name, thread_names in (
+                    ("task_creation_interface", ("video_download_thread",)),
+                    ("transcription_interface", ("transcript_thread",)),
+                    (
+                        "subtitle_optimization_interface",
+                        ("subtitle_optimization_thread", "_retranslate_thread", "_summary_thread"),
+                    ),
+                    ("video_synthesis_interface", ("video_synthesis_thread",)),
+                ):
+                    iface = getattr(home, iface_name, None)
+                    for attr in thread_names:
+                        thread = getattr(iface, attr, None)
+                        try:
+                            if thread is not None and thread.isRunning():
+                                aux_running = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if aux_running:
+                        break
+                if aux_running:
+                    reasons.append("字幕/合成/下载任务运行中")
+            except Exception:  # noqa: BLE001
+                pass
+
+        updating = False
+        try:
+            from videocaptioner.core.update import updater as U
+
+            updating = bool(U.is_downloading_update() or U.update_helper_pids())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            for widget in QApplication.topLevelWidgets():
+                if getattr(widget, "_updated", None) is True or not hasattr(widget, "report_busy"):
+                    continue
+                try:
+                    title = str(widget.windowTitle())
+                except Exception:  # noqa: BLE001
+                    continue
+                if title != "发现新版本":
+                    continue
+                busy, _detail = widget.report_busy()
+                if busy:
+                    updating = True
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        return reasons, updating
+
+    def _format_cache_summary(self, report) -> str:
+        if not report.items:
+            return self.tr("未发现残留缓存")
+        parts = []
+        for drive, summary in report.drive_summaries().items():
+            text = f"{drive} {format_size(summary.total_bytes)}（可清理 {format_size(summary.clearable_bytes)}"
+            if summary.protected_bytes:
+                text += f"，占用中 {format_size(summary.protected_bytes)}"
+            text += "）"
+            parts.append(text)
+        return " · ".join(parts)
+
+    def _refresh_cache_summary(self) -> None:
+        """扫描各盘符缓存并更新「清除缓存」卡片的统计文字（只读）。"""
+        card = getattr(self, "cacheCleanupCard", None)
+        if card is None:
+            return
+        try:
+            reasons, updating = self._cache_busy_state()
+            report = scan_cache(busy_reasons=reasons, updating=updating)
+            card.setContent(self._format_cache_summary(report))
+        except Exception:  # noqa: BLE001
+            logger.exception("统计缓存失败")
+            card.setContent(self.tr("统计缓存失败，点右侧按钮可重试"))
+
+    def _on_cache_cleanup_clicked(self) -> None:
+        """打开「清除缓存」对话框；关闭后刷新卡片上的统计。"""
+        try:
+            dlg = CacheCleanupDialog(
+                self,
+                state_provider=self._cache_busy_state,
+                cache_hooks=(close_all_caches, reopen_all_caches),
+            )
+            dlg.exec()
+        except Exception:  # noqa: BLE001
+            logger.exception("打开清除缓存对话框失败")
+            InfoBar.error(
+                title=self.tr("清除缓存"),
+                content=self.tr("打开清除缓存窗口失败，请查看日志"),
+                duration=INFOBAR_DURATION_ERROR,
+                parent=self,
+            )
+        finally:
+            self._refresh_cache_summary()
 
     def checkLLMConnection(self):
         """检查 LLM 连接"""
