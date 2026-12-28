@@ -319,6 +319,15 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
   - `ui/main.py` 启动时写诊断横幅（版本/OS/Python、内存、处理开关、依赖；GPU/工具/磁盘由后台线程补写，不拖慢启动）并安装 `threading.excepthook`（原 `sys.excepthook` 保留并链式调用原钩子）。
 - **UI**：复选框文字极简「附上当天的日志」，下方一行小字说明「默认附带：今天的运行日志 + 诊断信息……自动隐藏路径里的用户名、密钥等隐私内容。不想附带可取消勾选，下次仍会默认勾选。」提交中禁用，失败后恢复并可重试；提交阶段（收集日志→上传→提交）在后台线程，界面显示进度文案。
 - **测试**：新增 `tests/test_r31_feedback_log.py`（26 项：日志格式/共享 handler/print 捕获/脱敏、当天提取与堆栈续行、路径脱敏、诊断、zip/inline 往返、本地假 GitHub 的 git data API 上传成功/追加/失败、正文拼装、UI 默认勾选/取消不记忆/取消后无日志无上传/上传失败降级内嵌/无日志仍可提交/提交失败恢复控件/超长降级截断/诊断路径脱敏）。r29+r30+r31 反馈套件 68 passed；r29/r30 autouse 夹具补上 `LOG_PATH` 隔离与 r31 的本地假服务器守卫（测试绝不读开发机真实日志、绝不上传真实仓库）。
+- **GitHub 连接失败后的免 VPN「公共只读镜像通道」补救**（`core/github_channels.py` 新增；`core/update/updater.py`、`core/feedback.py` 接入）：
+  - 背景：VPN/代理节点失效时直连 `api.github.com`、`github.com` 全部 TLS 失败，原来「检查更新」的 API→Releases 网页两条通道都走不通；issue 的 gh 登录/提交也同样失败。
+  - **检查更新**：`fetch_latest_update` 在直连 API → 直连 Releases 网页都失败后，改走公共只读镜像（`gh-proxy.com`、`gh-proxy.org`，`前缀 + API URL` 取 latest release JSON）。对镜像返回的 `(tag, 选中资产名, 大小, sha256 digest)` 指纹做交叉校验：两个镜像一致才立即采信；只成功一个时记 WARNING 后使用；两个镜像互相矛盾则拒绝并报错。直连可用时永远优先直连、不碰镜像。
+  - **下载更新包**：`download_update` 直连 GitHub 资产 URL 遇到网络类失败（URLError/超时/连接重置/5xx 流中断等）后，依次尝试 `gh-proxy.com` → `gh-proxy.org` → `ghproxy.net` 的「前缀 + 官方资产 URL」；进度提示写明改用了哪个镜像；最后的 sha256/大小/HTML 校验规则不变。**直连若已返回内容但校验失败（ValueError）立即报错、不换源**（避免用镜像掩盖损坏/篡改）；镜像自身返回坏内容则换下一个镜像；镜像全部失败时报聚合原因。非 github.com 资产 URL（本地测试服务器等）行为不变。
+  - **gh CLI 下载**（反馈功能首次准备 gh 时）：`fetch_gh_release` 直连匿名 API 失败后尝试镜像 API；`download_and_install_gh` 直连官方 zip 失败后尝试镜像（匿名、不带任何用户 token），SHA-256 校验不变（`cli/cli` 的 release 同样经 `gh-proxy.com` 实测可用）。
+  - **issue 提交本身仍直连 GitHub（安全边界）**：登录、创建 issue、上传附件都要带用户的 GitHub 令牌；公共镜像/加速站是第三方中转，软件不会把令牌发给它们。`explain_gh_error` 的网络失败文案会提示：镜像只用于检查更新和下载，提交 issue 需可用的 VPN/代理或稍后重试。
+  - **可配置**：`VIDEOCAPTIONER_GITHUB_MIRRORS="https://host1/,https://host2/"`（自定义前缀，排在内置之前）；`VIDEOCAPTIONER_DISABLE_GITHUB_MIRRORS=1`（关闭镜像回退，仅直连）。
+  - **实测证据**（`_work\r31_log\probe_channels_out.txt` / `probe_channels2_out.txt` / `probe_mirror_live_out.txt`）：直连 TLS 全挂时 `gh-proxy.com`、`gh-proxy.org`、`ghproxy.net`、`cdn.jsdelivr.net`、`raw.githack.com`、`gitclone.com` 可达，`ghfast.top`/`kkgithub.com`/`raw.gitmirror.com` 等不可达未收录；`gh-proxy.com` 的 API JSON 返回 r30 的完整资产表与 digest。进程内模拟「直连一律 URLError」后：`fetch_latest_update("1.4.2-r29")` 经 gh-proxy.com + gh-proxy.org 交叉校验拿到 r30（1.2s）；`download_update` 经 gh-proxy.com 下载真实 GitHub Release 资产（gh CLI checksums.txt 1971B）sha256 与直连一致；`fetch_gh_release` 经 gh-proxy.com 拿到 gh 2.108.0 资产信息（0.7s）。
+  - **镜像通道的 git 只读能力**：实测 `git ls-remote https://gh-proxy.com/https://github.com/<repo>.git` 与 `https://ghproxy.net/https://github.com/<repo>.git` 均可用；但 `git push`/PR 需要带凭据，不经过第三方镜像（本轮 PR 是直连 GitHub 恢复后直接完成的）。
 - 版本 bump 到 1.4.2-r31。
 
 ### r30: 修复 r29 反馈功能的两个实测缺陷（点击卡顿 / GitHub 登录没被记住）（2026-12-28）
