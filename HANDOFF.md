@@ -529,6 +529,59 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 合并后最终全量回归（master `9b4feb1`）：**763 passed / 0 failed**，200.59 s，EXIT 0（`_work\r28_full_regression_final.txt`）；ruff 全通过。
 - 原始记录：`_work\r28_full_regression.txt`、`_work\r28_full_regression_final.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
+### 13.9e r31：软件内反馈默认附上当天日志（可逐次取消）+ 日志可诊断性增强 + GitHub 连不上时的免 VPN 公共只读镜像回退（2026-12-28 13:10 +08 发布完成）
+
+用户需求一：软件内登录 GitHub 后提交 issue 的表单增加一个勾选框——**默认勾选**，提交时自动附带「当天的 log 文件」；可手动取消，取消只对本次生效、不记住，下次仍默认勾选；描述尽量简单易懂；同时日志本身要能保存足够必要信息，尽量对任何 bug 的排查都有帮助。
+用户需求二：VPN 连不上 GitHub 时检查更新和 issue 功能都会失败——能否用免 VPN 的公共渠道作为直连失败后的补救；把它一并放进 r31，并看能否用这些渠道完成 PR。
+
+**A. 反馈界面与当天日志（`ui/components/FeedbackDialog.py`、`core/feedback_log.py`）**
+- 正文框下方新增 `CheckBox`「**附上当天的日志**」（`feedbackAttachLogCheckBox`），每次构造默认 `setChecked(True)`；不写 state/config，取消只影响本次。下方小字说明默认附带的内容、隐私脱敏、下次仍默认勾选；提交中禁用、失败恢复并可重试。
+- `_SendWorker` 后台线程：收集日志+诊断 →（有 token 才压 zip 并）上传 → 渲染正文 → `gh issue create`；`progress` 信号在结果区显示阶段。
+- `extract_day_log`：按行首 `YYYY-MM-DD HH:MM:SS.mmm -` 归属；异常堆栈续行（缩进/Traceback/XxxError）跟随记录；无时间戳旧行不纳入。`collect_log_snapshot` 统计当天条数/各级别数量，超 40 万字符保留头尾并注明，**先截断再脱敏**（10MB 当天日志 0.32s，初版 4.59s）。
+- 脱敏：`redact_log_text`（sk-/ghp_/gho_/github_pat_/Bearer/Basic/整行 Cookie/URL 查询参数/kv·JSON 密码令牌，带关键字预检）+ `mask_paths_and_identifiers`（合并 6 条规则单遍：`C:\\Users\\<name>`→`C:\\Users\\<user>`，其它盘绝对路径→`D:\\<path>\\<末段文件名>`，UNC/邮箱/手机号→占位符）；诊断值同样脱敏。**不附带** `llm_requests.jsonl`、settings、凭据。
+- 诊断 `collect_diagnostics()`：版本、运行方式、Python/Qt、OS build、架构、CPU、内存、GPU（名称/显存/驱动）、界面主题/语言/缩放、ffmpeg/ffprobe/7z 路径与版本、关键依赖、处理开关、各盘剩余、数据目录可写、日志文件状态（本机实测 ~1.4s）。
+- issue 正文：用户正文 → `---` + 环境三行 → `### 附带的日志与诊断信息`（日期/记录统计 + `<details>` 诊断折叠 + 日志）。附件 zip（`log-<day>.txt` + `diagnostics.txt`）用 git data API（blobs/trees/commits/refs，`force: False`）提交到本仓库 `feedback-attachments` 分支并给 raw 链接；无令牌/无权限/失败 → `<details>` 内嵌 gzip+base64；整篇仍 >64,000 字符 → `truncate_for_inline` 头尾保留纯文本并注明。失败均不阻塞提交。当天无日志仍可提交并说明。
+
+**B. 日志系统（`core/utils/logger.py`、`ui/main.py`）**
+- 所有级别（含原先无时间戳的 INFO）统一 `YYYY-MM-DD HH:MM:SS.mmm - 模块名 - LEVEL - 内容`；全进程按路径共享**一个** `RotatingFileHandler`（10MB×5）；`_RedactingFormatter` 写盘/控制台前统一脱敏；默认日志路径调用时解析 `config.LOG_PATH`。
+- `install_output_capture`：`print`/stderr → 整行转 logger（`VideoCaptioner.stdout/.stderr`），窗口版不再丢；`restore_output_capture` 可还原。
+- 启动横幅：版本/frozen/pid/Python/系统 + 轻量诊断；GPU/外部工具/磁盘由守护线程 `startup-diag` 后台补写。`threading.excepthook` 记录未捕获线程异常；`sys.excepthook` 保留并脱敏、链式调用原钩子。
+
+**C. 免 VPN 公共只读镜像通道（新增 `core/github_channels.py`；`core/update/updater.py`、`core/feedback.py` 接入）**
+- **可用性实测（直连 TLS 全失败时段）**：`gh-proxy.com`、`gh-proxy.org`、`ghproxy.net`、`cdn.jsdelivr.net`、`raw.githack.com`、`gitclone.com`、gitee/gitcode/cnb 可达；`ghfast.top`、`kkgithub.com`、`bgithub.xyz`、`githubfast.com`、`hub/raw.gitmirror.com`、`api.allorigins.win`、`r.jina.ai`、`corsproxy.io`（要 key）、`ghproxy.imciel.com`（403）、`gitproxy.click` 等不可用/不支持，未收录。`gh-proxy.com` 支持 API 只读 JSON、Release 资产（实测 Range 0-99→206，Content-Range `bytes 0-99/212626422`，MZ 头）、git ls-remote。
+- **检查更新**：`fetch_latest_update` 直连 API →（r21）直连 Releases 网页都失败后，调用 `_fetch_release_via_mirrors`：内置 API 通道 `gh-proxy.com` → `gh-proxy.org`（`前缀 + https://api.github.com/repos/.../releases/latest`）。`_release_fingerprint=(tag, 选中资产名, 大小, sha256 digest)`：两个镜像指纹一致才立即采信；只一个成功记 WARNING 使用；两个不一致抛「版本信息不一致，已拒绝使用」。直连 API 成功不碰网页/镜像；直连网页成功不碰镜像。返回的 `asset_url` 仍记录官方 github.com 地址。
+- **下载更新包**：`download_update` 直连资产 URL 遇网络类失败（URLError/超时/连接重置/流中断等）后按 `gh-proxy.com` → `gh-proxy.org` → `ghproxy.net` 重试（`replace(info, asset_url=前缀+官方URL)`），进度回调提示「改用公共镜像通道 X」。SHA-256/大小/HTML 校验沿用；直连返回内容但校验失败（ValueError）立即抛出不换源；镜像自身坏内容换下一镜像；全部失败聚合原因；非官方 URL 保持旧异常行为；`_DOWNLOADING_COUNT` finally 复位。
+- **gh CLI 匿名下载**：`fetch_gh_release` 直连 api 失败/非 200 → 镜像 API；`download_and_install_gh` 直连官方 zip 失败/非 200 → 镜像 zip；均只发匿名 GET，不带用户 token，SHA-256 校验不变。
+- **安全边界**：登录、创建 issue、上传日志附件携带用户 GitHub 令牌，**不经过第三方公共镜像**；`explain_gh_error` 网络文案明确提示镜像只用于检查更新/下载，提交需 VPN/可信代理或稍后重试。环境变量 `VIDEOCAPTIONER_GITHUB_MIRRORS`（自定义前缀优先）、`VIDEOCAPTIONER_DISABLE_GITHUB_MIRRORS=1`（只用直连）。
+- **真实网络探针**（`_work\\r31_log\\probe_mirror_live_out.txt`，进程内把非镜像 URL 的 `urlopen`/`requests.get` 全部模拟成失败，只放行镜像前缀真实联网）：`fetch_latest_update("1.4.2-r29")` → 1.2s 经 gh-proxy.com + gh-proxy.org 交叉校验一致拿到 `v1.4.2-r30`（size 212626422、sha acdf03b2…）；`download_update` 经 gh-proxy.com 下载真实 GitHub Release 资产 `gh_2.108.0_checksums.txt`（1971B，直连被阻断）sha256 与直连一致；`fetch_gh_release` 0.7s 经 gh-proxy.com 拿到 gh 2.108.0（windows_amd64.zip 15420133 B、sha fbf16c54…）。
+- **git/PR 经由渠道的能力**：`git ls-remote https://gh-proxy.com/https://github.com/killServer0/VideoCaptioner.git refs/heads/feat/r31-feedback-log` 在推送后返回与直连一致的最新提交 `377810a3…`（ghproxy.net 的 git 端点当时可用但后续偶发 TLS EOF）。**写入 PR 需要令牌，未将令牌交给第三方镜像**；本轮直连 GitHub 于约 12:51 恢复（Clash 原节点恢复；诊断时临时切过的节点已恢复为 `🇯🇵 日本S02 | IEPL`），PR #45 及 Release 是直连完成。
+
+**D. 测试与隔离**
+- 新增 `tests/test_r31_feedback_log.py` 26 项（日志格式/共享 handler/print 捕获/脱敏、当天提取与堆栈续行、路径脱敏、诊断、zip/inline 往返、本地假 GitHub git data API 建分支/追加/失败、正文拼装、UI 默认勾选/取消不记忆/取消不读日志不上传/上传失败内嵌/无日志可交/失败恢复/超长降级/诊断路径脱敏）。
+- 新增 `tests/test_r31_github_channels.py` 26 项（通道清单/自定义/禁用/URL 判定；镜像元数据交叉校验一致、单镜像、第一挂第二成、不一致拒绝、全挂聚合、禁用不触达、直连优先；下载回退顺序、直连校验失败不换源、镜像坏内容换下一个、全挂、非官方 URL 旧行为、真实下载函数经本地假镜像 probe→分片→校验；gh CLI release/zip 镜像回退、全挂、本地假服务器不触达、网络文案）。
+- 测试隔离：r29 `opened_urls` 与 r30 `_fresh_feedback_state` 夹具将 `LOG_PATH` 指向临时目录（否则默认勾选会读开发机真实日志）；r31 的 `_no_real_network` 把 `fblog._api_base` 默认指到 `http://127.0.0.1:9`；上传/镜像测试只用本地假服务或进程内 fake。
+- 结果：反馈四套件（r29+r30+r31 log+r31 channels）**97 passed**；r31 channels + r31 log + r19 + r21 + r23 **120 passed**；全量回归 **860 passed / 0 failed / 0 skipped**，250.04s，EXIT 0（43 模块，`_work\\r31_log\\full_regression.txt`；上一轮因真实网络跳过的 `test_r23_fast_download.py` 本轮也通过）；`ruff check videocaptioner tests` 全通过。
+
+**E. 端到端探针与截图**
+- `_work\\r31_log\\probe_ui_e2e.py`（假 gh 独立进程 + 本地假 GitHub，offscreen 真 MainWindow）：默认提交 issue #321 正文含诊断折叠区与附件链接；假 GitHub 收 1 个 blob，zip 内当天日志含今日 ERROR 堆栈、不含昨日、密钥/路径脱敏；第二次打开仍默认勾选，取消后提交无日志块无上传（blob 仍 1）；第三次打开又默认勾选；state.json 仅 `{"mode":"github","login":"TestOcto"}`。日志 `probe_ui_e2e_log_final.txt`。
+- 截图 `_work\\r31_log\\shots\\`：`01_compose_checkbox_default_checked.png`、`02_compose_submitted_with_log.png`、`03_compose_unchecked.png`、`04_compose_submitted_without_log.png`、`05_compose_reopened_default_checked.png`。
+- `_work\\r31_log\\probe_reallog.py`：用户真实 `app.log` 只读副本（482KB/7339 行，r29 旧格式）→ 当天提取 0 条（旧格式无日期行不附带）；昨日 954 条带日期行一条未混入。
+
+**F. 冻结包（重建后 `_work\\r31_build`，已复制 `artifacts\\`）**
+- `videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r31`；ProductVersion `1.4.2-r31` / FileVersion `1.4.2.31`；PYZ 含 `feedback_log`、`github_channels`、`utils.logger`、`FeedbackDialog`、`feedback`、`update.updater`。
+- 隔离 APPDATA + offscreen 冒烟：14s 存活；`logs/app.log` 19 行全部带毫秒时间戳，含启动横幅/版本/诊断（内存/依赖/界面/处理开关/目录/GPU/工具/磁盘）。证据 `_work\\r31_log\\frozen_verify_r31.json`、`smoke_appdata\\logs\\app.log`。
+- 资产（API digest 与本地 SHA-256 一致）：
+  - `VideoCaptioner-Setup-win64-1.4.2-r31.exe` 212,703,942 B `41719cec555bb681dec5149229e8bd665e810b6889cb62f2fed86b27dd00e6de`
+  - `VideoCaptioner-1.4.2-r31-windows-x64.zip` 289,916,003 B `4314cec7c67852f0b4e174c5d280db4e5d608dc60a443393b900064398d31a82`
+
+**G. 发布记录（2026-12-28 13:10 +08）**
+- 分支 `feat/r31-feedback-log`：提交 `fe2d327`（日志功能）→ `377810a`（镜像通道）→ PR **#45** https://github.com/killServer0/VideoCaptioner/pull/45 （MERGED）→ merge `472e46bceb5fe1ed4bf45bc38edb1b1d72f73ed2`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪 `artifacts/`。
+- Release `v1.4.2-r31`（id `500382006`，tag `v1.4.2-r31` → `472e46b`，published `2026-12-28T05:10:12Z`）两个资产 uploaded，API digest/大小与本地一致；快照 `_work\\r31_release_final.json`，说明 `_work\\r31_release_notes.md`。
+- 更新器实测（源码，发布后）：直连 `fetch_latest_update("1.4.2-r30")` → `UpdateInfo(version='1.4.2-r31', asset=Setup…, size=212703942, sha=41719cec…)`；`"1.4.2-r31"` → 已是最新版本。把直连 `urlopen` 全部模拟失败、仅放行镜像后，同样得到 r31（sha 一致）与「已是最新版本（1.4.2-r31）」——即发布后的新版本可纯镜像发现。
+- 真机 `D:\\VideoCaptioner\\VideoCaptioner.exe`（用户运行中的 r29）未被本次发布触碰；未做 r29→r31 应用内升级实测。
+- 原始记录：`_work\\r31_log\\`（probe_channels*、probe_mirror_live*、tests_*、build_*、full_regression.txt、runner_*、frozen_verify_r31.json）、`_work\\r31_release_*`、`_work\\r31_pr_body.md`。
+- docs 分支/PR：见 HANDOFF 本文件所在 PR（r31 文档记录）。
+
 ### 13.9d r30 同版本补丁：标题栏问号图标改小（2026-12-28 02:08 +08）
 
 用户反馈 r29/r30 的右上角 `?` 太大不美观，要求改小并「合并进 r30 的更新」。只改字形大小，版号仍为 1.4.2-r30，同名 Release 资产已替换。
