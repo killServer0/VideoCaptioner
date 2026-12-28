@@ -463,7 +463,11 @@ def explain_gh_error(text: str) -> str:
     if "authentication" in low or "not logged" in low or "gh auth login" in low or "401" in low:
         return "GitHub 登录已失效：请点「退出 GitHub 登录」后再重新登录。"
     if any(k in low for k in ("could not resolve", "no such host", "timeout", "timed out", "connection", "dial tcp", "eof")):
-        return f"网络不通，提交失败：{raw[:200]}"
+        return (
+            f"网络不通，提交失败：{raw[:200]}"
+            "（登录与提交 issue 必须能访问 GitHub：请开启可用的 VPN/代理，或稍后重试；"
+            "免 VPN 的公共镜像只用于检查更新和下载，不能代替带账号凭据的提交。）"
+        )
     if raw:
         return f"提交失败：{raw[:300]}"
     return "提交失败（没有拿到 GitHub 的回复）"
@@ -529,30 +533,69 @@ def pick_gh_asset(assets: list[dict], system: str = "", machine: str = "") -> Op
 
 
 def fetch_gh_release(session=None, timeout: float = 20.0) -> GhRelease:
-    """查 GitHub CLI 最新 release（匿名即可，不消耗用户额度）。"""
+    """查 GitHub CLI 最新 release（匿名即可，不消耗用户额度）。
+
+    r31：直连 api.github.com 失败（超时/连接错误/非 200）时，依次尝试公共只读镜像通道
+    （``前缀 + https://api.github.com/...``）。只发匿名 GET，不带任何用户令牌。
+    """
     import requests
+
+    from videocaptioner.core import github_channels as ghch
 
     own = session is None
     sess = session or requests.Session()
+    direct_url = f"{GITHUB_API}/repos/{GH_CLI_REPO}/releases/latest"
+    candidates = [("GitHub 直连", direct_url)]
+    if ghch.is_official_api_url(direct_url):
+        candidates += [(m.name, ghch.mirror_url(m.prefix, direct_url)) for m in ghch.api_mirrors()]
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "VideoCaptioner-feedback"}
+    errors: list = []
+    last_exc: Optional[Exception] = None
+    last_message = ""
     try:
-        resp = sess.get(
-            f"{GITHUB_API}/repos/{GH_CLI_REPO}/releases/latest",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "VideoCaptioner-feedback"},
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"查询 GitHub CLI 版本失败（HTTP {resp.status_code}）")
-        data = resp.json()
-        asset = pick_gh_asset(list(data.get("assets") or []))
-        if asset is None:
-            raise RuntimeError("GitHub CLI 没有适合本机系统的安装包")
-        return GhRelease(
-            version=str(data.get("tag_name") or "").lstrip("v"),
-            asset_name=str(asset.get("name") or ""),
-            asset_url=str(asset.get("browser_download_url") or ""),
-            sha256=_asset_sha256(asset),
-            size=int(asset.get("size") or 0),
-        )
+        for idx, (label, url) in enumerate(candidates):
+            resp = None
+            try:
+                resp = sess.get(url, headers=headers, timeout=timeout)
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status != 200:
+                    last_exc = None
+                    last_message = f"查询 GitHub CLI 版本失败（HTTP {status}）"
+                    errors.append(f"{label}: {last_message}")
+                    logger.warning("通过 %s 查询 GitHub CLI 版本失败：HTTP %s", label, status)
+                    continue
+                data = resp.json()
+                asset = pick_gh_asset(list(data.get("assets") or []))
+                if asset is None:
+                    last_exc = None
+                    last_message = "GitHub CLI 没有适合本机系统的安装包"
+                    errors.append(f"{label}: {last_message}")
+                    continue
+                if idx > 0:
+                    logger.info("已通过公共镜像通道 %s 查询 GitHub CLI 版本：%s", label, data.get("tag_name"))
+                return GhRelease(
+                    version=str(data.get("tag_name") or "").lstrip("v"),
+                    asset_name=str(asset.get("name") or ""),
+                    asset_url=str(asset.get("browser_download_url") or ""),
+                    sha256=_asset_sha256(asset),
+                    size=int(asset.get("size") or 0),
+                )
+            except Exception as exc:  # noqa: BLE001 - 单通道失败继续下一个
+                last_exc = exc
+                last_message = f"查询 GitHub CLI 版本失败：{type(exc).__name__}: {exc}"
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+                logger.warning("通过 %s 查询 GitHub CLI 版本失败：%s", label, exc)
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        if len(candidates) <= 1:
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError(last_message or "查询 GitHub CLI 版本失败")
+        raise RuntimeError(f"{last_message}；已尝试直连与公共镜像通道：" + "；".join(errors))
     finally:
         if own:
             sess.close()
@@ -574,6 +617,8 @@ def download_and_install_gh(
     """
     import requests
 
+    from videocaptioner.core import github_channels as ghch
+
     report = progress or (lambda _msg: None)
     should_cancel = cancel or (lambda: False)
     own = session is None
@@ -584,29 +629,66 @@ def download_and_install_gh(
         if not info.asset_url:
             raise RuntimeError("GitHub CLI 下载地址为空")
         report(f"正在下载 GitHub CLI {info.version}…")
-        resp = sess.get(
-            info.asset_url, timeout=timeout, headers={"User-Agent": "VideoCaptioner-feedback"}, stream=True
-        )
-        try:
-            if resp.status_code != 200:
-                raise RuntimeError(f"下载 GitHub CLI 失败（HTTP {resp.status_code}）")
-            buf = bytearray()
-            total = int(info.size or 0)
-            last_pct = -1
-            for chunk in resp.iter_content(chunk_size=64 * 1024):
-                if should_cancel():
-                    raise RuntimeError("已取消下载 GitHub CLI")
-                if not chunk:
+        # r31：先直连 GitHub 官方下载地址；网络不通/非 200 时回退公共只读镜像（匿名下载，不带 token）。
+        download_urls = [("GitHub 直连", info.asset_url)]
+        if ghch.is_official_release_asset_url(info.asset_url):
+            download_urls += [(m.name, ghch.mirror_url(m.prefix, info.asset_url)) for m in ghch.download_mirrors()]
+        data: Optional[bytes] = None
+        errors: list = []
+        last_exc: Optional[Exception] = None
+        last_message = ""
+        for idx, (label, url) in enumerate(download_urls):
+            if should_cancel():
+                raise RuntimeError("已取消下载 GitHub CLI")
+            if idx > 0:
+                report(f"GitHub 直连下载失败，改用公共镜像通道 {label} 下载 GitHub CLI {info.version}…")
+            resp = None
+            try:
+                resp = sess.get(url, timeout=timeout, headers={"User-Agent": "VideoCaptioner-feedback"}, stream=True)
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status != 200:
+                    last_exc = None
+                    last_message = f"下载 GitHub CLI 失败（HTTP {status}）"
+                    errors.append(f"{label}: {last_message}")
+                    logger.warning("通过 %s 下载 GitHub CLI 失败：HTTP %s", label, status)
                     continue
-                buf.extend(chunk)
-                if total:
-                    pct = int(len(buf) * 100 / total)
-                    if pct >= last_pct + 10:
-                        last_pct = pct
-                        report(f"正在下载 GitHub CLI {info.version}… {pct}%")
-        finally:
-            resp.close()
-        data = bytes(buf)
+                buf = bytearray()
+                total = int(info.size or 0)
+                last_pct = -1
+                for chunk in resp.iter_content(chunk_size=64 * 1024):
+                    if should_cancel():
+                        raise RuntimeError("已取消下载 GitHub CLI")
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if total:
+                        pct = int(len(buf) * 100 / total)
+                        if pct >= last_pct + 10:
+                            last_pct = pct
+                            report(f"正在下载 GitHub CLI {info.version}… {pct}%")
+                data = bytes(buf)
+                if idx > 0:
+                    logger.info("已通过公共镜像通道 %s 下载 GitHub CLI %s", label, info.version)
+                break
+            except RuntimeError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 网络异常：换下一个通道
+                last_exc = exc
+                last_message = f"下载 GitHub CLI 失败：{type(exc).__name__}: {exc}"
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+                logger.warning("通过 %s 下载 GitHub CLI 失败：%s", label, exc)
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        if data is None:
+            if len(download_urls) <= 1:
+                if last_exc is not None:
+                    raise RuntimeError(f"下载 GitHub CLI 失败：{last_exc}") from last_exc
+                raise RuntimeError(last_message or "下载 GitHub CLI 失败")
+            raise RuntimeError(f"{last_message}；已尝试直连与公共镜像通道：" + "；".join(errors))
         if should_cancel():
             raise RuntimeError("已取消下载 GitHub CLI")
         if info.sha256:

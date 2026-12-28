@@ -27,6 +27,10 @@ r21：GitHub API 未认证按 IP 限流（约 60 次/小时，共享出口 IP �
 或连接失败时，``fetch_latest_update`` 自动改用不依赖 api.github.com 的备用通道：GitHub Releases
 网页（``releases.atom`` 取版本与说明、``releases/latest`` 取最新 tag、``expanded_assets/<tag>`` 取
 资产列表与 sha256 digest）。下载地址与 sha256 校验规则保持不变；两条通道都失败时才报错。
+r31：直连 API 与直连 Releases 网页都失败时（例如没开 VPN / 代理节点失效），再自动回退到公共只读镜像通道
+（``core.github_channels``：gh-proxy.com / gh-proxy.org 读 API，gh-proxy.com / gh-proxy.org / ghproxy.net
+下载安装包）。镜像返回的 release 指纹（tag + 资产名 + 大小 + sha256 digest）至少两个一致才直接采信；只有
+一个可用时记录警告后使用。下载仍是同样的 sha256 校验，校验失败（内容被篡改/损坏）不会静默换源。
 """
 
 from __future__ import annotations
@@ -45,10 +49,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from videocaptioner.core import github_channels
 from videocaptioner.core.utils.logger import setup_logger
 
 logger = setup_logger("updater")
@@ -414,6 +419,63 @@ def _fetch_release_via_web(timeout: float = 10.0) -> dict:
     }
 
 
+def _release_fingerprint(data: dict) -> Tuple[str, str, int, str]:
+    """release 的关键指纹：tag + 选中的 Windows 资产名 + 大小 + sha256 digest（用于多镜像交叉校验）。"""
+    assets = data.get("assets") if isinstance(data.get("assets"), list) else []
+    asset = pick_asset(assets) or {}
+    digest = _sha256_from_asset(asset).lower()
+    try:
+        size = int(asset.get("size") or 0)
+    except Exception:  # noqa: BLE001
+        size = 0
+    return (str(data.get("tag_name") or data.get("name") or "").strip(), str(asset.get("name") or ""), size, digest)
+
+
+def _fetch_release_via_mirrors(timeout: float = 10.0) -> Tuple[dict, str]:
+    """r31：直连全部失败后，通过公共只读镜像（``前缀 + GitHub API URL``）取 latest release。
+
+    交叉校验：只有当一个以上镜像返回的 :func:`_release_fingerprint` 完全一致时才立即采信；若两个镜像给出
+    不同指纹且没有多数一致的证据，拒绝使用并报错（不拿有争议的元数据去装程序）。只成功一个镜像时记录
+    WARNING 后使用该结果（可用性优先，sha256 仍会在下载后校验）。返回 ``(release_json, 通道名)``。
+    """
+    mirrors = github_channels.api_mirrors()
+    if not mirrors:
+        raise RuntimeError("公共镜像通道已禁用或未配置")
+    good = []  # [(name, data, fingerprint)]
+    errors = []
+    for m in mirrors:
+        url = github_channels.mirror_url(m.prefix, RELEASES_API)
+        try:
+            data = _http_get_json(url, timeout)
+            fp = _release_fingerprint(data)
+            if not fp[0]:
+                raise ValueError("响应缺少 tag_name")
+            for other_name, _other_data, other_fp in good:
+                if other_fp == fp:
+                    logger.info("已通过公共镜像通道 %s（与 %s 交叉校验一致）获取最新版本信息：%s", m.name, other_name, fp[0])
+                    return data, m.name
+            good.append((m.name, data, fp))
+            logger.info("公共镜像通道 %s 返回版本信息：%s（等待第二通道交叉校验）", m.name, fp[0])
+        except Exception as e:  # noqa: BLE001 - 单个镜像失败只记日志，继续下一个
+            errors.append(f"{m.name}: {e}")
+            logger.warning("公共镜像通道 %s 获取 release 失败：%s", m.name, e)
+    if good:
+        distinct = {fp for _n, _d, fp in good}
+        if len(distinct) > 1:
+            raise RuntimeError("多个镜像通道返回的版本信息不一致，已拒绝使用：" + "；".join(n for n, _d, _f in good))
+        name, data, fp = good[0]
+        logger.warning("公共镜像通道仅 %s 可用，版本信息未能交叉校验（tag=%s，资产=%s，大小=%d）", name, fp[0], fp[1], fp[2])
+        return data, name
+    raise RuntimeError("；".join(errors) or "没有可用的公共镜像通道")
+
+
+def _update_mirror_candidates(info: "UpdateInfo") -> List[Tuple[str, str]]:
+    """直连资产 URL → 镜像候选 [(通道名, 镜像 URL)]（只对官方 github.com Release 资产生效）。"""
+    if not github_channels.is_official_release_asset_url(info.asset_url):
+        return []
+    return [(m.name, github_channels.mirror_url(m.prefix, info.asset_url)) for m in github_channels.download_mirrors()]
+
+
 def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Optional[UpdateInfo], str]:
     """请求 GitHub 最新 release 并判断是否需要更新。
 
@@ -438,12 +500,22 @@ def fetch_latest_update(current_version: str, timeout: float = 10.0) -> Tuple[Op
     if data is None:
         # r21：API 限流/故障时自动走 Releases 网页备用通道
         logger.warning("GitHub API 检查更新失败（%s），尝试 Releases 网页备用通道", api_error)
+        web_error = ""
         try:
             data = _fetch_release_via_web(timeout)
             logger.info("已通过 Releases 网页备用通道获取最新版本信息：%s", data.get("tag_name"))
         except Exception as e:  # noqa: BLE001
+            web_error = str(e)
             logger.warning("Releases 网页备用通道也不可用：%s", e)
-            return None, f"{api_error}（备用通道也不可用：{e}）"
+    if data is None:
+        # r31：直连全挂（常见于没开 VPN / 节点失效）→ 公共只读镜像通道（gh-proxy.com / gh-proxy.org …）
+        logger.warning("直连 GitHub 失败，尝试公共只读镜像通道检查更新")
+        try:
+            data, mirror_name = _fetch_release_via_mirrors(timeout)
+            logger.info("已通过公共镜像通道 %s 获取更新信息（版本 %s）；安装包将优先直连、失败自动走镜像下载", mirror_name, data.get("tag_name"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("公共镜像通道也不可用：%s", e)
+            return None, f"{api_error}（备用通道也不可用：{web_error}；镜像通道也不可用：{e}）"
 
     tag = str(data.get("tag_name") or data.get("name") or "").strip()
     if not tag:
@@ -546,7 +618,42 @@ def download_update(
     global _DOWNLOADING_COUNT
     _DOWNLOADING_COUNT += 1
     try:
-        return _download_with_acceleration(info, dest, progress=progress, cancel=cancel)
+        # r31：直连下载失败（连不上 GitHub 的资产主机）→ 依次尝试公共只读镜像前缀；校验规则不变。
+        # 直连若拿到的是损坏/被篡改内容（ValueError：HTML/大小/sha256 不符）立即失败，不换源掩盖问题；
+        # 镜像自身返回坏内容时换下一个镜像，最后仍失败则保留原始错误。
+        candidates: List[Tuple[str, str]] = [("GitHub 直连", info.asset_url)] + _update_mirror_candidates(info)
+        errors: List[str] = []
+        last_exc: Optional[BaseException] = None
+        for idx, (label, url) in enumerate(candidates):
+            attempt = info if idx == 0 else replace(info, asset_url=url)
+            try:
+                if idx > 0 and progress is not None:
+                    try:
+                        progress(0, f"GitHub 直连下载失败，改用公共镜像通道 {label} 重试…")
+                    except Exception:  # noqa: BLE001
+                        pass
+                path = _download_with_acceleration(attempt, dest, progress=progress, cancel=cancel)
+                if idx > 0:
+                    logger.info("已通过公共镜像通道 %s 下载更新包：%s", label, info.asset_name)
+                return path
+            except Exception as e:  # noqa: BLE001
+                cancelled = (cancel is not None and cancel()) or (isinstance(e, RuntimeError) and "已取消" in str(e))
+                if cancelled:
+                    raise
+                if idx == 0 and isinstance(e, ValueError):
+                    raise  # 直连有响应但内容不合法（校验失败/HTML）→ 原样报错，不尝试镜像
+                errors.append(f"{label}: {e}")
+                last_exc = e
+                logger.warning("下载更新包失败（通道 %s）：%s", label, e)
+                if idx == len(candidates) - 1:
+                    break
+        if isinstance(last_exc, ValueError):
+            raise last_exc
+        if len(candidates) <= 1 and isinstance(last_exc, Exception):
+            raise last_exc  # 非官方 GitHub 地址（本地测试服务器等）或镜像被禁用：保持旧行为原样抛出
+        if isinstance(last_exc, Exception):
+            raise RuntimeError("更新包下载失败：" + "；".join(errors)) from last_exc
+        raise RuntimeError("更新包下载失败：" + "；".join(errors))
     finally:
         _DOWNLOADING_COUNT = max(0, _DOWNLOADING_COUNT - 1)
 

@@ -50,6 +50,7 @@ def isolated_config(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _fresh_feedback_state(monkeypatch, tmp_path_factory):
     """每个用例前清掉内存缓存，并拦截浏览器打开。"""
+    import videocaptioner.config as vc
     import videocaptioner.ui.components.FeedbackDialog as FD
     from videocaptioner.core import feedback as fb
 
@@ -58,6 +59,10 @@ def _fresh_feedback_state(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(FD, "_open_url", lambda url: True)
     monkeypatch.setattr(fb, "gh_candidates", lambda: [])
     monkeypatch.setenv("VIDEOCAPTIONER_GH_PATH", str(tmp_path_factory.mktemp("no_gh") / "no-such-gh.exe"))
+    # r31：日志目录同样隔离，测试不会把开发机真实 app.log 打包进任何 issue
+    iso = tmp_path_factory.mktemp("vc_iso_logs")
+    monkeypatch.setattr(vc, "LOG_PATH", iso / "logs")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(iso / "gh_config"))
 
 
 # ============================================================================ ① 源码层面：不留下会按 GBK 解码的调用
