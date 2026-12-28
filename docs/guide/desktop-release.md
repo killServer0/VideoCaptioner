@@ -318,7 +318,7 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
   - `install_output_capture()` 把 `print()` / 写到 stderr 的告警收进日志（窗口版无控制台，以前直接丢）；
   - `ui/main.py` 启动时写诊断横幅（版本/OS/Python、内存、处理开关、依赖；GPU/工具/磁盘由后台线程补写，不拖慢启动）并安装 `threading.excepthook`（原 `sys.excepthook` 保留并链式调用原钩子）。
 - **UI**：复选框文字极简「附上当天的日志」，下方一行小字说明「默认附带：今天的运行日志 + 诊断信息……自动隐藏路径里的用户名、密钥等隐私内容。不想附带可取消勾选，下次仍会默认勾选。」提交中禁用，失败后恢复并可重试；提交阶段（收集日志→上传→提交）在后台线程，界面显示进度文案。
-- **测试**：新增 `tests/test_r31_feedback_log.py`（26 项：日志格式/共享 handler/print 捕获/脱敏、当天提取与堆栈续行、路径脱敏、诊断、zip/inline 往返、本地假 GitHub 的 git data API 上传成功/追加/失败、正文拼装、UI 默认勾选/取消不记忆/取消后无日志无上传/上传失败降级内嵌/无日志仍可提交/提交失败恢复控件/超长降级截断/诊断路径脱敏）。r29+r30+r31 反馈套件 68 passed；r29/r30 autouse 夹具补上 `LOG_PATH` 隔离与 r31 的本地假服务器守卫（测试绝不读开发机真实日志、绝不上传真实仓库）。
+- **测试**：新增 `tests/test_r31_feedback_log.py`（26 项：日志格式/共享 handler/print 捕获/脱敏、当天提取与堆栈续行、路径脱敏、诊断、zip/inline 往返、本地假 GitHub 的 git data API 上传成功/追加/失败、正文拼装、UI 默认勾选/取消不记忆/取消后无日志无上传/上传失败降级内嵌/无日志仍可提交/提交失败恢复控件/超长降级截断/诊断路径脱敏）。r29+r30+r31 反馈套件 **97 passed**（含新增 `tests/test_r31_github_channels.py` 的 26 项镜像通道测试）；全量回归 **860 passed / 0 failed / 0 skipped**（43 模块，250.04s，EXIT 0）；r29/r30 autouse 夹具补上 `LOG_PATH` 隔离与 r31 的本地假服务器守卫（测试绝不读开发机真实日志、绝不上传真实仓库）。
 - **GitHub 连接失败后的免 VPN「公共只读镜像通道」补救**（`core/github_channels.py` 新增；`core/update/updater.py`、`core/feedback.py` 接入）：
   - 背景：VPN/代理节点失效时直连 `api.github.com`、`github.com` 全部 TLS 失败，原来「检查更新」的 API→Releases 网页两条通道都走不通；issue 的 gh 登录/提交也同样失败。
   - **检查更新**：`fetch_latest_update` 在直连 API → 直连 Releases 网页都失败后，改走公共只读镜像（`gh-proxy.com`、`gh-proxy.org`，`前缀 + API URL` 取 latest release JSON）。对镜像返回的 `(tag, 选中资产名, 大小, sha256 digest)` 指纹做交叉校验：两个镜像一致才立即采信；只成功一个时记 WARNING 后使用；两个镜像互相矛盾则拒绝并报错。直连可用时永远优先直连、不碰镜像。
