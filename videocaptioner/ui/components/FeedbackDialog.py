@@ -31,6 +31,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    CheckBox,
     HyperlinkButton,
     InfoBar,
     InfoBarPosition,
@@ -48,6 +49,7 @@ from qframelesswindow.titlebar import TitleBarButton
 
 from videocaptioner.config import FEEDBACK_URL
 from videocaptioner.core import feedback as fb
+from videocaptioner.core import feedback_log as fblog
 from videocaptioner.core.constant import INFOBAR_DURATION_ERROR, INFOBAR_DURATION_FOREVER
 from videocaptioner.core.utils.logger import setup_logger
 
@@ -241,21 +243,116 @@ class _RepoCheckWorker(QThread):
 
 
 class _SendWorker(QThread):
-    done = pyqtSignal(object)  # fb.IssueResult
+    """后台完成「（按需）收集当天日志/诊断 → 尝试上传附件 → 发 issue」。
 
-    def __init__(self, gh_path: str, title: str, body: str, parent=None):
+    界面线程只做取值与校验；读日志、探测环境、网络上传/提交都在这里，避免卡住界面。
+    """
+
+    done = pyqtSignal(object)  # fb.IssueResult
+    progress = pyqtSignal(str)
+
+    def __init__(self, gh_path: str, title: str, body: str, parent=None, *, attach_log: bool = False, login: str = ""):
         super().__init__(parent)
         self._gh_path = gh_path
         self._title = title
         self._body = body
+        self._attach_log = bool(attach_log)
+        self._login = login or ""
+        self.meta: dict = {}  # 提交后供界面/测试查看：日志统计、附件 url 等
 
-    def run(self) -> None:
+    def run(self) -> None:  # noqa: C901
         try:
-            result = fb.create_issue_via_gh(self._gh_path, self._title, self._body)
+            result = self._compose_and_send()
         except Exception as exc:  # noqa: BLE001
             logger.exception("提交反馈失败")
             result = fb.IssueResult(ok=False, message=f"{type(exc).__name__}: {exc}")
         self.done.emit(result)
+
+    def _env_text(self) -> str:
+        try:
+            from videocaptioner.config import VERSION as _app_version
+
+            return fb.environment_line(_app_version)
+        except Exception:  # noqa: BLE001
+            return fb.environment_line()
+
+    def _compose_and_send(self) -> fb.IssueResult:
+        env_text = self._env_text()
+        if not self._attach_log:
+            return fb.create_issue_via_gh(self._gh_path, self._title, self._body + "\n\n---\n" + env_text if env_text else self._body)
+        self.progress.emit("正在收集当天日志与诊断信息…")
+        try:
+            snap = fblog.collect_log_snapshot()
+        except Exception as exc:  # noqa: BLE001 — 日志收集失败不能拖垮反馈本身
+            logger.exception("收集当天日志失败")
+            snap = fblog.LogSnapshot(day=fblog.local_today(), error=f"{type(exc).__name__}: {exc}")
+        try:
+            diag = fblog.collect_diagnostics()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("收集诊断信息失败")
+            diag = [("诊断信息", f"收集失败：{type(exc).__name__}: {exc}")]
+        meta = {
+            "day": snap.day, "day_records": snap.day_records, "day_lines": snap.day_lines,
+            "entry_counts": dict(snap.entry_counts), "truncated": snap.truncated,
+            "source_bytes": snap.source_bytes, "available": snap.available, "log_error": snap.error,
+        }
+        self.meta = meta
+        attachment_url = ""
+        inline_gz = ""
+        day_log_inline = ""
+        zip_bytes = b""
+        if snap.available:
+            stamp = fblog._stamp()
+            meta["stamp"] = stamp
+            token = fb.get_token(self._gh_path)
+            if token:
+                # 只有拿到令牌才值得压缩/上传；没有令牌直接走内嵌，省一次无用的压缩
+                zip_bytes = fblog.build_log_zip(snap.text, diag, snap.day)
+                meta["zip_bytes"] = len(zip_bytes)
+                self.progress.emit("正在上传日志附件…")
+                try:
+                    attachment_url = fblog.upload_attachment(zip_bytes, token=token, day=snap.day, stamp=stamp)
+                    meta["attachment_url"] = attachment_url
+                except fblog.AttachmentUploadError as exc:
+                    meta["upload_error"] = str(exc)[:200]
+                    logger.warning("反馈日志附件上传失败，改走内嵌：%s", exc)
+            else:
+                meta["upload_error"] = "no token"
+            if not attachment_url:
+                # 上传不可用：日志不长就内嵌 gzip+base64（完整、不截断）；太长则贴纯文本（已截断并注明）
+                if len(snap.text) <= fblog.INLINE_GZ_MAX_CHARS:
+                    inline_gz = fblog.build_inline_gz(snap.text)
+                    meta["inline_gz_chars"] = len(inline_gz)
+                else:
+                    day_log_inline = snap.text
+                    meta["inline_text"] = True
+                    meta["inline_text_chars"] = len(day_log_inline)
+        title = self._title
+        final_body = fblog.render_issue_body(
+            self._body, env_text=env_text, diag_items=diag, day_log=day_log_inline, log_meta=meta,
+            attachment_url=attachment_url, inline_gz=inline_gz,
+        )
+        if len(final_body) > fblog.GITHUB_BODY_LIMIT and not attachment_url and snap.available:
+            # GitHub issue 正文上限 65536 字符：内嵌 gz 太长时降级成截断的纯文本日志，保证 issue 能发出去
+            meta["truncated"] = True
+            inline_gz = ""
+            meta.pop("inline_gz_chars", None)
+            skeleton = fblog.render_issue_body(
+                self._body, env_text=env_text, diag_items=diag, day_log="", log_meta=meta, attachment_url="",
+            )
+            wrapper = "\n\n<details><summary>当天的日志（点击展开，已脱敏）</summary>\n\n```text\n\n```\n</details>"
+            budget = fblog.GITHUB_BODY_LIMIT - len(skeleton) - len(wrapper)
+            if budget > 300:
+                day_log_inline = fblog.truncate_for_inline(snap.text, budget)
+                meta["inline_text"] = True
+                meta["inline_text_chars"] = len(day_log_inline)
+                final_body = fblog.render_issue_body(
+                    self._body, env_text=env_text, diag_items=diag, day_log=day_log_inline, log_meta=meta, attachment_url="",
+                )
+            else:
+                final_body = skeleton
+        self.progress.emit("正在提交 issue…")
+        return fb.create_issue_via_gh(self._gh_path, title, final_body)
 
 
 # ============================================================================ 对话框基类（抗动画竞态）
@@ -649,6 +746,20 @@ class FeedbackComposeDialog(_SafeDialog):
         self.bodyEdit.setMinimumHeight(220)
         self.viewLayout.addWidget(self.bodyEdit)
 
+        # r31：是否附带当天日志（每次打开都默认勾选；用户取消勾选只对本次生效，不保存）
+        self.logCheckBox = CheckBox(self.tr("附上当天的日志"), self)
+        self.logCheckBox.setObjectName("feedbackAttachLogCheckBox")
+        self.logCheckBox.setChecked(True)
+        self.logCheckBox.setToolTip(self.tr("把今天的运行日志和诊断信息（已隐藏隐私内容）一起发给开发者，方便定位问题"))
+        self.viewLayout.addWidget(self.logCheckBox)
+        self.logHintLabel = CaptionLabel("", self)
+        self.logHintLabel.setWordWrap(True)
+        self.logHintLabel.setObjectName("feedbackLogHintLabel")
+        self.logHintLabel.setText(
+            self.tr("默认附带：今天的运行日志 + 诊断信息（版本、系统、显卡、工具版本等），自动隐藏路径里的用户名、密钥等隐私内容。不想附带可取消勾选，下次仍会默认勾选。")
+        )
+        self.viewLayout.addWidget(self.logHintLabel)
+
         self.warnLabel = CaptionLabel("", self)
         self.warnLabel.setWordWrap(True)
         self.warnLabel.setStyleSheet("color: #c42b1c; font-weight: 600;")
@@ -662,7 +773,7 @@ class FeedbackComposeDialog(_SafeDialog):
             self._start_repo_check()
 
         self.tipLabel = CaptionLabel(
-            self.tr("提示：请勿在反馈里填写密码、API Key、Cookie 等隐私信息；提交后 issue 是公开可见的。"), self
+            self.tr("提示：请勿在正文里填写密码、API Key、Cookie 等隐私信息；提交后 issue 是公开可见的。"), self
         )
         self.tipLabel.setWordWrap(True)
         self.viewLayout.addWidget(self.tipLabel)
@@ -764,23 +875,30 @@ class FeedbackComposeDialog(_SafeDialog):
             _infobar("warning", self.tr("还没写正文"), self.tr("请描述发生了什么、怎么复现、期望的结果"), self, 2600)
             self.bodyEdit.setFocus()
             return False
-        try:
-            from videocaptioner.config import VERSION as _app_version
-
-            env_text = fb.environment_line(_app_version)
-        except Exception:  # noqa: BLE001
-            env_text = fb.environment_line()
-        final_body = fb.build_issue_body(body, env_text)
+        self._attach_log = bool(self.logCheckBox.isChecked())
         self._sending = True
         self.yesButton.setEnabled(False)
         self.yesButton.setText(self.tr("正在提交…"))
         self.titleEdit.setEnabled(False)
         self.bodyEdit.setEnabled(False)
         self.logoutBtn.setEnabled(False)
-        self._worker = _SendWorker(self._gh_path, title, final_body, self)
+        self.logCheckBox.setEnabled(False)
+        self._worker = _SendWorker(self._gh_path, title, body, self, attach_log=self._attach_log, login=self._login)
         self._worker.done.connect(self._on_done)
+        self._worker.progress.connect(self._on_progress)
         self._worker.start()
         return False
+
+    def _on_progress(self, text: str) -> None:
+        if self._sending and text:
+            # 提交中把阶段写进按钮旁/结果区，避免用户以为卡死
+            self.resultLabel.show()
+            self.resultLabel.setText(text)
+            self.resultLabel.setStyleSheet("")
+            try:
+                self.adjustSize()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_done(self, result: fb.IssueResult) -> None:
         if self._worker is not None:
@@ -791,6 +909,7 @@ class FeedbackComposeDialog(_SafeDialog):
         self._sending = False
         self.result = result
         self.logoutBtn.setEnabled(True)
+        self.logCheckBox.setEnabled(True)
         self.resultLabel.show()
         self._apply_theme()
         if result.ok:

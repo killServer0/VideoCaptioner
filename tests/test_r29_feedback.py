@@ -254,6 +254,8 @@ def opened_urls(monkeypatch, tmp_path_factory):
     iso = tmp_path_factory.mktemp("vc_iso")
     monkeypatch.setattr(vc, "APPDATA_PATH", iso)
     monkeypatch.setattr(vc, "BIN_PATH", iso / "bin")
+    # r31：反馈默认会附带「当天的日志」——测试里日志目录也必须隔离，绝不能读到开发机真实日志
+    monkeypatch.setattr(vc, "LOG_PATH", iso / "logs")
     monkeypatch.setenv("GH_CONFIG_DIR", str(iso / "gh_config"))
     # 默认「本机没有 gh」：否则会找到开发机真实安装的 gh，并从 Windows 凭据管理器读到真实登录
     # （gh auth token 不受 GH_CONFIG_DIR 隔离）。需要假 gh 的用例由 fake_gh fixture 设置 VIDEOCAPTIONER_GH_PATH。

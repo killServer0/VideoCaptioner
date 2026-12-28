@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r30
-uv run python scripts/build_installer.py --version 1.4.2-r30 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r31
+uv run python scripts/build_installer.py --version 1.4.2-r31 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r30
+uv run python scripts/build_installer.py --version 1.4.2-r31
 ```
 
 Outputs:
@@ -302,6 +302,24 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
+
+### r31: 反馈默认附上当天日志（可逐次取消）+ 日志可诊断性增强（2026-12-28）
+
+软件内「填写反馈」对话框新增复选框 **「附上当天的日志」**：每次打开**默认勾选**；可手动取消，取消只对本次提交生效、不写入任何设置，下次打开仍默认勾选。勾选时提交的 issue 自动带上当天的运行日志、诊断信息与附件（详见下）。
+
+- **当天日志**（`videocaptioner/core/feedback_log.py`）：
+  - 只取本地「今天」的记录：按行首时间戳 `YYYY-MM-DD HH:MM:SS.mmm` 归属日期；`Traceback`/缩进的异常堆栈续行跟随所属记录；不混入昨天，也不猜没有时间戳的旧格式行。
+  - 输出前两层脱敏：`redact_log_text`（`sk-…`、`ghp_/gho_/github_pat_…`、`Bearer …`、`Authorization: …`、URL 查询里的 `token/api_key/sig/password`、JSON/kv 里的 `password/token/secret/cookie…`、整行 `Cookie/Set-Cookie`）+ `mask_paths_and_identifiers`（`C:\Users\<name>` → `C:\Users\<user>`，其他绝对路径折叠中间目录只留最后一段文件名，UNC/邮箱/手机号）。
+- **诊断信息** `collect_diagnostics()`：软件版本、运行方式（源码/安装包）、Python、Qt、OS build、架构、CPU、内存、GPU（型号/显存/驱动）、界面主题/语言/缩放、ffmpeg/ffprobe/7z 路径与版本、关键依赖版本（Pillow/requests/httpx/openai/edge_tts/fontTools/PyQt5）、处理开关、各盘剩余空间、数据目录是否可写、日志文件大小/最后写入时间。附带前同样脱敏。
+- **附件与降级**：zip（`log-YYYY-MM-DD.txt` + `diagnostics.txt`）→ `upload_attachment()` 用 GitHub git data API（blobs/trees/commits/refs）提交到本仓库 `feedback-attachments` 分支，issue 正文给 raw 直链；无权限/离线/失败 → 内嵌 gzip+base64（`<details>` 折叠，可还原原文）；若最终正文仍超过 GitHub 的 65536 字符上限 → 降级为头尾保留的截断纯文本并注明。上传/内嵌失败都不阻塞发 issue。不附带 `llm_requests.jsonl`、设置/密钥文件。
+- **日志系统增强**（`core/utils/logger.py`）：
+  - 所有级别（**含原先没有时间戳的 INFO**）统一 `YYYY-MM-DD HH:MM:SS.mmm - 模块 - 级别 - 内容`，日志可按天筛；
+  - 全进程共用**一个** `RotatingFileHandler`（原来 40+ 个 logger 各开一个句柄写同一 app.log）；写盘前统一脱敏；
+  - `install_output_capture()` 把 `print()` / 写到 stderr 的告警收进日志（窗口版无控制台，以前直接丢）；
+  - `ui/main.py` 启动时写诊断横幅（版本/OS/Python、内存、处理开关、依赖；GPU/工具/磁盘由后台线程补写，不拖慢启动）并安装 `threading.excepthook`（原 `sys.excepthook` 保留并链式调用原钩子）。
+- **UI**：复选框文字极简「附上当天的日志」，下方一行小字说明「默认附带：今天的运行日志 + 诊断信息……自动隐藏路径里的用户名、密钥等隐私内容。不想附带可取消勾选，下次仍会默认勾选。」提交中禁用，失败后恢复并可重试；提交阶段（收集日志→上传→提交）在后台线程，界面显示进度文案。
+- **测试**：新增 `tests/test_r31_feedback_log.py`（26 项：日志格式/共享 handler/print 捕获/脱敏、当天提取与堆栈续行、路径脱敏、诊断、zip/inline 往返、本地假 GitHub 的 git data API 上传成功/追加/失败、正文拼装、UI 默认勾选/取消不记忆/取消后无日志无上传/上传失败降级内嵌/无日志仍可提交/提交失败恢复控件/超长降级截断/诊断路径脱敏）。r29+r30+r31 反馈套件 68 passed；r29/r30 autouse 夹具补上 `LOG_PATH` 隔离与 r31 的本地假服务器守卫（测试绝不读开发机真实日志、绝不上传真实仓库）。
+- 版本 bump 到 1.4.2-r31。
 
 ### r30: 修复 r29 反馈功能的两个实测缺陷（点击卡顿 / GitHub 登录没被记住）（2026-12-28）
 
