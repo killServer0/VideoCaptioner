@@ -159,6 +159,7 @@ class UpdateDialog(QDialog):
         self._current_version = VERSION
         # r32：续传状态（已有 .dlpart + .dlpart.json 时，打开即显示「继续下载」与已下载进度）
         self._paused = False
+        self._pause_owner = False
         self._resume_pct = 0
         self._close_after_pause = False
         if not self._source_mode and self._downloader is None:
@@ -269,6 +270,7 @@ class UpdateDialog(QDialog):
         if self._worker is not None and self._worker.isRunning():
             return
         self._paused = False
+        self._pause_owner = False
         if self._resume_pct <= 0 and self._downloader is None and not self._source_mode:
             # 可能在更新框打开后才出现进度（上次暂停/失败后再次点立即更新）→ 重新看一眼
             try:
@@ -307,6 +309,7 @@ class UpdateDialog(QDialog):
         if self._worker is None or not self._worker.isRunning():
             return
         self._paused = True
+        self._pause_owner = True
         self.updateButton.setEnabled(False)
         self.updateButton.setText(self.tr("正在暂停…"))
         self.statusLabel.setText(self.tr("正在暂停下载（已下载的部分会保留）…"))
@@ -410,9 +413,12 @@ class UpdateDialog(QDialog):
             # 放在 accept() 之后：关闭模态对话框回到调用方事件循环，再执行退出清理（停任务、托盘、quit）。
             if needs_restart:
                 self._on_restart_requested(message)
-        elif self._paused or ("已取消" in (message or "") and self._worker is not None and self._worker.can_pause()):
-            # r32：用户暂停（或关闭窗口触发暂停）—— 进度已落盘，按钮变「继续下载（从 x%）」
+        elif (self._paused or getattr(self, "_pause_owner", False)):
+            # r32：用户暂停（或关闭窗口触发暂停）—— 进度已落盘，按钮变「继续下载（从 x%）」。
+            # 不管 done 带回来的是「已取消」还是暂停瞬间恰好发生的其它错误文案，都按暂停收尾（不误报失败）；
+            # _pause_owner 在 done 后清掉，之后真正的失败仍走失败分支。
             self._paused = False
+            self._pause_owner = False
             try:
                 pct = U.resume_progress(self.info) if self._downloader is None and not self._source_mode else 0
             except Exception:  # noqa: BLE001
@@ -427,7 +433,7 @@ class UpdateDialog(QDialog):
             self._confirmed_close = False
             self.statusLabel.setText(
                 self.tr(f"已暂停下载（已下载 {pct}%）。点「继续下载」接着下，不会重新开始；也可以稍后回来继续。")
-                if pct > 0 else self.tr("已暂停下载。")
+                if pct > 0 else self.tr("已暂停下载（尚未开始下载）。点「立即更新」重新开始。")
             )
             if self._close_after_pause:
                 from PyQt5.QtCore import QTimer

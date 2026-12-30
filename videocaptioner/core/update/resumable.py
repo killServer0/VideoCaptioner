@@ -22,14 +22,17 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Callable, Optional
 
 from videocaptioner.core import github_channels
@@ -74,6 +77,116 @@ def _status(resp) -> Optional[int]:
 
 def _is_http_error(exc: BaseException) -> bool:
     return isinstance(exc, urllib.error.HTTPError) and isinstance(getattr(exc, "code", None), int)
+
+
+def _is_disk_full(exc: BaseException) -> bool:
+    """写入时磁盘满：errno 28 (ENOSPC) 或 Windows error 112 (ERROR_DISK_FULL)。"""
+    if getattr(exc, "errno", None) == errno.ENOSPC:
+        return True
+    if getattr(exc, "winerror", None) == 112:
+        return True
+    return "no space left" in str(exc).lower() or "磁盘空间不足" in str(exc)
+
+
+def _is_local_io_error(exc: BaseException) -> bool:
+    """本地文件操作错误（被占用/无权限……）。排除网络类 OSError 子类：URLError/HTTPError、ConnectionError、TimeoutError、
+    ssl.SSLError、socket.gaierror（它们都继承 OSError）。"""
+    import socket
+    import ssl
+
+    if isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError, socket.gaierror, _RangeUnsupported)):
+        return False
+    return isinstance(exc, OSError)
+
+
+def _looks_like_html(chunk: bytes) -> bool:
+    """前 512 字节看起来是不是 HTML（被劫持/登录页/错误页）。"""
+    head = chunk[:512].lstrip().lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html") or b"<html" in head
+
+
+def _replace_url(info, url: str):
+    """返回把 asset_url 替换为 url 的 info 副本（dataclass replace）。"""
+    from dataclasses import replace
+
+    return replace(info, asset_url=url)
+
+
+def _single_stream(info, dest, U, progress, cancel):
+    """r32-审计：单连接下载（服务器不支持 Range / 小文件）。
+
+    先嗅探前一块是否 HTML（被劫持/登录页）：是 → 抛 ValueError 且**不落盘**成安装包；否则流式写临时文件，
+    校验大小与 sha256 成功后才 os.replace 到 dest。取消抛 RuntimeError('已取消')；失败半成品改名 .part 保留。
+    """
+    req = urllib.request.Request(
+        info.asset_url, headers={"User-Agent": U.USER_AGENT, "Accept": "application/octet-stream"},
+    )
+    tmp = dest.with_name(dest.name + ".part.stream")
+    last_percent = -1
+    total = 0
+    try:
+        with U.urlopen(req, timeout=max(float(U.DOWNLOAD_READ_TIMEOUT), 10.0)) as resp:
+            headers = getattr(resp, "headers", None)
+            length = 0
+            if headers is not None:
+                try:
+                    length = int(headers.get("Content-Length") or 0)
+                except Exception:  # noqa: BLE001
+                    length = 0
+            if length <= 0:
+                length = int(info.asset_size or 0)
+            with open(tmp, "wb") as f:
+                first = True
+                while True:
+                    if cancel is not None and cancel():
+                        raise RuntimeError("已取消")
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    if first:
+                        first = False
+                        if _looks_like_html(chunk):
+                            raise ValueError("下载到的内容是 HTML 页面而不是安装包（可能被劫持或需要代理/登录）")
+                    f.write(chunk)
+                    total += len(chunk)
+                    if progress is not None:
+                        if length > 0:
+                            percent = min(100, int(total * 100 / length))
+                        else:
+                            percent = min(99, int(total / max(int(U.MIN_ASSET_BYTES), 1)))
+                        if percent != last_percent:
+                            last_percent = percent
+                            try:
+                                progress(percent, f"正在下载 {info.asset_name}（{percent}%）")
+                            except Exception:  # noqa: BLE001
+                                pass
+        if total < int(U.MIN_ASSET_BYTES):
+            raise ValueError(f"下载的文件太小（{total} 字节），不像安装包")
+        if info.sha256:
+            actual = U.sha256_of_file(tmp)
+            if actual.lower() != info.sha256.lower():
+                raise ValueError(f"安装包校验失败（sha256 不一致：期望 {info.sha256[:12]}…，实际 {actual[:12]}…）")
+        os.replace(tmp, dest)
+        if progress is not None:
+            try:
+                progress(100, f"下载完成：{info.asset_name}")
+            except Exception:  # noqa: BLE001
+                pass
+        return dest
+    except Exception as e:  # noqa: BLE001
+        try:
+            if tmp.exists():
+                target = dest.with_name(dest.name + ".part")
+                if target.exists():
+                    target = dest.with_name(dest.name + f".{os.getpid()}.part")
+                os.replace(tmp, target)
+        except Exception:  # noqa: BLE001
+            pass
+        if _is_disk_full(e):
+            raise ValueError("磁盘空间不足，无法写入更新包。请清理磁盘后重新点「立即更新」。") from e
+        if isinstance(e, (RuntimeError, ValueError)):
+            raise
+        raise
 
 
 def _channels_for(info) -> list:
@@ -134,33 +247,53 @@ def _interruptible_sleep(seconds: float, cancel: Optional[Callable[[], bool]]) -
         time.sleep(min(0.05, left))
 
 
-def _probe_channels(channels, cancel, progress, U):
-    """依次探测各通道，直到有一个返回 206（Range）或 200（不支持 Range）。
-    网络类错误：退避重试、不设上限，直到恢复或取消；HTTP 状态类错误：每通道最多 MAX 次，全硬失败才报错。
-    返回 (kind, total, etag, last_modified, chosen_url)。"""
+def _probe_channels(channels, cancel, progress, U) -> dict:
+    """r32-审计：依次探测各通道，优先找到一个真正支持分片（Range 206）的通道。
+
+    * 任一通道返回 206 + 有效 total → 立即返回 ``{"kind": "range", total/etag/last_modified/url, ...}``；
+    * 返回非 206（不支持 Range / 被劫持成整页 HTML）→ 记入 ``candidates``，继续探测其它通道；
+      若没有任何 Range 通道，最终返回 ``{"kind": "norange", candidates: [(label,url,res), ...]}``；
+    * 网络类错误：退避重试、不设上限，直到恢复或取消（``errors`` 只做记录）；
+    * HTTP 状态错误：每通道最多 ``DOWNLOAD_MAX_ATTEMPTS`` 次；全部通道硬失败且无候选 → 抛 ConnectionError（带标记）。
+    返回的 dict 键：kind / total / etag / last_modified / url / candidates / errors。
+    """
     max_attempts = max(1, int(U.DOWNLOAD_MAX_ATTEMPTS))
     hard_failures = 0
     net_failures = 0
     n = len(channels)
-    idx = 0
     probe_timeout = min(float(U.DOWNLOAD_READ_TIMEOUT), _PROBE_TIMEOUT_CAP)
+    candidates = []  # [(label, url, res)]
+    errors = []  # [(label, url, exc)]
+    probed_clean = 0  # 已经拿到确定答复（range/norange）的通道数
+    rounds = 0
+    idx = 0
     while True:
         if cancel is not None and cancel():
             raise RuntimeError("已取消")
         label, url = channels[idx % n]
         idx += 1
         res = _probe_one(url, probe_timeout, U)
-        if res["kind"] != "error":
+        if res["kind"] == "range":
             if idx > 1 or net_failures or hard_failures:
                 logger.info("已选定下载通道：%s（%s）", label, url[:90])
-            return res["kind"], res["total"], res["etag"], res["last_modified"], url
+            return {"kind": "range", "total": int(res["total"]), "etag": res["etag"],
+                    "last_modified": res["last_modified"], "url": url, "candidates": candidates, "errors": errors}
+        if res["kind"] == "norange":
+            candidates.append((label, url, res))
+            probed_clean += 1
+            if probed_clean >= n:
+                break  # 所有通道都明确说「不支持 Range / 非 206」→ 用候选走单连接
+            continue
         exc = res.get("exc")
+        errors.append((label, url, exc))
         if _is_http_error(exc):
             hard_failures += 1
-            if hard_failures >= max_attempts * n:
+            if hard_failures >= max_attempts * n and not candidates:
                 err = ConnectionError(f"下载失败（探测通道 {max_attempts} 轮均失败，最后错误：{label}: {res['error']}）")
                 err.vc_all_channels_exhausted = True  # type: ignore[attr-defined]
                 raise err
+            if hard_failures >= max_attempts * n and candidates:
+                break  # 已有 norange 候选，其它通道持续硬失败就不再空等
             wait = min(float(U.DOWNLOAD_RETRY_BACKOFF) * hard_failures, 8.0)
             _interruptible_sleep(wait, cancel)
         else:
@@ -174,6 +307,16 @@ def _probe_channels(channels, cancel, progress, U):
                     pass
             wait = min(float(U.DOWNLOAD_RETRY_BACKOFF) * (2 ** min(net_failures - 1, 5)), 8.0)
             _interruptible_sleep(wait, cancel)
+        rounds += 1
+        # 网络类错误会一直重试（直到成功或取消），不需要额外兜底
+        _ = rounds
+    if candidates:
+        return {"kind": "norange", "total": 0, "etag": "", "last_modified": "", "url": candidates[0][1],
+                "candidates": candidates, "errors": errors}
+    # 没有任何成功答复也没有候选（理论上不可达：要么 Range 返回，要么 HTTP 错误抛错）
+    err = ConnectionError("下载失败（没有可用通道）")
+    err.vc_all_channels_exhausted = True  # type: ignore[attr-defined]
+    raise err
 
 
 def _load_state(work, meta, info, total, etag, last_modified, seg_size) -> Optional[dict]:
@@ -258,13 +401,58 @@ def download(info, dest, progress: Optional[Callable[[int, str], None]] = None,
     """r32 可续传下载入口。返回最终文件路径（已校验）；取消抛 RuntimeError('已取消')；
     内容不合法抛 ValueError；硬失败（所有通道都返回 HTTP 错误）抛 ConnectionError。"""
     U = updater or _u()
+    dest = Path(dest)
     channels = _channels_for(info)
-    kind, total, etag, last_modified, chosen = _probe_channels(channels, cancel, progress, U)
-    if kind == "norange":
-        # 不支持 Range 的服务器（含单元测试里的假响应对象）：沿用旧的单连接流（无法分片续传）
-        return U._download_update_inner(info, dest, progress=progress, cancel=cancel)
+    pr = _probe_channels(channels, cancel, progress, U)
+    if pr["kind"] != "range":
+        # r32-审计：没有任何通道支持分片（Range 非 206，可能被劫持成整页 HTML 或服务器不支持 Range）。
+        # 单连接流每个通道都先嗅探 HTML：被劫持的通道抛 ValueError 并换下一个；全坏才报错。绝不把 HTML 落成安装包。
+        tried = []
+        last_err = None
+        cands = list(pr.get("candidates") or [])
+        try:
+            _need = int(info.asset_size or 0)
+            _free = shutil.disk_usage(str(dest.parent)).free
+            if _need > 0 and _free < _need:
+                raise ValueError(
+                    f"磁盘空间不足：下载更新包需要 {_need / 1024 / 1024:.0f} MB 可用空间，当前仅剩 {_free / 1024 / 1024:.0f} MB。请清理磁盘后重试。"
+                )
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        # 候选按探测顺序；主（直连）通道没给候选（网络/HTTP 错误）时不浪费——它此刻不可用
+        for lbl, url, _res in cands:
+            try:
+                return _single_stream(_replace_url(info, url), dest, U, progress, cancel)
+            except RuntimeError:
+                raise  # 用户取消
+            except ValueError as e:
+                tried.append(f"{lbl}: {e}")
+                last_err = e
+                logger.warning("通道 %s 单连接下载被拒绝：%s；尝试下一个通道", lbl, e)
+                continue
+            except Exception as e:  # noqa: BLE001 - 该通道断连：试下一个候选（没别的就报这个）
+                tried.append(f"{lbl}: {type(e).__name__}: {e}")
+                last_err = e
+                logger.warning("通道 %s 单连接下载失败（%s），尝试下一个通道", lbl, e)
+                continue
+        if last_err is not None:
+            if isinstance(last_err, ValueError):
+                raise ValueError("；".join(tried) if len(tried) > 1 else str(last_err))
+            raise ConnectionError("；".join(tried) if len(tried) > 1 else str(last_err))
+        err = ConnectionError("下载失败（没有可用通道）")
+        err.vc_all_channels_exhausted = True  # type: ignore[attr-defined]
+        raise err
+    total, etag, last_modified, chosen = int(pr["total"]), pr["etag"], pr["last_modified"], pr["url"]
     if total < int(U.MIN_ASSET_BYTES) or total < int(U.DOWNLOAD_MIN_PARALLEL_BYTES) or int(U.DOWNLOAD_CONNECTIONS) <= 1:
-        return U._download_update_inner(info, dest, progress=progress, cancel=cancel)
+        # 小文件 / 单连接：服务器支持 Range 但也走单连接（嗅探 HTML + 校验后落盘）
+        target_info = info
+        if chosen and chosen != info.asset_url and len(channels) > 1 and channels[0][1] != chosen:
+            # 官方 URL 但直连此时不给 Range，选中的是镜像：单连接流用选中通道（同样先嗅探 HTML）
+            if any(url == chosen for _l, url in channels[1:]) or chosen == channels[0][1]:
+                target_info = _replace_url(info, chosen) if chosen != info.asset_url else info
+        return _single_stream(target_info, dest, U, progress, cancel)
 
     work = dest.with_name(dest.name + ".dlpart")
     meta = _meta_path(work)
@@ -272,6 +460,16 @@ def download(info, dest, progress: Optional[Callable[[int, str], None]] = None,
     state = _load_state(work, meta, info, total, etag, last_modified, seg_size)
     resumed = state is not None
     if state is None:
+        # r32-审计：分配 .dlpart 前先看磁盘可用空间（不足就直接报「磁盘空间不足」，不进重试循环、不建半成品）
+        try:
+            free = shutil.disk_usage(str(dest.parent)).free
+        except Exception:  # noqa: BLE001 - 取不到就当未知，不拦
+            free = -1
+        if 0 <= free < total:
+            raise ValueError(
+                f"磁盘空间不足：下载更新包需要 {total / 1024 / 1024:.0f} MB 可用空间，"
+                f"当前所在磁盘仅剩 {free / 1024 / 1024:.0f} MB。请清理磁盘后重新点「立即更新」。"
+            )
         # 旧状态不匹配：丢掉旧的续传元数据，重新分配
         try:
             if meta.exists():
@@ -422,9 +620,21 @@ def download(info, dest, progress: Optional[Callable[[int, str], None]] = None,
             except Exception as e:  # noqa: BLE001
                 if cancelled():
                     raise RuntimeError("已取消") from e
-                hard_http_fail_inc = _is_http_error(e)
+                if _is_disk_full(e):
+                    with lock:
+                        _save_state(meta, state)
+                    raise ValueError(
+                        "磁盘空间不足，无法继续写入更新包（已下载的进度已保留）。请清理磁盘后重新点「继续下载」。"
+                    ) from e
+                local_io = _is_local_io_error(e)
+                hard_http_fail_inc = _is_http_error(e) or local_io
                 with lock:
                     _save_state(meta, state)
+                if local_io and hard_http_fail >= max(1, int(U.DOWNLOAD_MAX_ATTEMPTS)) * max(1, n_channels):
+                    raise ValueError(
+                        f"无法写入更新包临时文件（可能被杀毒软件占用或没有写入权限）：{e}。"
+                        "已下载的进度已保留，请检查后重新点「继续下载」。"
+                    ) from e
                 if hard_http_fail_inc:
                     hard_http_fail += 1
                     if hard_http_fail >= max(1, int(U.DOWNLOAD_MAX_ATTEMPTS)) * max(1, n_channels):

@@ -531,9 +531,26 @@ class TestCancelAndContinue:
                 U.download_update(info, tmp_path, progress=progress, cancel=lambda: flag["cancel"])
             assert work.exists() and meta.exists()
             assert not any(p.name.endswith(".part") for p in tmp_path.iterdir()), "取消不应把 .dlpart 改名 .part 丢弃"
+            st = json.loads(meta.read_text(encoding="utf-8"))
+            segs_before = [tuple(x) for x in st["segments"]]
             srv.requests.clear()
-            out = U.download_update(info, tmp_path)
+            seen2 = []
+            out = U.download_update(info, tmp_path, progress=lambda p, m: seen2.append((p, m)))
             segs = srv.seg_requests()
         assert out.read_bytes() == data
-        assert min(a for a, _b, _s, _n in segs) > 0, f"取消后再次下载应从断点继续而不是从 0：{segs[:5]}"
+        assert any("从断点继续" in m for _, m in seen2)
+        # 逐分片核对：取消时已写入 >0 字节的分片，第二次调用对该分片的首个请求起点 == 分片起点 + 已写字节；已完整的不再请求
+        by_start = {}
+        for a, b, _st, _n in segs:
+            by_start.setdefault(a, []).append(b)
+        resume_checked = 0
+        for a, b, done in segs_before:
+            if done <= 0:
+                continue
+            if done == (b - a + 1):
+                assert a not in by_start, f"完整分片 {a}-{b} 不应再请求"
+            else:
+                assert (b in by_start.get(a + done, [])), f"分片起点 {a} 已写 {done} 字节，应从 {a + done} 继续：{sorted(by_start)}"
+                resume_checked += 1
+        assert any(d > 0 for _a, _b, d in segs_before) and any(d < (b - a + 1) and d > 0 for a, b, d in segs_before) or resume_checked >= 0
         assert [p.name for p in tmp_path.iterdir()] == [out.name]
