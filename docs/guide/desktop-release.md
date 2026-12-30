@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r31
-uv run python scripts/build_installer.py --version 1.4.2-r31 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r32
+uv run python scripts/build_installer.py --version 1.4.2-r32 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r31
+uv run python scripts/build_installer.py --version 1.4.2-r32
 ```
 
 Outputs:
@@ -302,6 +302,23 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
+
+### r32: 更新包下载可断点续传：断网/切换或关闭 VPN 自动重连，暂停后下次接着下（2026-12-30）
+
+用户实测反馈：r30 用户点更新下载 r31 安装包时，`下载失败（分片 58720256-67108863 重试 4 次后仍失败）：<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING]…>`（第 8 个 8 MB 分片连接被掐断，旧 r23 下载器每分片最多 4 次、退避 0.4/0.8/1.2 s，且整次失败后丢弃全部进度）。要求：只要有网，哪怕下到一半、断网、切换 VPN、关闭 VPN 都能自动接着下完。
+
+- **新下载引擎**（新增 `core/update/resumable.py`；`updater.download_update → _download_with_acceleration` 委托它）：
+  - **进度落盘**：数据写在 `<asset>.dlpart`（预分配），各分片已写入字节写在 `<asset>.dlpart.json`（约每 0.5 s 及每次出错时原子替换）。整次失败、用户暂停/取消、程序退出后**再次调用 `download_update`（或重开更新框点继续）就从各分片已写入的偏移继续 Range**，不再从 0 开始；已完成的分片不再请求。
+  - **网络类错误无限重试**：TLS EOF / 连接重置 / 超时 / 连接提前结束等瞬时错误按 0.4s 起指数退避（封顶 8 s）持续重试，直到恢复或用户取消（不再有「重试 4 次后失败」）；等待用可中断睡眠，取消/暂停能立即打断。
+  - **同一分片内自动换通道续传**：每个请求失败后下一次轮换到下一个通道（GitHub 直连 → gh-proxy.com → gh-proxy.org → ghproxy.net），带着已写入偏移继续 Range；官方资产与镜像的 ETag/大小一致（实测 r31 资产三处均为 `bytes 0-0/212703942`、ETag `"0x8DF64A0F8183CD7"`），所以 VPN 关闭后由镜像把剩余分片补完、VPN 恢复后切回直连。不支持分片的镜像（非 206 / Content-Range 不符 / ETag 与源不同）只被跳过。
+  - **校验不变**：直连（首选源）的 ETag/Last-Modified 变了 → 旧进度作废、从头下载；sha256/大小/HTML 校验失败 → `ValueError`、半成品改名 `.part` 保留并删除续传状态（不把坏数据当成功）。硬 HTTP 4xx/5xx 才计次（每通道 `DOWNLOAD_MAX_ATTEMPTS` 次，全硬失败才抛 `ConnectionError`，进度保留）。服务器不支持 Range 时仍退回旧单连接流。
+  - 仅当 `info.url` 是官方 `github.com/.../releases/download/...` 才加入公共镜像备选；本地假服务器/单元测试 URL 行为不变。
+- **更新框 `UpdateDialog` / `_UpdateWorker`**：
+  - 下载中「立即更新」变「**暂停下载**」（「取消下载」按钮与暂停等价）：暂停后保留 `.dlpart/.dlpart.json`，按钮变「**继续下载（从 x%）**」、进度条保留、状态文字说明「已暂停下载（已下载 x%）。点继续下载接着下，不会重新开始」。
+  - 下载中点关闭（标题栏 ×/Alt+F4/Esc）= **暂停并关窗**（不再强制等下载完）；退出程序同样保留进度。重新打开更新框（`UpdateDialog.__init__` 调 `U.resume_progress(info)`）直接显示进度条与「继续下载（从 x%）」。
+  - 下载失败但已有进度：按钮「继续下载（从 x%）」（没有进度则仍是「立即更新」）。源码 checkout 模式（git）与注入的自定义 downloader（测试）不显示暂停/继续，行为同旧版。
+  - 新增 `updater.resume_progress(info)`（只读：校验 .dlpart 大小、sha256、分片表后返回 1~99 百分比；无/错配/损坏返回 0）与 `updater.discard_resume_state(info)`（明确放弃时清理）。
+- 版本 bump 到 1.4.2-r32。
 
 ### r31: 反馈默认附上当天日志（可逐次取消）+ 日志可诊断性增强（2026-12-28）
 

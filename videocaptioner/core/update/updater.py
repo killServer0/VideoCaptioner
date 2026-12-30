@@ -31,6 +31,9 @@ r31：直连 API 与直连 Releases 网页都失败时（例如没开 VPN / 代�
 （``core.github_channels``：gh-proxy.com / gh-proxy.org 读 API，gh-proxy.com / gh-proxy.org / ghproxy.net
 下载安装包）。镜像返回的 release 指纹（tag + 资产名 + 大小 + sha256 digest）至少两个一致才直接采信；只有
 一个可用时记录警告后使用。下载仍是同样的 sha256 校验，校验失败（内容被篡改/损坏）不会静默换源。
+r32：更新包下载改为「可断点续传 + 自动重连 + 自动换通道」引擎（``core/update/resumable.py``）：分片进度落盘到
+``.dlpart.json``，网络类错误无限退避重试并在 GitHub 直连 / gh-proxy.com / gh-proxy.org / ghproxy.net 之间逐请求
+轮换、带着已写入的偏移续传，因此断网、切换或关闭 VPN、整次失败/取消后再次点击「立即更新」都能接着下。
 """
 
 from __future__ import annotations
@@ -44,8 +47,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -54,6 +55,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from videocaptioner.core import github_channels
+from videocaptioner.core.update import resumable
 from videocaptioner.core.utils.logger import setup_logger
 
 logger = setup_logger("updater")
@@ -77,6 +79,8 @@ DOWNLOAD_MIN_PARALLEL_BYTES = 4 * 1024 * 1024  # 小于 4 MB 的文件直接单�
 DOWNLOAD_MAX_ATTEMPTS = 4  # 每个分片最多尝试 4 次（首次 + 3 次重试）
 DOWNLOAD_RETRY_BACKOFF = 0.4  # 秒；第 n 次失败后等 n * backoff
 DOWNLOAD_READ_TIMEOUT = 20.0  # 秒；单次 socket 读/连接的静默超时，超过即视为连接卡死并重连续传
+# r32：续传状态文件后缀（与 <asset>.dlpart 同目录）；存在它 = 下次 download_update 可以接着下
+RESUMABLE_STATE_SUFFIX = ".dlpart.json"
 
 _HEX64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _VERSION_CORE = re.compile(r"(\d+(?:\.\d+)*)(?:[-_.]?r(\d+))?", re.IGNORECASE)
@@ -645,6 +649,10 @@ def download_update(
                 errors.append(f"{label}: {e}")
                 last_exc = e
                 logger.warning("下载更新包失败（通道 %s）：%s", label, e)
+                # r32：resumable 引擎内部已按请求轮换全部通道（直连+镜像）并保留 .dlpart 续传状态；
+                # 它报「所有通道都不支持分片续传 / 硬失败」时，外层再逐个前缀重试也没有意义 → 直接停
+                if getattr(e, "vc_all_channels_exhausted", False):
+                    break
                 if idx == len(candidates) - 1:
                     break
         if isinstance(last_exc, ValueError):
@@ -668,18 +676,8 @@ def _download_with_acceleration(
     progress: Optional[Callable[[int, str], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
 ) -> Path:
-    """r23：探测 Range 支持 → 能并行就并行，否则单连接。"""
-    plan = _probe_range(info.asset_url, cancel=cancel, timeout=DOWNLOAD_READ_TIMEOUT)
-    if plan is not None:
-        total, validator = plan
-        if total >= DOWNLOAD_MIN_PARALLEL_BYTES and total >= MIN_ASSET_BYTES and DOWNLOAD_CONNECTIONS > 1:
-            try:
-                return _download_parallel(
-                    info, dest, total=total, validator=validator, progress=progress, cancel=cancel
-                )
-            except _RangeUnsupported:
-                logger.info("下载服务器不支持 Range 分片，退回单连接下载：%s", info.asset_name)
-    return _download_update_inner(info, dest, progress=progress, cancel=cancel)
+    """r32：可断点续传、自动重连、自动切换通道的下载（实现见 ``core/update/resumable.py``）。"""
+    return resumable.download(info, dest, progress=progress, cancel=cancel, updater=sys.modules[__name__])
 
 
 def _probe_range(
@@ -692,207 +690,12 @@ def _probe_range(
         return None
     if cancel is not None and cancel():
         return None
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "application/octet-stream",
-                "Accept-Encoding": "identity",
-                "Range": "bytes=0-0",
-            },
-        )
-        with urlopen(req, timeout=timeout) as resp:  # type: ignore[attr-defined]
-            status = getattr(resp, "status", None)
-            if status is None:
-                try:
-                    status = resp.getcode()
-                except Exception:  # noqa: BLE001
-                    status = None
-            if status != 206:
-                return None
-            headers = getattr(resp, "headers", None)
-            content_range = ""
-            validator = ""
-            if headers is not None:
-                content_range = str(headers.get("Content-Range") or "")
-                validator = str(headers.get("ETag") or headers.get("Last-Modified") or "")
-            m = re.match(r"bytes\s+0-0/(\d+)", content_range.strip())
-            if not m:
-                return None
-            total = int(m.group(1))
-            try:
-                resp.read(1)
-            except Exception:  # noqa: BLE001
-                pass
-            if total <= 0:
-                return None
-            return total, validator
-    except Exception as e:  # noqa: BLE001 - 探测失败只意味着走单连接
-        logger.debug("Range 探测失败（将使用单连接下载）：%s", e)
+    res = resumable._probe_one(url, timeout, sys.modules[__name__])
+    if res["kind"] != "range":
+        if res["kind"] == "error":
+            logger.debug("Range 探测失败（将使用单连接下载）：%s", res["error"])
         return None
-
-
-def _download_parallel(
-    info: UpdateInfo,
-    dest: Path,
-    total: int,
-    validator: str,
-    progress: Optional[Callable[[int, str], None]] = None,
-    cancel: Optional[Callable[[], bool]] = None,
-) -> Path:
-    """r23：多连接分片下载（每个分片独立重试 + 从已写入偏移续传），全部到齐后统一校验。"""
-    work = dest.with_name(dest.name + ".dlpart")
-    seg_size = max(1, int(DOWNLOAD_SEGMENT_BYTES))
-    segments = []
-    offset = 0
-    while offset < total:
-        end = min(total - 1, offset + seg_size - 1)
-        segments.append((offset, end))
-        offset = end + 1
-    workers = max(1, min(int(DOWNLOAD_CONNECTIONS), len(segments)))
-
-    # 预分配文件（不实际写零到磁盘，NTFS 上很快）；各线程用独立的 r+b 句柄按偏移写入
-    with open(work, "wb") as f:
-        f.truncate(total)
-
-    lock = threading.Lock()
-    abort = threading.Event()
-    state = {"done": 0, "last_percent": -1}
-    started_at = time.monotonic()
-
-    def report(force_final: bool = False) -> None:
-        if progress is None:
-            return
-        with lock:
-            percent = min(100, int(state["done"] * 100 / total))
-            if percent == state["last_percent"] and not force_final:
-                return
-            state["last_percent"] = percent
-        if percent >= 100 and not force_final:
-            # 100% 留给校验通过后的「下载完成」消息
-            percent = 99
-        try:
-            elapsed = max(0.001, time.monotonic() - started_at)
-            speed = state["done"] / elapsed / (1024 * 1024)
-            progress(percent, f"正在下载 {info.asset_name}（{percent}%，{speed:.1f} MB/s，{workers} 个连接并行）")
-        except Exception:  # noqa: BLE001 - 进度回调异常不影响下载
-            logger.debug("下载进度回调异常", exc_info=True)
-
-    def cancelled() -> bool:
-        return abort.is_set() or (cancel is not None and cancel())
-
-    def fetch_segment(start: int, end: int) -> None:
-        pos = start
-        last_err: Optional[Exception] = None
-        for attempt in range(1, int(DOWNLOAD_MAX_ATTEMPTS) + 1):
-            if cancelled():
-                raise RuntimeError("已取消")
-            try:
-                req = urllib.request.Request(
-                    info.asset_url,
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Accept": "application/octet-stream",
-                        "Accept-Encoding": "identity",
-                        "Range": f"bytes={pos}-{end}",
-                    },
-                )
-                with urlopen(req, timeout=DOWNLOAD_READ_TIMEOUT) as resp:  # type: ignore[attr-defined]
-                    status = getattr(resp, "status", None)
-                    if status is None:
-                        try:
-                            status = resp.getcode()
-                        except Exception:  # noqa: BLE001
-                            status = None
-                    if status != 206:
-                        raise _RangeUnsupported(f"分片请求返回 HTTP {status}")
-                    headers = getattr(resp, "headers", None)
-                    content_range = ""
-                    if headers is not None:
-                        content_range = str(headers.get("Content-Range") or "")
-                        etag = str(headers.get("ETag") or "")
-                        if validator and etag and etag != validator:
-                            raise ValueError("更新包在下载过程中发生了变化（ETag 不一致），请重新检查更新")
-                    m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range.strip())
-                    if not m or int(m.group(1)) != pos or int(m.group(3)) != total:
-                        raise _RangeUnsupported(f"Content-Range 不符合预期：{content_range!r}")
-                    with open(work, "r+b") as f:
-                        f.seek(pos)
-                        while pos <= end:
-                            if cancelled():
-                                raise RuntimeError("已取消")
-                            chunk = resp.read(min(256 * 1024, end - pos + 1))
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            pos += len(chunk)
-                            with lock:
-                                state["done"] += len(chunk)
-                            report()
-                        f.flush()
-                if pos <= end:
-                    raise ConnectionError(f"连接提前结束：分片 {start}-{end} 只收到 {pos - start} 字节")
-                return
-            except RuntimeError:
-                raise
-            except _RangeUnsupported:
-                raise
-            except ValueError:
-                raise
-            except Exception as e:  # noqa: BLE001 - 网络抖动：退避后从 pos 续传
-                last_err = e
-                if cancelled():
-                    raise RuntimeError("已取消") from e
-                if attempt >= int(DOWNLOAD_MAX_ATTEMPTS):
-                    break
-                wait = float(DOWNLOAD_RETRY_BACKOFF) * attempt
-                logger.info(
-                    "下载连接出错（分片 %d-%d，已写入到偏移 %d，第 %d/%d 次）：%s；%.1f 秒后断点续传",
-                    start, end, pos, attempt, int(DOWNLOAD_MAX_ATTEMPTS), e, wait,
-                )
-                time.sleep(min(wait, 5.0))
-        raise ConnectionError(f"下载失败（分片 {start}-{end} 重试 {DOWNLOAD_MAX_ATTEMPTS} 次后仍失败）：{last_err}")
-
-    try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vc-dl") as pool:
-            futures = [pool.submit(fetch_segment, s, e) for s, e in segments]
-            first_error: Optional[BaseException] = None
-            for fut in as_completed(futures):
-                exc = fut.exception()
-                if exc is not None:
-                    abort.set()
-                    if first_error is None:
-                        first_error = exc
-            if first_error is not None:
-                raise first_error
-        if work.stat().st_size != total:
-            raise ValueError(f"下载的文件大小不符（期望 {total}，实际 {work.stat().st_size}）")
-        first = b""
-        with open(work, "rb") as f:
-            first = f.read(512)
-        head = first.lstrip().lower()
-        if head.startswith(b"<html") or b"<html" in head or head.startswith(b"<!doctype html"):
-            raise ValueError("下载到的内容是 HTML 页面而不是安装包（可能需要代理/登录）")
-        if info.sha256:
-            actual = sha256_of_file(work)
-            if actual.lower() != info.sha256.lower():
-                raise ValueError(f"安装包校验失败（sha256 不一致：期望 {info.sha256[:12]}…，实际 {actual[:12]}…）")
-        os.replace(work, dest)
-        logger.info("多连接下载完成并校验通过：%s（%d 字节，%d 个分片 / %d 个连接）", info.asset_name, total, len(segments), workers)
-        if progress is not None:
-            progress(100, f"下载完成：{info.asset_name}")
-        return dest
-    except _RangeUnsupported:
-        abort.set()
-        _discard_partial(work)
-        raise
-    except Exception:
-        abort.set()
-        _discard_partial(work)
-        raise
+    return int(res["total"]), str(res["etag"] or res["last_modified"] or "")
 
 
 def _download_update_inner(
@@ -1230,6 +1033,60 @@ def update_from_source(progress: Optional[Callable[[int, str], None]] = None) ->
         return False, f"git 更新失败：{e}"
 
 
+def resume_progress(info: UpdateInfo) -> int:
+    """r32：若 ``release_download_dir()`` 里存有与 info 匹配的未完成续传状态（.dlpart.json + .dlpart），
+    返回已下载的整数百分比（1~99）；没有可续传的进度时返回 0。只读，不联网、不改文件。"""
+    try:
+        dest_dir = release_download_dir()
+        dest = dest_dir / info.asset_name
+        work = dest.with_name(dest.name + ".dlpart")
+        meta = resumable._meta_path(work)
+        if not work.exists() or not meta.exists():
+            return 0
+        import json as _json
+
+        st = _json.loads(meta.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            return 0
+        if st.get("asset_name") != info.asset_name or int(st.get("total") or 0) <= 0:
+            return 0
+        if info.sha256 and str(st.get("sha256") or "") != str(info.sha256):
+            return 0
+        # 远端 ETag 变了（文件已替换）→ 不算可续传（调用方应从头下）；这里无法联网核对，只做本地校验
+        if work.stat().st_size != int(st["total"]):
+            return 0
+        segs = st.get("segments") or []
+        total = int(st["total"])
+        done = 0
+        expect = 0
+        for seg in segs:
+            a, b, d = int(seg[0]), int(seg[1]), int(seg[2])
+            if a != expect or not (0 <= d <= b - a + 1):
+                return 0
+            expect = b + 1
+            done += d
+        if expect != total or done <= 0 or done >= total:
+            return 0
+        return max(1, min(99, int(done * 100 / total)))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def discard_resume_state(info: UpdateInfo) -> None:
+    """r32：放弃 info 的未完成续传数据（删除 .dlpart / .dlpart.json；只用于明确放弃/清理，下载失败/暂停时不会调用）。"""
+    try:
+        dest_dir = release_download_dir()
+        work = (dest_dir / info.asset_name).with_name(info.asset_name + ".dlpart")
+        for path in (work, resumable._meta_path(work)):
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def release_download_dir() -> Path:
     from videocaptioner.config import APPDATA_PATH
 
@@ -1267,5 +1124,8 @@ __all__ = [
     "update_from_source",
     "release_download_dir",
     "is_downloading_update",
+    "RESUMABLE_STATE_SUFFIX",
+    "resume_progress",
+    "discard_resume_state",
     "shutil",
 ]
