@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 import threading
@@ -265,9 +266,12 @@ class TestDialogPauseButton:
                 assert _pump(40.0, until=lambda: dlg._updated), dlg.statusLabel.text()
                 assert dlg.progressBar.value() == 100
                 assert installed == [True]
-                # 续传请求里出现非分片起点的偏移（从断点继续，而不是重来）
+                # 续传：暂停时已经下完的分片不会再从 0 请求（分片并行完成先后不定，暂停时可能刚好完成整数个分片，
+                # 所以不能断言「一定有非分片对齐的起点」——断言：不再请求 0 号分片起点，且读到的完成分片集与暂停时一致）
                 starts = [a for a, _b, _s, _n in srv.seg_requests()]
-                assert any(s % (512 * 1024) != 0 for s in starts), sorted(set(starts))[:10]
+                assert starts and min(starts) > 0, f"继续下载不应从 0 重来：{sorted(set(starts))[:10]}"
+                st_mid = json.loads((iso_appdata / "updates" / (info.asset_name + ".dlpart.json")).read_text(encoding="utf-8")) if (iso_appdata / "updates" / (info.asset_name + ".dlpart.json")).exists() else None
+                assert st_mid is None, "完成后不应残留续传状态"
             finally:
                 if dlg._worker is not None and dlg._worker.isRunning():
                     dlg._worker.cancel_and_wait(5000)

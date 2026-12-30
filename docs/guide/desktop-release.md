@@ -63,10 +63,10 @@ uv pip install --python .venv/Scripts/python.exe pyinstaller static-ffmpeg pefil
 # Inno Setup 6 must be installed (winget/choco or from jrsoftware.org)
 
 # 1) PyInstaller onedir bundle + zip; 2) single-file Setup.exe
-uv run python scripts/build_desktop.py --clean --version 1.4.2-r32
-uv run python scripts/build_installer.py --version 1.4.2-r32 --skip-bundle
+uv run python scripts/build_desktop.py --clean --version 1.4.2-r33
+uv run python scripts/build_installer.py --version 1.4.2-r33 --skip-bundle
 # or both steps at once:
-uv run python scripts/build_installer.py --version 1.4.2-r32
+uv run python scripts/build_installer.py --version 1.4.2-r33
 ```
 
 Outputs:
@@ -302,6 +302,20 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **看门狗真机复核（无需改动）**：r24 冻结 exe + 真实看门狗进程 + TerminateProcess 硬杀 GUI（隔离 VIDEOCAPTIONER_APPDATA，带一条 running 的批量任务 journal）：旧 GUI 退出码 15 → 看门狗日志 父进程已退出，exit code=15 → 任务 … 最近 600 秒内第 1 次崩溃重启 → 已自动重启：['…VideoCaptioner.exe','--resume-job', 'wdtest-2']，新 PID 在约 2 秒内起来并出现 已自动恢复 1 个未完成任务（上次异常退出） + 重新 开始任务：…（批量转录）；新 GUI 又拉起新看门狗。另验证：退出码 0 且 clean_exit=true（托盘退出/更新退出）不重启；无 pending 任务不重启；单任务重启预算（每任务 10 分钟 5 次）由单测覆盖。
 - 测试：新增 	ests/test_r25_update_edge_cases.py（12 项：设置页 checkUpdate 三种结果/防重入/委托入口带 probe；UpdateDialog 下载中拒绝关闭稍后再成功、失败后重试成功、closeEvent 忽略、report_busy 状态、hint 显隐；恢复快照全文件缺失不弹提示并消费、坏快照容错）、	ests/test_r25_crash_resume_scheduler.py（4 项：真实调度器 + 真实 job_journal 的崩溃续跑：转录完成后崩→从字幕阶段续跑不重转录→合成→已完成→journal done；转录阶段崩→从头全流程；重复 restore 幂等；中间产物缺失回退全量）、	ests/test_r25_quit_during_update_download.py（4 项，含真子进程退出码 0 断言）。
 - 版本 bump 到 1.4.2-r25。
+
+### r33: 更新下载审计加固（prove-it）——HTML 劫持防护 / 磁盘不足与本地 IO 错误处理 / 暂停归属（2026-12-30）
+
+对 r32 的「可断点续传下载」做逐路径审计（checklist：直连/镜像 206、全通道 200 HTML、单连接流、磁盘空间、失败/取消/暂停归属、校验），修掉 3 个真实缺陷并补 11 项边界测试：
+
+- **被劫持/代理错误页 HTML 被当安装包落盘**（`core/update/resumable.py`）：旧逻辑探测遇到第一个非 206（如校园网/欠费页返回 200 整页 HTML、或镜像限流 403 页面）就退回旧单连接流；若 `info.sha256` 为空（旧 UpdateInfo）且页面 ≥1 MB，HTML 会被流式写成 `.exe`。现在：
+  - `_probe_channels` 不再遇到第一个非 206 就停：记入候选并继续探测其它通道，只要有一个通道返回 206+有效 total 就用它做分片续传（直连被劫持仍可经镜像下完）；
+  - 没有任何 Range 通道时走新的 `_single_stream`：先嗅探首块是否 `<html`/`<!doctype html` → 抛 `ValueError("…HTML 页面而不是安装包…")` 且**不落盘 `.exe`**（半成品改名 `.part` 保留）；否则流式写临时文件、校验大小/sha256 后原子落盘；
+  - 多通道都非 Range：按候选顺序逐个 `_single_stream` 尝试（HTML/断连的通道跳过，全坏才报错并把各通道原因列出）。
+- **磁盘空间不足/本地 IO 错误被当网络错误无限重试**：`download()` 分配 `.dlpart` 前先 `shutil.disk_usage(dest.parent).free` 预检（不足 `total` → `ValueError("磁盘空间不足…")`，不建文件、不发请求、不进重试循环）；分片/单连接写入时遇 `ENOSPC`/WinError 112 → `ValueError("磁盘空间不足…已下载的进度已保留…")`（保存状态后停，清理空间再点继续可续传）；本地文件占用/无权限（`OSError` 非网络类子类）按硬失败计次，超过每通道上限后提示「可能被杀毒软件占用或没有写入权限」。
+- **暂停瞬间的错误文案被误报为失败**：`_pause_download` 置 `_pause_owner`，done 回来无论是否是「已取消」都走暂停收尾（「已暂停下载（已下载 x%）」→ 按钮「继续下载（从 x%）」）；done 后 `_pause_owner` 清掉，之后真正的失败仍走失败分支。
+- 测试：新增 `tests/test_r32_audit_fixes.py`（11 项：单通道 HTML（含无 sha）拒收且不落 `.exe`、代理 200 错误页、主通道被劫持→镜像 Range 下完、全通道 HTML 报 HTML 且无残留、不支持 Range 的真二进制仍单连接下完、磁盘预检不足不落文件、单连接写盘 ENOSPC 报「磁盘空间不足」、暂停归属状态机、经 `updater.download_update` 的端到端 HTML→镜像备选 / 单通道 HTML / 好主通道忽略 403 HTML 镜像）。另外用变异测试把 7 个 bug（不存状态、续传清零、限 4 次、跳过 sha、重试重置 pos、不换通道、HTML 嗅探失效）逐个放回去，确认 r32/r33 测试都能抓到（`_work\r32_log\mutate_probe_out.txt`、`mutate_new_tests_out.txt`）。
+- **已知限制**：服务器完全不支持 Range（连镜像都只返回 200）时只能单连接流，无法按字节续传；暂停后只能从头重下。正常 GitHub 资产与三个公共镜像均支持 Range（实测 206），只有极端被劫持场景落到此路。
+- 版本 bump 到 1.4.2-r33。
 
 ### r32: 更新包下载可断点续传：断网/切换或关闭 VPN 自动重连，暂停后下次接着下（2026-12-30）
 
