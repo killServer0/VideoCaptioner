@@ -529,6 +529,52 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 合并后最终全量回归（master `9b4feb1`）：**763 passed / 0 failed**，200.59 s，EXIT 0（`_work\r28_full_regression_final.txt`）；ruff 全通过。
 - 原始记录：`_work\r28_full_regression.txt`、`_work\r28_full_regression_final.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
+### 13.9f r32：更新包下载可断点续传——断网/切换或关闭 VPN 自动重连换通道，暂停后下次接着下（2026-12-30 14:31 +08 发布完成）
+
+用户实测（r30 用户更新到 r31）：`更新失败：下载失败（分片 58720256-67108863 重试 4 次后仍失败）：<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING]…>`。旧 r23 下载器：每分片最多 4 次（退避 0.4/0.8/1.2s）、整次失败丢弃全部进度、单连接退路无重试。用户要求：只要有网，任何时候断线/切换 VPN/关闭 VPN 都能自动接着下完——做到。
+
+**1) 新下载引擎 `core/update/resumable.py`（约 500 行；`updater.download_update → _download_with_acceleration` 委托它）**
+- **进度落盘**：数据写 `<asset>.dlpart`（预分配），各分片已写字节写 `<asset>.dlpart.json`（约每 0.5s 及每次出错时经 `.tmp` + `os.replace` 原子更新）。整次失败、用户暂停/取消、程序退出后再次调用（或重开更新框点继续）→ `_load_state` 校验（version/asset_name/total/sha256/etag/last_modified/seg_size/分片表连续性/文件大小）通过后从**各分片已写入偏移**继续 Range；已完成分片零请求。状态不匹配/corrupt → 丢弃重来。
+- **网络类错误无限重试**：TLS EOF/连接重置/超时/连接提前结束/URLError → 指数退避 0.4s 起（×2，封顶 8s），不设次数上限；退避用 `_interruptible_sleep`（50ms 步进查 cancel）可被暂停/取消即时打断。只有 `urllib.error.HTTPError`（4xx/5xx）才算硬失败：每通道 `DOWNLOAD_MAX_ATTEMPTS` 次，全通道都硬失败才抛 `ConnectionError`（带 `vc_all_channels_exhausted` 标记，且状态保留）。
+- **同一分片内自动轮换通道续传**：`_channels_for(info)` = 官方 github.com release 资产才追加公共只读镜像（`gh-proxy.com` → `gh-proxy.org` → `ghproxy.net`，`github_channels.download_mirrors()`）；选中通道排最前。每次请求失败（网络类或该通道返回非 206/Range 不符/ETag 与源不同）→ `turn += 1` 换下一通道，带着 `pos` 发新 Range，从已写入偏移续传。echo 官方资产与三镜像实测 ETag/大小一致（r31 资产：`206 bytes 0-0/212703942`、`ETag "0x8DF64A0F8183CD7"`、Last-Modified 相同；r31 直连与 gh-proxy 中段 Range 100B 字节 sha 一致）→ 所以 VPN 关闭后由镜像补完、恢复后切回直连。
+- **校验不变**：新建状态同时写 `etag_in_use/last_modified_in_use`；源 ETag（或仅有 Last-Modified 时）变了 → `ValueError`（或续传时源与探测不一致→旧状态作废从头下；`_load_state` 里 ETag 不符返回 None）；sha256/大小/HTML 失败 → `ValueError`、`_discard_corrupt` 把 `.dlpart` 改名 `.part` 保留、删除 `.json` 状态；成功后 `os.replace(work, dest)` 并删状态。探测/分片请求的 ETag 比较：主通道（或唯一通道）不符 → ValueError；镜像备选不符 → `_RangeUnsupported` 仅跳过。
+- **不支持 Range**（探测非 206）或文件 < `DOWNLOAD_MIN_PARALLEL_BYTES` 或连接数 ≤1 → 退回旧 `_download_update_inner` 单连接流（不可分片续传，行为同 r23）。
+- **探测阶段** `_probe_channels`：网络类错误无限退避重试（每 1/2/4/10… 次记 WARNING + 进度「网络暂时不可用，正在自动重试（第 n 次）…」）；HTTP 状态错误按每通道 MAX 次；全部失败抛带标记的 ConnectionError。
+
+**2) `updater.py`**
+- 删除被取代的 r23 `_download_parallel`（约 -220 行）；`_probe_range(url)` 保留（改走 `resumable._probe_one`）；`download_update` 外层通道循环保留 r31 行为：直连 ValueError 不换源；`vc_all_channels_exhausted` 时停；其余失败仍按镜像前缀逐个调用（兼容 r31 测试）。
+- 新增 `resume_progress(info) -> int`（只读：校验存在/大小/sha/分片表后返回 1~99%，否则 0）、`discard_resume_state(info)`、常量 `RESUMABLE_STATE_SUFFIX=".dlpart.json"`；`__all__` 增补。`VideoCaptioner.spec` hiddenimports 增 `videocaptioner.core.update.resumable`。
+
+**3) `UpdateDialog.py`**
+- `_UpdateWorker.can_pause()`：真实下载（未注入自定义 downloader、非源码模式）。下载中 `updateButton` 变「**暂停下载**」→ 点击 `_pause_download()`（置 `_paused`，`worker.cancel()`；状态即时写盘，done 收到「已取消」后正常收尾）。
+- `_on_done`：`_paused` 或（「已取消」且 can_pause）→ 进度文件读 `U.resume_progress(info)`，更新 `_resume_pct`、进度条、按钮「**继续下载（从 x%）**」、状态「已暂停下载（已下载 x%）。点「继续下载」接着下，不会重新开始；也可以稍后回来继续。」；不弹错误 InfoBar。失败分支：若 `resume_progress>0` 按钮亦为「继续下载（从 x%）」，否则「立即更新」，保留原「更新失败」状态与错误 InfoBar。
+- 下载中点关闭（closeEvent/reject）：can_pause → 暂停并置 `_close_after_pause`，done 后 `QTimer.singleShot(0, self.close)`；reject 对 `_close_after_pause` 直接 super().reject() 不弹「任务正在运行」确认。自定义 downloader/源码模式仍沿用旧「下载期间不能关闭」提示（旧测试不变）。
+- `__init__` 检测 `U.resume_progress(info)`：进度条显示已下载%、按钮「继续下载（从 x%）」、状态「上次已下载 x%，点「继续下载」接着下（不重新开始）」。`_on_progress` 记 `_resume_pct=max(...)`。「取消下载」按钮暂停时与暂停等价（保留进度）。
+- 托盘退出 `cancel_pending_update_download` 仍用 worker.cancel：下载线程收尾时状态已落盘 → 退出后进度保留。
+
+**4) 测试**
+- 新增 `tests/test_r32_resumable_download.py` 18 项：连续 10/24 次硬断自愈（旧上限 4 次会失败）、分片中途截断精确偏移续传、取消即时打断 5s 退避、取消保留 .dlpart+.json、再次调用从断点继续（校验每个未完成分片首个续传起点 == 分片起点+已写字节、完整分片零请求、进度首值 ≥ 已下载%）、人为半完成状态仅补后半、ETag 变化旧进度作废从 0 重下、sha 不符 .part 保留并删状态、corrupt/错配状态忽略、主通道半途硬断→备通道从已写偏移接上、主通道发部分字节后硬断→备通道续传精确对齐、备 ETag 不符跳过、HTTP 500 探测/分片计次封顶、探测阶段连续 8 次被断→重试至恢复并下完、取消后新调用下完（续传请求起点>0）。
+- 新增 `tests/test_r32_update_dialog_resume.py` 13 项：resume_progress 各种状态、打开即显示进度/继续按钮、无进度=立即更新、源码模式不显示续传、自定义 downloader 行为不变、真实 downloader 对话框暂停→继续→完成（续传请求含非分片起点偏移）、关窗=暂停保留进度+重开显示继续并完成、有进度失败→继续下载按钮、无进度失败→立即更新。
+- `tests/test_r23_fast_download.py`：`etag_change` 假服务器改为「第一个 >1B 的分片请求返回 v1，之后 v2」（新引擎开头可能多一次探测导致旧 `len(requests)>2` 不触发）；r23 其余 11 项断言未改、全过。
+- 环境相关（非产品缺陷）：全量回归需干净 `PSModulePath`（只含 WindowsPowerShell 5.1 目录；本机环境把 PS7 的 `Microsoft.PowerShell.Archive` 泄漏给 powershell.exe 5.1，使 `test_r19_update_pipeline.py::TestPortableZipUpgrade::test_portable_upgrade_actually_overwrites_without_nesting` 假失败，`Expand-Archive` 报 `ExtractToDirectory` 参数数不符——已在 `_work\r32_log\run_full_regression_r32.py` 处理，单独用干净 PSModulePath 跑 r19+r32 66 项全过）；以及本机 PATH 里有历史 r25 探针留下的 `_work\r25_prove\bdpan_cli\bdpan.exe`，使 `test_r25_media_pipeline.py::TestDownloadChain::test_missing_tools_raise_tool_missing` 假失败（runner 里把该目录从 PATH 去掉后全过）。
+- 最终全量回归：**891 passed / 0 failed / 0 skipped**（44 模块，236.96 s，EXIT 0，`_work\r32_log\full_regression.txt`）；ruff 全通过。
+- 真实网络探针：① `probe_live_resume.py`：真实 r31 Setup 取消于 2.22%（done_bytes 4,718,592）→ 再次调用显示「从断点继续」→ 4.4s 后 done_bytes 7,077,888（从断点继续写入）；② `probe_ui_pause_resume.py`（offscreen 真实 UpdateDialog + 真实网络 + 隔离 APPDATA）：点开始→「暂停下载」→ 3% 时点暂停 →「继续下载（从 3%）」→ 点继续（状态「正在从 3% 继续下载…」、进度从 3% 起）→ 5% 再暂停 → 关闭窗口（`dlpart 212,709,942` + `dlpart.json` 保留，状态 11,796,480 字节=5%）→ 新开 UpdateDialog「继续下载（从 5%）」→ 点继续 151 s 后 100% 完成、`installer called`、文件 212,703,942 字节、SHA-256 与官方 r31 一致、`.dlpart/.json` 清理干净。输出 `_work\r32_log\probe_ui_pause_resume_out.txt`；截图 `_work\r32_log\ui_shots\01_before_start.png` `02_downloading_pause_button.png` `03_paused_resume_button.png` `04_resumed_downloading.png` `05_paused_again_progressed.png` `06_reopened_shows_continue.png`。
+- 曾出现一次 14:12 的全量回归崩溃（EXIT 3221226505，卡在 r25_update_edge_cases 后的收集/执行）：给子进程干净 PSModulePath 后重跑两次均稳定完成（891 项），未复现。
+
+**5) 冻结包（`_work\r32_build`，已复制 `artifacts\`）**
+- `videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r32`；ProductVersion `1.4.2-r32` / FileVersion `1.4.2.32`；PYZ 含 `videocaptioner.core.update.resumable`、`core.update.updater`、`ui.components.UpdateDialog`、`core.github_channels`。
+- 隔离 APPDATA + offscreen 冒烟：`VideoCaptioner.exe` 14s 存活；`logs/app.log` 19 行全部带毫秒时间戳、含启动横幅与 `VideoCaptioner 1.4.2-r32 | frozen=True` 及诊断。证据 `_work\r32_log\frozen_verify_r32.json`。
+- 资产（API digest 与本地一致）：
+  - `VideoCaptioner-Setup-win64-1.4.2-r32.exe` 212,728,185 B `f57924cd2aee6d3d02ae492cc8282f90ced404b9f00a545c701b2a922db6edc0`
+  - `VideoCaptioner-1.4.2-r32-windows-x64.zip` 289,947,965 B `fa2c9b1a0d152d2454aba48c719077d7ff978f68b97ed21b015341feb1f881fa`
+
+**6) 发布记录（2026-12-30 14:31 +08）**
+- 分支 `feat/r32-resumable-update-download`：提交 `79440e6`（含 spec 的 amend 后最终提交）→ PR **#47** https://github.com/killServer0/VideoCaptioner/pull/47 （MERGED）→ merge `6df7ee19fe2957b871655410b21d5d7b10c130e5`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪 `artifacts/`。
+- Release `v1.4.2-r32`（id `503521936`，tag `v1.4.2-r32` → `6df7ee1`，published 2026-12-30T06:31:33Z）两个资产 uploaded、API digest 与本地一致；快照 `_work\r32_release_final.json`；说明 `_work\r32_release_notes.md`。
+- 发布后更新器实测（源码）：直连 `fetch_latest_update("1.4.2-r31")` → `UpdateInfo(version='1.4.2-r32', asset=Setup…, size=212728185, sha=f57924cd…)`；`"1.4.2-r32"` → 已是最新版本。把直连 urlopen 全部模拟失败只放行镜像：同样得到 r32（大小/sha 一致）与「已是最新版本（1.4.2-r32）」。
+- **未做**：真机 `D:\VideoCaptioner` 运行中的 r29 未被触碰；未做 r31→r32 应用内升级实测（r32 的新续传下载器只在源码 offscreen 真窗口 + 源码直连真实网络上验证，以及冻结包启动冒烟）。r30/r31 的旧下载器不会自动获得此能力，需先升级到 r32 一次（可手动/镜像下载 r32 安装包）。
+- 原始记录：`_work\r32_log\`（probe_*、live_dl、ui_shots、tests_*、build_*、full_regression.txt、frozen_verify_r32.json）、`_work\r32_release_*`、`_work\r32_pr_body.md`。
+
 ### 13.9e r31：软件内反馈默认附上当天日志（可逐次取消）+ 日志可诊断性增强 + GitHub 连不上时的免 VPN 公共只读镜像回退（2026-12-28 13:10 +08 发布完成）
 
 用户需求一：软件内登录 GitHub 后提交 issue 的表单增加一个勾选框——**默认勾选**，提交时自动附带「当天的 log 文件」；可手动取消，取消只对本次生效、不记住，下次仍默认勾选；描述尽量简单易懂；同时日志本身要能保存足够必要信息，尽量对任何 bug 的排查都有帮助。

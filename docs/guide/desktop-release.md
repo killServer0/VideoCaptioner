@@ -318,6 +318,7 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
   - 下载中点关闭（标题栏 ×/Alt+F4/Esc）= **暂停并关窗**（不再强制等下载完）；退出程序同样保留进度。重新打开更新框（`UpdateDialog.__init__` 调 `U.resume_progress(info)`）直接显示进度条与「继续下载（从 x%）」。
   - 下载失败但已有进度：按钮「继续下载（从 x%）」（没有进度则仍是「立即更新」）。源码 checkout 模式（git）与注入的自定义 downloader（测试）不显示暂停/继续，行为同旧版。
   - 新增 `updater.resume_progress(info)`（只读：校验 .dlpart 大小、sha256、分片表后返回 1~99 百分比；无/错配/损坏返回 0）与 `updater.discard_resume_state(info)`（明确放弃时清理）。
+- **测试/实测**：新增 `tests/test_r32_resumable_download.py`（18 项）与 `tests/test_r32_update_dialog_resume.py`（13 项）；全量回归 **891 passed / 0 failed**（44 模块，236.96 s，EXIT 0）。真实网络 offscreen 真窗口探针：212.7 MB r31 安装包 3% 暂停 → 继续 → 5% 再暂停 → 关窗（保留 `.dlpart`+`.dlpart.json`）→ 重开显示「继续下载（从 5%）」→ 151 s 下完、SHA-256 与官方一致。
 - 版本 bump 到 1.4.2-r32。
 
 ### r31: 反馈默认附上当天日志（可逐次取消）+ 日志可诊断性增强（2026-12-28）
