@@ -62,8 +62,6 @@ class _AssetServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if mode == "etag_change":
-                    outer.etag = '"v2"' if len(outer.requests) > 2 else '"v1"'
                 etag = outer.etag
                 total = len(data)
                 start, end = 0, total - 1
@@ -75,6 +73,17 @@ class _AssetServer:
                     end = int(b) if b else total - 1
                     end = min(end, total - 1)
                     partial = True
+                if mode == "etag_change":
+                    # r32：第一个真实分片请求（长度 > 1 字节的 Range；此前可能有 bytes=0-0 探测，4 个分片请求
+                    # 并发到达的先后也不定）返回 v1，之后（含续传）一律 v2。旧实现只有 1 次 bytes=0-0 探测，
+                    # 所以 len(requests) > 2 能触发；新实现探测可能多一次，会在第 2 个请求就换 → 改按是否分片判断。
+                    is_segment = partial and (end - start + 1) > 1
+                    with outer.lock:
+                        if is_segment and not outer.cut_done:
+                            outer.cut_done = True
+                            etag = '"v1"'
+                        else:
+                            etag = '"v2"'
                 if partial:
                     body = data[start : end + 1]
                     self.send_response(206)

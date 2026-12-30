@@ -96,6 +96,7 @@ hiddenimports = [
     "videocaptioner.core.feedback",
     "videocaptioner.core.feedback_log",
     "videocaptioner.core.github_channels",
+    "videocaptioner.core.update.resumable",
     "videocaptioner.ui.components.FeedbackDialog",
 ]
 hiddenimports += collect_submodules("qfluentwidgets")
