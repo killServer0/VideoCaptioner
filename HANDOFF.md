@@ -529,6 +529,47 @@ $env:VIDEOCAPTIONER_APPDATA='D:\!XZ\TRAE_Work\Video\_work\r21_check_appdata'   #
 - 合并后最终全量回归（master `9b4feb1`）：**763 passed / 0 failed**，200.59 s，EXIT 0（`_work\r28_full_regression_final.txt`）；ruff 全通过。
 - 原始记录：`_work\r28_full_regression.txt`、`_work\r28_full_regression_final.txt`、`_work\r28_audit\`（probe_*.py、fixtures、shots）、`_work\r28_pr_resp.json`、`_work\r28_merge_resp.json`、`_work\r28_release_final.json`。
 
+### 13.9g r33：更新下载审计加固（prove-it）——HTML 劫持防护 / 磁盘不足与本地 IO / 暂停归属（2026-12-30 15:57 +08 发布完成）
+
+用户要求 `/prove-it`：审计 r32 的下载/更新内容，确认完整可用并覆盖边界情况。按「每个路径都问一句如果它坏了会怎样」逐项核对后修了 3 个真实缺陷 + 1 处文案，并补边界测试与变异测试（把 bug 放回去，测试必须抓到）。
+
+**1) 被劫持/代理错误页 HTML 被当安装包落盘（`core/update/resumable.py`，高危）**
+- 旧（r32）：`download()` 探测遇到第一个非 206 就 `return U._download_update_inner(...)`；若该 URL 返回 200 整页 HTML（校园网/欠费页/代理错误页/镜像限流 403 页）且 `info.sha256` 为空（旧式 UpdateInfo）且页面 ≥1 MB，HTML 会被流式写入 `.exe`。且多通道时第一个通道非 206 就不再找能返回 206 的通道。
+- 新：
+  - `_probe_channels` 返回 dict：遇非 206 记入 `candidates` 后继续探测其它通道；任一通道 206+有效 total → 立即用其做分片续传（主被劫持、镜像正常仍能下完）；全都不支持 Range → `kind="norange"` + 候选列表。
+  - 新 `_single_stream(info, dest, U, progress, cancel)`：先嗅探首块（`_looks_like_html`：`<!doctype html`/`<html`/含 `<html`）→ `ValueError("下载到的内容是 HTML 页面而不是安装包（可能被劫持或需要代理/登录）")`，临时文件改名 `.part` 保留、**不落 `.exe`**；是真二进制则流式写 `.part.stream`、校验大小/sha256 后 `os.replace` 到 dest。
+  - norange：按候选顺序逐个 `_single_stream`；`ValueError`（HTML/太小/校验失败）或断连都换下一个候选，全坏才报错（HTML 消息原样上抛）。
+  - 其它：`_replace_url`（dataclass replace）、`_is_disk_full`、`_is_local_io_error` 等辅助。
+
+**2) 磁盘空间不足 / 本地 IO 错误被当网络错误无限重试**
+- `download()` 分配 `.dlpart` 前 `shutil.disk_usage(dest.parent).free < total` → `ValueError("磁盘空间不足：…需要 N MB…仅剩 M MB…")`，不建文件、不发请求、不进重试。norange 路径同样用 `info.asset_size` 预检。
+- 分片写入 / `_single_stream` 写入遇 `ENOSPC`/WinError 112 → `ValueError("磁盘空间不足…已下载的进度已保留…")`（状态保存后停，清理后再点继续可续传）。
+- 本地文件占用/无权限（`OSError` 非 URLError/ConnectionError/TimeoutError/SSLError/gaierror）按硬失败计次（每通道 `DOWNLOAD_MAX_ATTEMPTS`），超过后 `ValueError("无法写入更新包临时文件（可能被杀毒软件占用或没有写入权限）…进度已保留…")`。
+
+**3) 暂停瞬间 done 带回的文案（`UpdateDialog.py`）**：`_pause_download` 置 `_pause_owner`；`_on_done` 的暂停分支条件改为 `self._paused or self._pause_owner`（done 后清掉标志）；0% 暂停文案「已暂停下载（尚未开始下载）。点「立即更新」重新开始。」。
+
+**4) 测试**
+- 新增 `tests/test_r32_audit_fixes.py` 11 项：单通道 HTML（含无 sha）拒收且无 `.exe`；代理 200 错误页（>1MB）；主通道 HTML→备选（镜像）Range 下完；全通道 HTML 报 HTML 且无残留；不支持 Range 的真二进制（MZ）仍单连接下完；磁盘预检不足 → 不落文件；单连接写盘 ENOSPC →「磁盘空间不足」；暂停归属状态机（暂停中 done 带别的文案仍显示已暂停；之后真失败仍显示更新失败）；经 `updater.download_update` 端到端：主 HTML→备 Range 完成 / 单通道 HTML 报错无 `.exe` / 好主通道忽略 403 HTML 镜像。
+- `tests/test_r32_resumable_download.py::test_cancel_then_new_call_finishes_file` 断言改稳（逐分片核对：已写 >0 的分片续传起点 == 分片起点+已写字节、完整分片不再请求；原「min(starts)>0」在取消瞬间 0 号分片已完成时会误报）；`tests/test_r32_update_dialog_resume.py` 续传断言同样改为「min(starts)>0 + 完成后无状态残留」（并行完成先后不定，暂停时可能刚好是整数个分片）；`tests/test_r32_audit_fixes.py::TestPauseOwnership` 改用 `tests.test_r32_update_dialog_resume._qapp()` 共享 QApplication（否则 qconfig 的 C++ 对象被 GC 导致后续测试 `OptionsConfigItem has been deleted`）。
+- **变异测试**（`_work\r32_log\mutate_probe.py` → `mutate_probe_out.txt`）：对 resumable 源码 7 个 bug 注入独立模块（不存状态 / 续传清零 / 网络错限 4 次 / 跳过 sha / 重试重置 pos / 不换通道 / HTML 嗅探失效）→ 7/7 被识别；`mutate_new_tests.py` → `mutate_new_tests_out.txt`：HTML 嗅探失效时 2MB HTML 被落成 `VideoCaptioner-Setup-r32.exe`（证明新测试会失败）、恢复后 `ValueError` 且 exe 不存在；去掉 `_pause_owner` 时 `_on_done(False,"非取消")` 显示「更新失败」，恢复后显示「已暂停下载（已下载 42%）」「继续下载（从 42%）」。`probe_audit_e2e.py`：E1 主 HTML→备 Range PASS、E2 单通道 HTML PASS（无 exe、`HTML` 文案）、E3 好主通道忽略 403 HTML 镜像 PASS。
+- 新探针 `probe_dialog_pause_during_probe.py`（真实 UpdateDialog + 不可达地址 127.0.0.1:9 让探测期无限退避）：点暂停 **0.04 s** 生效 → 状态「已暂停下载（尚未开始下载）。点「立即更新」重新开始。」、按钮「立即更新」、worker 停止、`is_downloading_update()==False`。
+- 全量回归：**899 passed / 0 failed / 0 skipped**（46 模块，245.92 s，EXIT 0，`_work\r33_log\full_regression.txt`，干净 PSModulePath + PATH 去掉历史 r25 探针目录）；updater/r32 相关 8 个模块 144 passed（`tests_r32_all_after_audit4.txt`）；ruff 全通过。
+- 期间测试写出 `VideoCaptioner/config/config.json`（QConfig 默认路径，某用例 cfg.set 触发）——非产品文件，已用 VB FileSystem 移入回收站；未追踪进 git。
+
+**5) 冻结包（`_work\r33_build`，已复制 `artifacts\`）**
+- `videocaptioner-cli.exe --version` → `videocaptioner 1.4.2-r33`；ProductVersion `1.4.2-r33` / FileVersion `1.4.2.33`；PYZ 含 `videocaptioner.core.update.resumable/updater/UpdateDialog`。
+- offscreen 隔离 APPDATA 冒烟：14s 存活、19 行日志带毫秒时间戳、`VideoCaptioner 1.4.2-r33 | frozen=True` 启动横幅。证据 `_work\r33_log\frozen_verify_r33.json`。
+- 资产（API digest 与本地一致）：
+  - `VideoCaptioner-Setup-win64-1.4.2-r33.exe` 212,744,623 B `93d9cdf601de766429ff9435dd4958a99afb32c4b07af0df205912debb56beac`
+  - `VideoCaptioner-1.4.2-r33-windows-x64.zip` 289,959,086 B `d17b7b462724ea499dd2c773ba9bea4f7d08387db98ded78957d300ff6a2c12d`
+
+**6) 发布记录（2026-12-30 15:57 +08）**
+- 分支 `fix/r32-audit`：提交 `f677d5d`（审计修复+测试）→ `e08bc0a`（0% 暂停文案）→ PR **#49** https://github.com/killServer0/VideoCaptioner/pull/49 （MERGED）→ merge `a37a8f82268e6dcc0d8d4765d80b478a8779a600`；本地 `master` 已 ff 同步 `origin/master`，工作树只剩未跟踪 `artifacts/`。
+- Release `v1.4.2-r33`（id `503601879`，tag `v1.4.2-r33` → `a37a8f8`，published 2026-12-30T07:57:54Z）两个资产 uploaded、API digest 与本地一致；快照 `_work\r33_release_final.json`；说明 `_work\r33_release_notes.md`。
+- 发布后更新器实测（源码）：直连 `fetch_latest_update("1.4.2-r32")` → `UpdateInfo(version='1.4.2-r33', size=212744623, sha=93d9cdf6…)`（过程中 GitHub API 返回 403 限流 → 自动走 Releases 网页备用通道成功拿到 v1.4.2-r33，r21 通道再次实测有效）；`"1.4.2-r33"` → 已是最新版本。
+- **未验证/已知限制**：服务器完全不支持 Range（连镜像都只 200）仍只能单连接、暂停后从头；真实磁盘满硬件未做端到端（注入 ENOSPC/假 disk_usage 验证）；r33 冻结 exe 只做启动/模块冒烟，续传 UI 真网络实测在 r32（源码 offscreen 真窗口）；未触碰真机 `D:\VideoCaptioner` 的 r29，也未做 r32→r33 应用内升级实测。
+- 原始记录：`_work\r33_log\`、`_work\r32_log\mutate_*`、`_work\r33_release_*`、`_work\r33_pr_body.md`。
+
 ### 13.9f r32：更新包下载可断点续传——断网/切换或关闭 VPN 自动重连换通道，暂停后下次接着下（2026-12-30 14:31 +08 发布完成）
 
 用户实测（r30 用户更新到 r31）：`更新失败：下载失败（分片 58720256-67108863 重试 4 次后仍失败）：<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING]…>`。旧 r23 下载器：每分片最多 4 次（退避 0.4/0.8/1.2s）、整次失败丢弃全部进度、单连接退路无重试。用户要求：只要有网，任何时候断线/切换 VPN/关闭 VPN 都能自动接着下完——做到。
