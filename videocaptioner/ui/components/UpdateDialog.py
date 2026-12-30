@@ -433,7 +433,7 @@ class UpdateDialog(QDialog):
             self._confirmed_close = False
             self.statusLabel.setText(
                 self.tr(f"已暂停下载（已下载 {pct}%）。点「继续下载」接着下，不会重新开始；也可以稍后回来继续。")
-                if pct > 0 else self.tr("已暂停下载。")
+                if pct > 0 else self.tr("已暂停下载（尚未开始下载）。点「立即更新」重新开始。")
             )
             if self._close_after_pause:
                 from PyQt5.QtCore import QTimer
