@@ -315,6 +315,7 @@ estored（present），不再只看本次新增的 dded；提示/日志/返回�
 - **暂停瞬间的错误文案被误报为失败**：`_pause_download` 置 `_pause_owner`，done 回来无论是否是「已取消」都走暂停收尾（「已暂停下载（已下载 x%）」→ 按钮「继续下载（从 x%）」）；done 后 `_pause_owner` 清掉，之后真正的失败仍走失败分支。
 - 测试：新增 `tests/test_r32_audit_fixes.py`（11 项：单通道 HTML（含无 sha）拒收且不落 `.exe`、代理 200 错误页、主通道被劫持→镜像 Range 下完、全通道 HTML 报 HTML 且无残留、不支持 Range 的真二进制仍单连接下完、磁盘预检不足不落文件、单连接写盘 ENOSPC 报「磁盘空间不足」、暂停归属状态机、经 `updater.download_update` 的端到端 HTML→镜像备选 / 单通道 HTML / 好主通道忽略 403 HTML 镜像）。另外用变异测试把 7 个 bug（不存状态、续传清零、限 4 次、跳过 sha、重试重置 pos、不换通道、HTML 嗅探失效）逐个放回去，确认 r32/r33 测试都能抓到（`_work\r32_log\mutate_probe_out.txt`、`mutate_new_tests_out.txt`）。
 - **已知限制**：服务器完全不支持 Range（连镜像都只返回 200）时只能单连接流，无法按字节续传；暂停后只能从头重下。正常 GitHub 资产与三个公共镜像均支持 Range（实测 206），只有极端被劫持场景落到此路。
+- 全量回归 **899 passed / 0 failed**（46 模块，245.92 s，EXIT 0）；发布后 `fetch_latest_update("1.4.2-r32")` 实测发现 r33（API 限流时自动走网页备用通道）；冻结包 v1.4.2-r33 冒烟通过。
 - 版本 bump 到 1.4.2-r33。
 
 ### r32: 更新包下载可断点续传：断网/切换或关闭 VPN 自动重连，暂停后下次接着下（2026-12-30）
